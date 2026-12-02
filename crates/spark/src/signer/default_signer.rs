@@ -21,7 +21,8 @@ use crate::signer::{
     CommitAndSignFrostRequest, CommittedFrostShare, EncryptedSecret, SignFrostRequest,
     secret_sharing,
 };
-use crate::signer::{SecretSource, SecretToSplit};
+use crate::signer::{SecretSource, SecretToSplit, signing_path};
+use crate::tree::TreeNodeId;
 use crate::{
     Network,
     signer::{Signer, SignerError},
@@ -205,6 +206,20 @@ impl DefaultSigner {
         let secret_key = SecretKey::from_slice(&plaintext)
             .map_err(|e| SignerError::Generic(format!("failed to deserialize secret key: {e}")))?;
         Ok(secret_key)
+    }
+
+    /// The ECIES-encrypted private key this signer derives for `leaf_id`, in the form a
+    /// [`LeafKeyOverrideStore`](crate::signer::LeafKeyOverrideStore) holds.
+    ///
+    /// Signing for a leaf needs the key behind that leaf id: the default is
+    /// [`signing_path`], and a [`SecretSource::Encrypted`] override is what stands in when the
+    /// key of a leaf is one the wallet already holds under a different id. Handing back the
+    /// ciphertext here lets a caller install such an override for a key it did not create:
+    /// claiming an on-chain deposit whose address was registered for an existing leaf, where the
+    /// operator assigns a new node id while the signing key stays that leaf's.
+    pub fn encrypted_key_for_leaf(&self, leaf_id: &TreeNodeId) -> Result<Vec<u8>, SignerError> {
+        let secret = self.derive_at(&signing_path(leaf_id)?)?;
+        self.encrypt_private_key_ecies(&secret, &self.encryption_public_key()?)
     }
 
     /// Produces the round-2 share for `signing_nonces`.
@@ -619,8 +634,9 @@ pub(crate) mod tests {
 
     use crate::signer::{
         CommitAndSignFrostRequest, EncryptedSecret, NonceStore, SecretSource, SignFrostRequest,
-        Signer, SignerError,
+        Signer, SignerError, signing_path,
     };
+    use crate::tree::TreeNodeId;
     use crate::utils::verify_signature::verify_signature_ecdsa;
     use crate::{Network, signer::default_signer::DefaultSigner};
     use bitcoin::bip32::DerivationPath;
@@ -667,7 +683,36 @@ pub(crate) mod tests {
         );
     }
 
+    /// A leaf key override store holds exactly this ciphertext, and what the signer needs back out of
+    /// it is the key the leaf id derives to by itself: an override resolving to any other key would
+    /// sign leaves the operators cannot co-sign for.
+    #[test]
+    fn encrypted_key_for_leaf_round_trips_to_the_derived_leaf_key() {
+        let signer = create_test_signer();
+        let leaf_id = TreeNodeId::from_str("0180f2c5-1f0e-7000-8000-000000000001").unwrap();
+
+        let ciphertext = signer.encrypted_key_for_leaf(&leaf_id).unwrap();
+        let restored = SecretSource::new_encrypted(ciphertext)
+            .to_secret_key(&signer)
+            .unwrap();
+        assert_eq!(
+            restored,
+            signer.derive_at(&signing_path(&leaf_id).unwrap()).unwrap()
+        );
+
+        // Another leaf is another key: the ciphertext is not a constant the store could hand to
+        // every node.
+        let other = TreeNodeId::from_str("0180f2c5-1f0e-7000-8000-000000000002").unwrap();
+        let other_ciphertext = signer.encrypted_key_for_leaf(&other).unwrap();
+        let other_restored = SecretSource::new_encrypted(other_ciphertext)
+            .to_secret_key(&signer)
+            .unwrap();
+        assert_ne!(restored, other_restored);
+    }
+
     /// Splitting a key and combining the parts gets the key back. A tree's node
+    /// keys are derived this way, so children that did not sum to their parent
+    /// would produce leaves the operators cannot co-sign for.    /// Splitting a key and combining the parts gets the key back. A tree's node
     /// keys are derived this way, so children that did not sum to their parent
     /// would produce leaves the operators cannot co-sign for.
     #[async_test_all]
