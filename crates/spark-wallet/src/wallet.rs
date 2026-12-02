@@ -933,6 +933,31 @@ impl SparkWallet {
         Ok(deposit_nodes.into_iter().map(WalletLeaf::from).collect())
     }
 
+    /// Like [`Self::claim_deposit`], but for deposits whose address is not
+    /// present in the operator's unused-deposit-address list (see
+    /// `DepositService::claim_deposit_direct`). The caller supplies the deposit
+    /// leaf id and the verifying public key bound to the deposit address.
+    pub async fn claim_deposit_direct(
+        &self,
+        tx: Transaction,
+        vout: u32,
+        deposit_leaf_id: TreeNodeId,
+        verifying_public_key: PublicKey,
+    ) -> Result<Vec<WalletLeaf>, SparkWalletError> {
+        let deposit_nodes = self
+            .deposit_service
+            .claim_deposit_direct(tx, vout, &deposit_leaf_id, &verifying_public_key)
+            .await?;
+        self.tree_service
+            .insert_leaves(deposit_nodes.clone())
+            .await?;
+        info!("Claimed deposit root node directly: {:?}", deposit_nodes);
+
+        self.on_leaves_changed().await;
+
+        Ok(deposit_nodes.into_iter().map(WalletLeaf::from).collect())
+    }
+
     /// Submits a static deposit claim and returns the resulting transfer id.
     /// The transfer can then be fetched with [`Self::list_transfers`].
     ///

@@ -402,6 +402,41 @@ impl DepositService {
         .await
     }
 
+    /// Claims a deposit without looking the funding address up in the operator's
+    /// unused-deposit-address list.
+    ///
+    /// [`Self::claim_deposit`] requires the funding address to be returned by
+    /// that list, which a self-hosted operator cannot always provide: an address
+    /// whose signing keyshare already backs another leaf is excluded from the
+    /// query even though a confirmed UTXO paying to it can legitimately back a
+    /// new tree. This variant takes the deposit leaf id and verifying key from
+    /// the caller (from the operator's own records) and enforces the same
+    /// binding the list lookup would have guaranteed: the verifying key must be
+    /// the one the deposit output pays to. The operator still validates the
+    /// address row, owner identity, signing keys and UTXO confirmation.
+    pub async fn claim_deposit_direct(
+        &self,
+        deposit_tx: Transaction,
+        vout: u32,
+        deposit_leaf_id: &TreeNodeId,
+        verifying_public_key: &PublicKey,
+    ) -> Result<Vec<TreeNode>, ServiceError> {
+        let params: Params = self.network.into();
+        let output: &TxOut = deposit_tx
+            .output
+            .get(vout as usize)
+            .ok_or(ServiceError::InvalidOutputIndex)?;
+        let address = Address::from_script(&output.script_pubkey, params)
+            .map_err(|_| ServiceError::NotADepositOutput)?;
+        validate_address_pays_to_verifying_key(
+            &self.bitcoin_service,
+            &address,
+            verifying_public_key,
+        )?;
+        self.create_tree_root(deposit_leaf_id, verifying_public_key, deposit_tx, vout)
+            .await
+    }
+
     /// Submits a static deposit claim to the SSP and returns the resulting
     /// transfer id. The transfer can then be looked up by id via the
     /// transfer service / `SparkWallet::list_transfers`.
