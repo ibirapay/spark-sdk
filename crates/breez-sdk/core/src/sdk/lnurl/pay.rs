@@ -1,14 +1,19 @@
+use std::str::FromStr;
+
 use breez_sdk_common::lnurl::{
     error::LnurlError,
     pay::{CallbackResponse, ValidatedCallbackResponse, validate_lnurl_pay},
 };
-use tracing::info;
+use spark_wallet::TransferId;
+use tracing::{info, warn};
+use utils::amount::sat_to_msat;
 
 use crate::{
-    ConversionEstimate, ConversionType, FeePolicy, InputType, LnurlPayContext, LnurlPayInfo,
-    LnurlPayRequest, LnurlPayRequestDetails, LnurlPayResponse, PrepareLnurlPayRequest,
-    PrepareLnurlPayResponse, PublishSignedLnurlPayResponse, SendPaymentMethod,
-    SignedTransferPackage, SuccessAction, TransferTarget, UnsignedTransferPackage,
+    ConversionEstimate, ConversionPurpose, ConversionType, FeePolicy, InputType, LnurlPayContext,
+    LnurlPayInfo, LnurlPayRequest, LnurlPayRequestDetails, LnurlPayResponse,
+    PrepareLnurlPayRequest, PrepareLnurlPayResponse, PublishSignedLnurlPayResponse,
+    SendPaymentMethod, SendPaymentOptions, SignedTransferPackage, SuccessAction, TransferTarget,
+    UnsignedTransferPackage,
     error::SdkError,
     events::SdkEvent,
     models::{PrepareSendPaymentResponse, SendPaymentRequest},
@@ -18,6 +23,7 @@ use crate::{
         helpers::process_success_action,
         payments::{client_signing, conversion, send, validation},
     },
+    utils::{fees, payments::insert_payment_metadata_with_cache_fallback},
 };
 
 /// Validates an LNURL pay request and returns the (possibly upgraded) fee policy.
@@ -58,6 +64,9 @@ pub(super) async fn prepare(
             conversion::estimate_sats_from_token_conversion(
                 sdk,
                 opts,
+                &ConversionPurpose::OngoingPayment {
+                    payment_request: request.pay_request.url.clone(),
+                },
                 request.token_identifier.as_ref(),
                 request.amount,
                 fee_policy,
@@ -93,8 +102,7 @@ pub(super) async fn prepare(
         .try_into()
         .map_err(|_| SdkError::InvalidInput("Amount too large for LNURL".to_string()))?;
 
-    let success_data =
-        query_lnurl_invoice(sdk, &request, amount_sats.saturating_mul(1_000)).await?;
+    let success_data = query_lnurl_invoice(sdk, &request, sat_to_msat(amount_sats)).await?;
 
     let prepare_response = sdk
         .prepare_send_payment(crate::PrepareSendPaymentRequest {
@@ -145,31 +153,16 @@ async fn prepare_fees_included(
     amount_sats: u64,
     conversion_estimate: Option<ConversionEstimate>,
 ) -> Result<PrepareLnurlPayResponse, SdkError> {
-    if amount_sats == 0 {
-        return Err(SdkError::InvalidInput(
-            "Amount must be greater than 0".to_string(),
-        ));
-    }
-
     // 1. Validate amount is within LNURL limits
-    let min_sendable_sats = request.pay_request.min_sendable.div_ceil(1000);
-    let max_sendable_sats = request.pay_request.max_sendable / 1000;
-
-    if amount_sats < min_sendable_sats {
-        return Err(SdkError::InvalidInput(format!(
-            "Amount ({amount_sats} sats) is below LNURL minimum ({min_sendable_sats} sats)"
-        )));
-    }
-
-    if amount_sats > max_sendable_sats {
-        return Err(SdkError::InvalidInput(format!(
-            "Amount ({amount_sats} sats) exceeds LNURL maximum ({max_sendable_sats} sats)"
-        )));
-    }
+    let min_sendable_sats = fees::check_lnurl_sendable_range(
+        amount_sats,
+        request.pay_request.min_sendable,
+        request.pay_request.max_sendable,
+    )?;
 
     // 2. First query: get invoice for full amount to estimate fees.
     // Note: we don't intend to pay this invoice, it's only for fee estimation.
-    let first_data = query_lnurl_invoice(sdk, &request, amount_sats.saturating_mul(1_000)).await?;
+    let first_data = query_lnurl_invoice(sdk, &request, sat_to_msat(amount_sats)).await?;
 
     // 3. Get fee estimate for first invoice
     let first_fee = sdk
@@ -178,18 +171,11 @@ async fn prepare_fees_included(
         .await?;
 
     // 4. Calculate actual send amount (amount - fee)
-    let actual_amount = amount_sats.saturating_sub(first_fee);
-
-    // Validate against LNURL minimum
-    if actual_amount < min_sendable_sats {
-        return Err(SdkError::InvalidInput(format!(
-            "Amount after fees ({actual_amount} sats) is below LNURL minimum ({min_sendable_sats} sats)"
-        )));
-    }
+    let actual_amount =
+        fees::lnurl_fees_included_invoice_amount(amount_sats, first_fee, min_sendable_sats)?;
 
     // 5. Second query: get invoice for actual amount (back-to-back, no delay).
-    let success_data =
-        query_lnurl_invoice(sdk, &request, actual_amount.saturating_mul(1_000)).await?;
+    let success_data = query_lnurl_invoice(sdk, &request, sat_to_msat(actual_amount)).await?;
 
     // 6. Get actual fee for the smaller invoice
     let actual_fee = sdk
@@ -197,12 +183,7 @@ async fn prepare_fees_included(
         .fetch_lightning_send_fee_estimate(&success_data.pr, None)
         .await?;
 
-    // If fee increased between queries, fail (user must retry)
-    if actual_fee > first_fee {
-        return Err(SdkError::Generic(
-            "Fee increased between queries. Please retry.".to_string(),
-        ));
-    }
+    fees::check_lnurl_fee_not_increased(first_fee, actual_fee)?;
 
     // Parse the invoice to get details
     let parsed = sdk.parse(&success_data.pr).await?;
@@ -233,24 +214,51 @@ pub(super) async fn send(
     sdk: &BreezSdk,
     request: LnurlPayRequest,
 ) -> Result<LnurlPayResponse, SdkError> {
+    // A retry of a payment that went through returns it before anything that
+    // can fail, like a fee that changed since, or the app may prepare again
+    // under a new key and pay twice.
+    if let Some(idempotency_key) = &request.idempotency_key
+        && let Some(payment) = sdk.lightning_sender.replayed_payment(idempotency_key).await
+    {
+        return finalize_lnurl_pay(
+            sdk,
+            payment,
+            request.prepare_response.pay_request,
+            request.prepare_response.comment,
+            request.prepare_response.success_action,
+            false,
+        )
+        .await;
+    }
+
     sdk.maybe_ensure_spark_private_mode_initialized().await?;
 
     let is_fees_included = request.prepare_response.fee_policy == FeePolicy::FeesIncluded;
 
     // For FeesIncluded, extract amount from the invoice (set during prepare)
-    let receiver_amount_sats: u64 = if is_fees_included {
-        request
-            .prepare_response
-            .invoice_details
-            .amount_msat
-            .ok_or_else(|| SdkError::Generic("Missing invoice amount".to_string()))?
-            / 1000
-    } else {
-        request.prepare_response.amount_sats
-    };
+    let receiver_amount_sats = fees::lnurl_receiver_amount_sats(
+        request.prepare_response.fee_policy,
+        request.prepare_response.invoice_details.amount_msat,
+        request.prepare_response.amount_sats,
+    )?;
 
-    // Calculate amount override for FeesIncluded operations
-    let amount_override = if is_fees_included {
+    // An invoice carrying a Spark address can be paid over Spark for free, so
+    // the send and any conversion before it are sized for that route.
+    let spark_transfer_fee_sats = sdk
+        .spark_wallet
+        .extract_spark_address(&request.prepare_response.invoice_details.invoice.bolt11)?
+        .map(|_| 0);
+    let (is_spark_route, _) = fees::bolt11_route_fee(
+        sdk.config.prefer_spark_over_lightning,
+        spark_transfer_fee_sats,
+        request.prepare_response.fee_sats,
+    );
+
+    // Calculate amount override for FeesIncluded operations. Over Spark the
+    // Lightning fee is not paid, so the whole prepared amount goes out.
+    let amount_override = if is_fees_included && is_spark_route {
+        Some(request.prepare_response.amount_sats)
+    } else if is_fees_included {
         // Re-estimate current fee for the invoice
         let current_fee = sdk
             .spark_wallet
@@ -265,7 +273,7 @@ pub(super) async fn send(
 
         // Reconcile the prepare-time fee against the re-estimated fee, overpaying
         // by the difference to respect the prepared amount.
-        let overpayment = crate::utils::fees::fee_overpayment(fees_included_fee, current_fee)?;
+        let overpayment = fees::fee_overpayment(fees_included_fee, current_fee, 0)?;
 
         if overpayment > 0 {
             tracing::info!(
@@ -289,6 +297,29 @@ pub(super) async fn send(
     } else {
         FeePolicy::FeesExcluded
     };
+    let send_amount = conversion_send_amount(&request.prepare_response, receiver_amount_sats);
+
+    // Save the LNURL metadata under the payment id before sending, so that a
+    // payment found by sync after a lost response still shows it. The payment
+    // id is the idempotency key, so use the caller's or create one. Sends with
+    // a conversion can't take an idempotency key, so they save it after.
+    let idempotency_key = if has_conversion {
+        request.idempotency_key
+    } else {
+        let transfer_id = match request.idempotency_key.as_deref() {
+            Some(key) => TransferId::from_str(key)?,
+            None => TransferId::generate(),
+        };
+        save_lnurl_pay_metadata(
+            sdk,
+            transfer_id.to_string(),
+            &request.prepare_response.pay_request,
+            request.prepare_response.comment.clone(),
+            request.prepare_response.success_action.clone(),
+        )
+        .await?;
+        Some(transfer_id.to_string())
+    };
 
     let payment = Box::pin(send::orchestrate_send(
         sdk,
@@ -296,18 +327,10 @@ pub(super) async fn send(
             prepare_response: PrepareSendPaymentResponse {
                 payment_method: SendPaymentMethod::Bolt11Invoice {
                     invoice_details: request.prepare_response.invoice_details,
-                    spark_transfer_fee_sats: None,
+                    spark_transfer_fee_sats,
                     lightning_fee_sats: request.prepare_response.fee_sats,
                 },
-                // For conversions, use the prepare's total amount (before fee
-                // deduction) so the sats_change logic in complete_conversion_and_send
-                // correctly computes the post-conversion amount override.
-                // For non-conversions, use the invoice amount.
-                amount: if has_conversion {
-                    u128::from(request.prepare_response.amount_sats)
-                } else {
-                    u128::from(receiver_amount_sats)
-                },
+                amount: u128::from(send_amount),
                 // LNURL always sends sats — token_identifier is None on the
                 // internal PrepareSendPaymentResponse even when a conversion
                 // is present (the token info is in conversion_estimate).
@@ -315,8 +338,13 @@ pub(super) async fn send(
                 conversion_estimate: request.prepare_response.conversion_estimate,
                 fee_policy: internal_fee_policy,
             },
-            options: None,
-            idempotency_key: request.idempotency_key,
+            // The Spark preference goes in explicitly: a conversion reads it
+            // only from the options when sizing for the fee.
+            options: Some(SendPaymentOptions::Bolt11Invoice {
+                prefer_spark: sdk.config.prefer_spark_over_lightning,
+                completion_timeout_secs: None,
+            }),
+            idempotency_key,
         },
         true,
         // For conversions, don't pass amount_override — let
@@ -342,6 +370,54 @@ pub(super) async fn send(
     .await
 }
 
+/// Saves the LNURL metadata for a payment that is about to be sent. The
+/// processed success action needs the sent payment, so it is added after.
+async fn save_lnurl_pay_metadata(
+    sdk: &BreezSdk,
+    payment_id: String,
+    pay_request: &LnurlPayRequestDetails,
+    comment: Option<String>,
+    success_action: Option<SuccessAction>,
+) -> Result<(), SdkError> {
+    let lnurl_info = LnurlPayInfo {
+        ln_address: pay_request.address.clone(),
+        comment,
+        domain: Some(pay_request.domain.clone()),
+        metadata: Some(pay_request.metadata_str.clone()),
+        processed_success_action: None,
+        raw_success_action: success_action,
+    };
+    sdk.storage
+        .insert_payment_metadata(
+            payment_id,
+            PaymentMetadata {
+                lnurl_description: lnurl_info.extract_description(),
+                lnurl_pay_info: Some(lnurl_info),
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// The amount an LNURL send hands to the send flow. A conversion quoted for
+/// a minimum output converts for that amount plus the fee, so it gets the
+/// invoice amount and the fee is added once. A conversion run on its input
+/// keeps the prepared amount, from which the send takes the fee.
+fn conversion_send_amount(
+    prepare_response: &PrepareLnurlPayResponse,
+    receiver_amount_sats: u64,
+) -> u64 {
+    let Some(estimate) = prepare_response.conversion_estimate.as_ref() else {
+        return receiver_amount_sats;
+    };
+    if conversion::uses_amount_in(u128::from(prepare_response.amount_sats), Some(estimate)) {
+        prepare_response.amount_sats
+    } else {
+        receiver_amount_sats
+    }
+}
+
 async fn finalize_lnurl_pay(
     sdk: &BreezSdk,
     mut payment: crate::Payment,
@@ -363,39 +439,50 @@ async fn finalize_lnurl_pay(
     };
     let lnurl_description = lnurl_info.extract_description();
 
-    match &mut payment.details {
+    // The cache key is the identifier the next sync looks cached metadata up by.
+    let cache_key = match &mut payment.details {
         Some(crate::PaymentDetails::Lightning {
             lnurl_pay_info,
             description,
+            invoice,
             ..
         }) => {
             *lnurl_pay_info = Some(lnurl_info.clone());
             description.clone_from(&lnurl_description);
+            invoice.clone()
         }
         // When the LNURL server includes a Spark routing hint, the payment
         // is routed via Spark transfer. The Spark variant doesn't carry
         // lnurl fields, so we just persist the metadata separately below.
-        Some(crate::PaymentDetails::Spark { .. }) => {}
+        Some(crate::PaymentDetails::Spark { .. }) => payment.id.clone(),
         _ => {
             return Err(SdkError::Generic(
                 "Expected Lightning or Spark payment details".to_string(),
             ));
         }
-    }
+    };
 
     // Persist the metadata unconditionally: it is an idempotent upsert, so a
     // replay still heals a first attempt that crashed after the payment was
-    // stored but before its LNURL metadata was persisted.
-    sdk.storage
-        .insert_payment_metadata(
-            payment.id.clone(),
-            PaymentMetadata {
-                lnurl_pay_info: Some(lnurl_info),
-                lnurl_description,
-                ..Default::default()
-            },
-        )
-        .await?;
+    // stored but before its LNURL metadata was persisted. The payment has gone
+    // out, so a failed write is logged rather than returned.
+    if let Err(e) = insert_payment_metadata_with_cache_fallback(
+        &sdk.storage,
+        payment.id.clone(),
+        &cache_key,
+        PaymentMetadata {
+            lnurl_pay_info: Some(lnurl_info),
+            lnurl_description,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        warn!(
+            "Failed to store LNURL metadata for payment {}: {e:?}",
+            payment.id
+        );
+    }
 
     // Only emit on a fresh send; a replay must not re-emit the success event.
     if emit {
@@ -419,15 +506,11 @@ pub(super) async fn build_package(
         ));
     }
 
-    let receiver_amount_sats: u64 = if prepare_response.fee_policy == FeePolicy::FeesIncluded {
-        prepare_response
-            .invoice_details
-            .amount_msat
-            .ok_or_else(|| SdkError::Generic("Missing invoice amount".to_string()))?
-            / 1000
-    } else {
-        prepare_response.amount_sats
-    };
+    let receiver_amount_sats = fees::lnurl_receiver_amount_sats(
+        prepare_response.fee_policy,
+        prepare_response.invoice_details.amount_msat,
+        prepare_response.amount_sats,
+    )?;
 
     let internal = PrepareSendPaymentResponse {
         payment_method: SendPaymentMethod::Bolt11Invoice {
@@ -462,13 +545,26 @@ pub(super) async fn publish_signed_package(
 ) -> Result<PublishSignedLnurlPayResponse, SdkError> {
     let context = match &signed_package.unsigned {
         UnsignedTransferPackage::Transfer {
+            prepare_transfer,
             target:
                 TransferTarget::Lightning {
                     lnurl_pay: Some(context),
                     ..
                 },
             ..
-        } => Some(context.clone()),
+        } => {
+            // Same as `send`: save the LNURL metadata under the payment id,
+            // which is the transfer id, before publishing.
+            save_lnurl_pay_metadata(
+                sdk,
+                prepare_transfer.transfer_id()?.to_string(),
+                &context.pay_request,
+                context.comment.clone(),
+                context.success_action.clone(),
+            )
+            .await?;
+            Some(context.clone())
+        }
         UnsignedTransferPackage::Swap { .. } => None,
         _ => {
             return Err(SdkError::InvalidInput(
@@ -539,143 +635,4 @@ async fn query_lnurl_invoice(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::validate_request;
-    use crate::{
-        ConversionOptions, ConversionType, FeePolicy, LnurlPayRequestDetails,
-        PrepareLnurlPayRequest, error::SdkError,
-    };
-    use macros::test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    fn pay_request_details() -> LnurlPayRequestDetails {
-        LnurlPayRequestDetails {
-            callback: "https://example.com/callback".to_string(),
-            min_sendable: 1_000,
-            max_sendable: 100_000_000_000,
-            metadata_str: "[]".to_string(),
-            comment_allowed: 0,
-            domain: "example.com".to_string(),
-            url: "https://example.com".to_string(),
-            address: None,
-            allows_nostr: None,
-            nostr_pubkey: None,
-        }
-    }
-
-    fn request_with(
-        amount: u128,
-        token_identifier: Option<&str>,
-        fee_policy: Option<FeePolicy>,
-    ) -> PrepareLnurlPayRequest {
-        PrepareLnurlPayRequest {
-            amount,
-            pay_request: pay_request_details(),
-            comment: None,
-            validate_success_action_url: None,
-            token_identifier: token_identifier.map(String::from),
-            conversion_options: None,
-            fee_policy,
-        }
-    }
-
-    fn to_bitcoin_options() -> ConversionOptions {
-        ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "token123".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        }
-    }
-
-    fn from_bitcoin_options() -> ConversionOptions {
-        ConversionOptions {
-            conversion_type: ConversionType::FromBitcoin,
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        }
-    }
-
-    // ---- Amount ----
-
-    #[test_all]
-    fn test_validate_lnurl_pay_amount_zero_rejected() {
-        let request = request_with(0, None, None);
-        let result = validate_request(&request);
-        assert!(result.is_err());
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(msg.contains("must be greater than 0"));
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    #[test_all]
-    fn test_validate_lnurl_pay_positive_amount_ok() {
-        assert!(validate_request(&request_with(1_000, None, None)).is_ok());
-    }
-
-    // ---- FeesIncluded + FromBitcoin (shared rule) ----
-
-    #[test_all]
-    fn test_validate_lnurl_pay_fees_included_with_from_bitcoin_rejected() {
-        let mut request = request_with(1_000, None, Some(FeePolicy::FeesIncluded));
-        request.conversion_options = Some(from_bitcoin_options());
-        let result = validate_request(&request);
-        assert!(result.is_err());
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(msg.contains("FeesIncluded cannot be combined with FromBitcoin"));
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    #[test_all]
-    fn test_validate_lnurl_pay_fees_included_with_to_bitcoin_ok() {
-        let mut request = request_with(1_000, Some("token123"), Some(FeePolicy::FeesIncluded));
-        request.conversion_options = Some(to_bitcoin_options());
-        assert!(validate_request(&request).is_ok());
-    }
-
-    // ---- Token-denominated requires FeesIncluded ----
-
-    #[test_all]
-    fn test_validate_lnurl_pay_token_identifier_with_fees_excluded_rejected() {
-        let request = request_with(1_000, Some("token123"), Some(FeePolicy::FeesExcluded));
-        let result = validate_request(&request);
-        assert!(result.is_err());
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(msg.contains("requires FeesIncluded"));
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    #[test_all]
-    fn test_validate_lnurl_pay_token_identifier_with_default_fee_policy_rejected() {
-        // None defaults to FeesExcluded, which is rejected for token-denominated.
-        let request = request_with(1_000, Some("token123"), None);
-        let result = validate_request(&request);
-        assert!(result.is_err());
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(msg.contains("requires FeesIncluded"));
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    #[test_all]
-    fn test_validate_lnurl_pay_token_identifier_with_fees_included_ok() {
-        let request = request_with(1_000, Some("token123"), Some(FeePolicy::FeesIncluded));
-        assert!(validate_request(&request).is_ok());
-    }
-
-    #[test_all]
-    fn test_validate_lnurl_pay_no_token_identifier_no_fee_policy_ok() {
-        // Plain LNURL pay (no token, no fee policy) — must work.
-        assert!(validate_request(&request_with(1_000, None, None)).is_ok());
-    }
-}
+mod tests;

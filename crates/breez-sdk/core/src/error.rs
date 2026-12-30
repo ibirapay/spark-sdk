@@ -89,6 +89,28 @@ pub enum SdkError {
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
+    /// A token conversion's amount is outside what the conversion provider
+    /// accepts, or the balance it converts from is below the minimum.
+    ///
+    /// The message starts with "Conversion amount is below the minimum" or
+    /// "Conversion amount is above the maximum", for bindings that only see
+    /// the text.
+    #[error(
+        "Conversion amount is {}: {reason}",
+        if *too_small { "below the minimum" } else { "above the maximum" }
+    )]
+    ConversionAmountOutOfRange {
+        reason: String,
+        /// `true` for an amount below the minimum, `false` for one above the
+        /// maximum.
+        too_small: bool,
+        /// The bound, in the base units of the asset converted from, when the
+        /// SDK knows it.
+        bound_amount: Option<u128>,
+        /// Guide section explaining conversion limits.
+        docs_url: String,
+    },
+
     /// A cross-chain provider rejected the amount as outside what it accepts
     /// for the route.
     ///
@@ -240,13 +262,12 @@ mod docs_url {
     /// keep linking to these sections, so their ids must not change.
     macro_rules! errors_page {
         ($section:literal) => {
-            concat!(
-                "https://sdk-doc-spark.breez.technology/guide/errors.html#",
-                $section
-            )
+            concat!("https://docs.breez.technology/guide/errors.html#", $section)
         };
     }
 
+    pub(super) const CONVERSION_AMOUNT_OUT_OF_RANGE: &str =
+        errors_page!("conversion-amount-out-of-range");
     pub(super) const CROSS_CHAIN_AMOUNT_OUT_OF_RANGE: &str =
         errors_page!("cross-chain-amount-out-of-range");
     pub(super) const CROSS_CHAIN_ROUTE_UNAVAILABLE: &str =
@@ -261,11 +282,25 @@ mod docs_url {
     pub(super) const INSUFFICIENT_CPFP_FUNDS: &str = errors_page!("insufficient-cpfp-funds");
     pub(super) const TOKEN_ALLOWANCE: &str = errors_page!("token-allowance");
 
-    #[cfg(all(test, not(target_family = "wasm")))]
+    #[cfg(test)]
+    #[cfg(not(target_family = "wasm"))]
     pub(super) const SECTION_PREFIX: &str = errors_page!("");
 }
 
 impl SdkError {
+    pub(crate) fn conversion_amount_out_of_range(
+        reason: String,
+        too_small: bool,
+        bound_amount: Option<u128>,
+    ) -> Self {
+        Self::ConversionAmountOutOfRange {
+            reason,
+            too_small,
+            bound_amount,
+            docs_url: docs_url::CONVERSION_AMOUNT_OUT_OF_RANGE.to_string(),
+        }
+    }
+
     pub(crate) fn cross_chain_amount_out_of_range(
         reason: String,
         too_small: bool,
@@ -355,7 +390,8 @@ impl SdkError {
     /// Link to the guide page that explains this error, when it has one.
     pub fn docs_url(&self) -> Option<&str> {
         match self {
-            Self::CrossChainAmountOutOfRange { docs_url, .. }
+            Self::ConversionAmountOutOfRange { docs_url, .. }
+            | Self::CrossChainAmountOutOfRange { docs_url, .. }
             | Self::CrossChainRouteUnavailable { docs_url, .. }
             | Self::CrossChainDisabled { docs_url }
             | Self::MaxDepositClaimFeeExceeded { docs_url, .. }
@@ -413,31 +449,13 @@ impl From<flashnet::FlashnetError> for SdkError {
             | flashnet::FlashnetError::AffiliateRejected { reason, code, .. } => {
                 SdkError::NetworkError(format!("{reason} (code: {code})"))
             }
-            _ => SdkError::Generic(e.to_string()),
-        }
-    }
-}
-
-impl From<boltz_client::BoltzError> for SdkError {
-    fn from(e: boltz_client::BoltzError) -> Self {
-        use boltz_client::BoltzError;
-        match e {
-            BoltzError::Api { reason, code } => {
-                let code = match code {
-                    Some(c) => format!(" (code: {c})"),
-                    None => String::new(),
-                };
-                SdkError::NetworkError(format!("Boltz API: {reason}{code}"))
+            flashnet::FlashnetError::RequestInProgress { reason } => {
+                SdkError::NetworkError(format!("{reason} (code: 409)"))
             }
-            BoltzError::WebSocket(s) => SdkError::NetworkError(format!("Boltz WebSocket: {s}")),
-            BoltzError::Store(s) => SdkError::StorageError(format!("Boltz store: {s}")),
-            BoltzError::AmountOutOfRange { .. }
-            | BoltzError::QuoteExpired
-            | BoltzError::InvalidQuote(_)
-            | BoltzError::QuoteDegradedBeyondSlippage { .. }
-            | BoltzError::DuplicatePreimage
-            | BoltzError::InvalidConfig(_) => SdkError::InvalidInput(e.to_string()),
-            _ => SdkError::Generic(format!("Boltz: {e}")),
+            flashnet::FlashnetError::Wallet(SparkWalletError::InsufficientFunds {
+                token_identifier,
+            }) => SdkError::InsufficientFunds { token_identifier },
+            _ => SdkError::Generic(e.to_string()),
         }
     }
 }
@@ -446,16 +464,10 @@ impl From<crate::token_conversion::ConversionError> for SdkError {
     fn from(e: crate::token_conversion::ConversionError) -> Self {
         use crate::token_conversion::ConversionError;
         match e {
-            ConversionError::NoPoolsAvailable => {
-                SdkError::Generic("No conversion pools available".to_string())
-            }
             ConversionError::ConversionFailed(msg)
-            | ConversionError::FailedAfterSwap { message: msg, .. }
             | ConversionError::ValidationFailed(msg)
             | ConversionError::RefundFailed(msg) => SdkError::Generic(msg),
-            ConversionError::DuplicateTransfer => {
-                SdkError::Generic("Duplicate transfer: conversion already handled".to_string())
-            }
+            e @ ConversionError::Pending(_) => SdkError::Generic(e.to_string()),
             ConversionError::Sdk(e) => e,
             ConversionError::Storage(e) => SdkError::StorageError(e.to_string()),
             ConversionError::Wallet(e) => SdkError::SparkError(e.to_string()),
@@ -508,17 +520,28 @@ impl From<serde_json::Error> for SdkError {
     }
 }
 
+impl From<SparkWalletError> for crate::SyncError {
+    fn from(e: SparkWalletError) -> Self {
+        let message = e.to_string();
+        if e.is_operator_unavailable() || e.is_service_provider_unavailable() {
+            Self::Network { message }
+        } else {
+            Self::Generic { message }
+        }
+    }
+}
+
 impl From<SparkWalletError> for SdkError {
     fn from(e: SparkWalletError) -> Self {
         match e {
-            SparkWalletError::InsufficientFunds => SdkError::InsufficientFunds {
-                token_identifier: None,
-            },
-            SparkWalletError::TokenOutputServiceError(
-                spark_wallet::TokenOutputServiceError::InsufficientFunds { token_identifier },
-            ) => SdkError::InsufficientFunds { token_identifier },
+            SparkWalletError::InsufficientFunds { token_identifier } => {
+                SdkError::InsufficientFunds { token_identifier }
+            }
             SparkWalletError::ServiceError(spark_wallet::ServiceError::InvalidInput(msg)) => {
                 SdkError::InvalidInput(msg)
+            }
+            SparkWalletError::SilentPaymentAddressNotSupported(_) => {
+                SdkError::InvalidInput(e.to_string())
             }
             SparkWalletError::ServiceError(
                 spark_wallet::ServiceError::InsufficientCpfpBudget { required_sat },
@@ -527,6 +550,9 @@ impl From<SparkWalletError> for SdkError {
                 failure,
                 message,
             }) => SdkError::token_allowance(failure.into(), message),
+            _ if e.is_operator_unavailable() || e.is_service_provider_unavailable() => {
+                SdkError::NetworkError(e.to_string())
+            }
             _ => SdkError::SparkError(e.to_string()),
         }
     }
@@ -583,7 +609,7 @@ impl From<LnurlServerError> for SdkError {
 
 impl From<TryInitError> for SdkError {
     fn from(_value: TryInitError) -> Self {
-        SdkError::Generic("Logging can only be initialized once".to_string())
+        SdkError::Generic("Another global tracing subscriber is already installed".to_string())
     }
 }
 
@@ -707,6 +733,37 @@ impl From<&str> for SignerError {
     }
 }
 
+// Maps an exception that an app's implementation of an SDK interface throws
+// but doesn't declare. UniFFI uses this conversion when the interface's error
+// type has it, and panics otherwise.
+#[cfg(feature = "uniffi")]
+macro_rules! from_unexpected_callback_error {
+    ($($error:ty => $variant:path),* $(,)?) => {
+        $(
+            impl From<uniffi::UnexpectedUniFFICallbackError> for $error {
+                fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+                    $variant(e.reason)
+                }
+            }
+        )*
+    };
+}
+
+#[cfg(feature = "uniffi")]
+from_unexpected_callback_error! {
+    SignerError => SignerError::Generic,
+    crate::ChainServiceError => crate::ChainServiceError::Generic,
+    crate::PaymentObserverError => crate::PaymentObserverError::Generic,
+    crate::ServiceConnectivityError => crate::ServiceConnectivityError::Other,
+    crate::SessionStoreError => crate::SessionStoreError::Generic,
+    crate::StorageError => crate::StorageError::Implementation,
+}
+
+#[cfg(all(feature = "uniffi", feature = "passkey"))]
+from_unexpected_callback_error! {
+    crate::passkey::PrfProviderError => crate::passkey::PrfProviderError::Generic,
+}
+
 /// Renders the bound an amount rejection ran into, for the error message.
 /// Empty when the provider publishes nothing in that direction.
 ///
@@ -734,282 +791,20 @@ fn render_bound(
 }
 
 #[cfg(test)]
-mod render_bound_tests {
-    use super::*;
-
-    /// The rendered message is the only channel bindings that flatten
-    /// `SdkError` to a string have, so the number has to survive into it.
-    fn message(
-        too_small: bool,
-        bound_amount: Option<u128>,
-        bound_usd_cents: Option<u64>,
-    ) -> String {
-        // Orchestra's own wording for each direction.
-        let reason = if too_small {
-            "Amount too small"
-        } else {
-            "Amount too large"
-        };
-        SdkError::cross_chain_amount_out_of_range(
-            reason.to_string(),
-            too_small,
-            bound_amount,
-            bound_usd_cents,
-        )
-        .to_string()
-    }
-
-    #[test]
-    fn names_both_denominations_when_both_are_published() {
-        assert_eq!(
-            message(true, Some(1200), Some(80)),
-            "Amount too small (published minimum: 1200 base units or 0.80 USD)"
-        );
-    }
-
-    #[test]
-    fn a_too_large_rejection_reads_as_a_maximum() {
-        assert_eq!(
-            message(false, None, Some(8_980_000)),
-            "Amount too large (published maximum: 89800.00 USD)"
-        );
-    }
-
-    #[test]
-    fn says_nothing_when_the_provider_publishes_no_bound() {
-        assert_eq!(message(true, None, None), "Amount too small");
-    }
-
-    #[test]
-    fn pads_a_sub_dollar_bound_to_two_decimals() {
-        assert!(message(true, None, Some(5)).ends_with("(published minimum: 0.05 USD)"));
-    }
-}
+mod render_bound_tests;
 
 #[cfg(test)]
-mod route_unavailable_tests {
-    use super::*;
-
-    fn from_provider(temporary: bool, reason: &str) -> SdkError {
-        flashnet::FlashnetError::RouteUnavailable {
-            reason: reason.to_string(),
-            temporary,
-        }
-        .into()
-    }
-
-    #[test]
-    fn keeps_whether_a_retry_can_succeed() {
-        assert!(matches!(
-            from_provider(true, "busy"),
-            SdkError::CrossChainRouteUnavailable {
-                temporary: true,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn the_message_names_the_case_before_the_provider_reason() {
-        assert_eq!(
-            from_provider(
-                true,
-                "This route is temporarily unavailable. Please try again later."
-            )
-            .to_string(),
-            "Cross-chain route temporarily unavailable: This route is temporarily unavailable. \
-             Please try again later."
-        );
-        assert_eq!(
-            from_provider(false, "Unsupported route").to_string(),
-            "Cross-chain route not supported: Unsupported route"
-        );
-    }
-}
+mod route_unavailable_tests;
 
 #[cfg(test)]
-mod invalid_request_tests {
-    use super::*;
-
-    #[test]
-    fn reads_the_same_as_a_plain_provider_error() {
-        let invalid: SdkError = flashnet::FlashnetError::InvalidRequest {
-            reason: "Unknown affiliateId: breez_ff".to_string(),
-            code: 400,
-        }
-        .into();
-        let plain: SdkError = flashnet::FlashnetError::Network {
-            reason: "Unknown affiliateId: breez_ff".to_string(),
-            code: Some(400),
-        }
-        .into();
-        assert!(matches!(invalid, SdkError::NetworkError(_)));
-        assert_eq!(invalid.to_string(), plain.to_string());
-    }
-
-    #[test]
-    fn an_affiliate_rejection_reads_the_same_as_a_plain_provider_error() {
-        let rejected: SdkError = flashnet::FlashnetError::AffiliateRejected {
-            reason: "Affiliate is disabled".to_string(),
-            code: 400,
-        }
-        .into();
-        let plain: SdkError = flashnet::FlashnetError::Network {
-            reason: "Affiliate is disabled".to_string(),
-            code: Some(400),
-        }
-        .into();
-        assert!(matches!(rejected, SdkError::NetworkError(_)));
-        assert_eq!(rejected.to_string(), plain.to_string());
-    }
-}
+mod invalid_request_tests;
 
 #[cfg(test)]
-mod token_allowance_error_tests {
-    use spark_wallet::{ServiceError, SparkWalletError, TokenAllowanceFailure};
-
-    use super::{SdkError, TokenAllowanceErrorReason};
-
-    #[test]
-    fn maps_allowance_refusals_to_reasons() {
-        let error = SdkError::from(SparkWalletError::ServiceError(
-            ServiceError::TokenAllowance {
-                failure: TokenAllowanceFailure::OverTotalLimit,
-                message: "metered amount exceeds the allowance remaining budget".to_string(),
-            },
-        ));
-        assert!(matches!(
-            &error,
-            SdkError::TokenAllowance {
-                reason: TokenAllowanceErrorReason::OverTotalLimit,
-                details,
-                ..
-            } if details == "metered amount exceeds the allowance remaining budget"
-        ));
-        assert_eq!(
-            error.to_string(),
-            "Token allowance error (OverTotalLimit): metered amount exceeds the allowance remaining \
-             budget"
-        );
-    }
-}
+mod token_allowance_error_tests;
 
 #[cfg(test)]
 #[cfg(not(target_family = "wasm"))]
-mod docs_url_tests {
-    use super::*;
+mod docs_url_tests;
 
-    fn errors_page() -> String {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../docs/breez-sdk/src/guide/errors.md");
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
-    }
-
-    fn has_section(page: &str, id: &str) -> bool {
-        page.contains(&format!("id=\"{id}\""))
-    }
-
-    /// `CrossChainDisabled` to `cross-chain-disabled`.
-    fn kebab_case(name: &str) -> String {
-        let mut id = String::new();
-        for c in name.chars() {
-            if c.is_ascii_uppercase() && !id.is_empty() {
-                id.push('-');
-            }
-            id.push(c.to_ascii_lowercase());
-        }
-        id
-    }
-
-    /// This file's `SdkError` definition.
-    fn sdk_error_source() -> &'static str {
-        let source = include_str!("error.rs");
-        let start = source
-            .find("pub enum SdkError {")
-            .expect("SdkError definition");
-        let body = &source[start..];
-        &body[..body.find("\n}\n").expect("end of SdkError")]
-    }
-
-    fn sdk_error_variants() -> Vec<String> {
-        sdk_error_source()
-            .lines()
-            .filter_map(|line| {
-                let name = line.strip_prefix("    ")?;
-                let name: String = name
-                    .chars()
-                    .take_while(char::is_ascii_alphanumeric)
-                    .collect();
-                name.starts_with(|c: char| c.is_ascii_uppercase())
-                    .then_some(name)
-            })
-            .collect()
-    }
-
-    /// One of each variant that links to the guide, from its constructor.
-    fn linked_errors() -> Vec<SdkError> {
-        vec![
-            SdkError::cross_chain_amount_out_of_range(String::new(), true, None, None),
-            SdkError::cross_chain_route_unavailable(String::new(), true),
-            SdkError::cross_chain_disabled(),
-            SdkError::max_deposit_claim_fee_exceeded(String::new(), 0, None, 0),
-            SdkError::deposit_too_small(String::new(), 0),
-            SdkError::deposit_claim_in_progress(String::new(), 0),
-            SdkError::refund_replacement_fee_too_low(0, 0),
-            SdkError::insufficient_cpfp_funds(0),
-            SdkError::token_allowance(TokenAllowanceErrorReason::NotFound, String::new()),
-        ]
-    }
-
-    #[test]
-    fn every_linked_variant_points_at_its_own_section_of_the_errors_page() {
-        let page = errors_page();
-        let errors = linked_errors();
-        assert_eq!(
-            errors.len(),
-            sdk_error_source().matches("docs_url: String,").count(),
-            "linked_errors() must list every variant with a docs_url field"
-        );
-        for err in errors {
-            let name: String = format!("{err:?}")
-                .chars()
-                .take_while(char::is_ascii_alphanumeric)
-                .collect();
-            let url = err
-                .docs_url()
-                .unwrap_or_else(|| panic!("{name} has no docs_url"));
-            let anchor = url
-                .strip_prefix(docs_url::SECTION_PREFIX)
-                .unwrap_or_else(|| panic!("{url} is not a section of the errors page"));
-            assert_eq!(anchor, kebab_case(&name), "{name} links to another section");
-            assert!(
-                has_section(&page, anchor),
-                "errors.md has no section #{anchor}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_sdk_error_variant_has_a_section_on_the_errors_page() {
-        let page = errors_page();
-        let variants = sdk_error_variants();
-        assert!(variants.contains(&"CrossChainDisabled".to_string()));
-        let missing: Vec<String> = variants
-            .iter()
-            .map(|v| kebab_case(v))
-            .filter(|id| !has_section(&page, id))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "errors.md has no section for: {missing:?}"
-        );
-    }
-
-    #[test]
-    fn messages_leave_the_link_to_docs_url() {
-        for err in linked_errors() {
-            assert!(!err.to_string().contains("https://"), "{err:?}");
-        }
-    }
-}
+#[cfg(test)]
+mod spark_wallet_error_tests;

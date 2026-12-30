@@ -10,13 +10,14 @@ use crate::services::{
 };
 use crate::signer::{
     OperatorRecipient, PrepareLightningReceiveRequest, PrepareTransferRequest, PreparedTransfer,
-    SecretToSplit, Signer, SparkSigner,
+    SparkSigner,
 };
 use crate::ssp::{
     LightningReceiveRequestStatus, RequestLightningReceiveInput, RequestLightningSendInput,
     ServiceProvider,
 };
 use crate::utils::preimage_swap::{SwapNodesForPreimageRequest, swap_nodes_for_preimage};
+use crate::utils::secret_sharing;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::PublicKey;
 use hex::ToHex;
@@ -24,17 +25,18 @@ use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef};
 use platform_utils::time::SystemTime;
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
+use utils::amount::{msat_to_sat_ceil, sat_to_msat};
 
 use super::models::LightningSendRequestStatus;
 
 const DEFAULT_RECEIVE_EXPIRY_SECS: u32 = 60 * 60 * 24 * 30; // 30 days
 const DEFAULT_SEND_EXPIRY_SECS: u64 = 60 * 60 * 24 * 16; // 16 days
-const RECEIVER_IDENTITY_PUBLIC_KEY_SHORT_CHANNEL_ID: u64 = 17592187092992000001;
+const RECEIVER_IDENTITY_PUBLIC_KEY_SHORT_CHANNEL_ID: u64 = 17_592_187_092_992_000_001;
 
 /// Splits `preimage` into verifiable secret shares, encrypts each for its operator,
 /// and stores them at the coordinator under its payment hash. Storing the shares is
@@ -48,46 +50,85 @@ const RECEIVER_IDENTITY_PUBLIC_KEY_SHORT_CHANNEL_ID: u64 = 17592187092992000001;
 /// against the swap's receiver.
 pub async fn store_preimage_shares(
     operator_pool: &OperatorPool,
-    signer: &Arc<dyn Signer>,
     split_secret_threshold: u32,
     preimage: &Preimage,
     invoice_string: String,
     identity_pubkey: PublicKey,
 ) -> Result<(), ServiceError> {
-    let shares = signer
-        .split_secret_with_proofs(
-            &SecretToSplit::Preimage(preimage.to_vec()),
-            split_secret_threshold,
-            operator_pool.len(),
-        )
-        .await?;
+    let encrypted_shares =
+        encrypt_preimage_shares(operator_pool, split_secret_threshold, preimage)?;
+    store_encrypted_preimage_shares(
+        operator_pool,
+        split_secret_threshold,
+        preimage.compute_hash(),
+        encrypted_shares,
+        invoice_string,
+        identity_pubkey,
+    )
+    .await
+}
 
-    // Build the encrypted preimage shares map for the V2 endpoint: one ECIES blob
-    // per operator, keyed by that operator's identifier.
-    let mut encrypted_shares: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (operator, share) in operator_pool.get_all_operators().zip(shares) {
-        let secret_share_proto = SecretShare {
-            secret_share: share.secret_share.share.to_bytes().to_vec(),
-            proofs: share
-                .proofs
-                .iter()
-                .map(|p| p.to_sec1_bytes().to_vec())
-                .collect(),
-        };
-        let proto_bytes = secret_share_proto.encode_to_vec();
-        let public_key_bytes = operator.identity_public_key.serialize_uncompressed();
-        let encrypted = ::utils::ecies::encrypt(&public_key_bytes, &proto_bytes)
+/// One ECIES-encrypted share of `preimage` per operator, keyed by the operator's
+/// identifier.
+fn encrypt_preimage_shares(
+    operator_pool: &OperatorPool,
+    split_secret_threshold: u32,
+    preimage: &Preimage,
+) -> Result<HashMap<String, Vec<u8>>, ServiceError> {
+    let shares = secret_sharing::split_secret_with_proofs(
+        &preimage_scalar(preimage)?,
+        split_secret_threshold as usize,
+        operator_pool.len(),
+    )?;
+
+    operator_pool
+        .get_all_operators()
+        .zip(shares)
+        .map(|(operator, share)| {
+            let secret_share_proto = SecretShare {
+                secret_share: share.secret_share.share.to_bytes().to_vec(),
+                proofs: share
+                    .proofs
+                    .iter()
+                    .map(|p| p.to_sec1_bytes().to_vec())
+                    .collect(),
+            };
+            let encrypted = ::utils::ecies::encrypt(
+                &operator.identity_public_key.serialize_uncompressed(),
+                &secret_share_proto.encode_to_vec(),
+            )
             .map_err(|e| ServiceError::Generic(format!("ECIES encryption failed: {e}")))?;
-        let operator_identifier = hex::encode(operator.identifier.serialize());
-        encrypted_shares.insert(operator_identifier, encrypted);
-    }
+            Ok((hex::encode(operator.identifier.serialize()), encrypted))
+        })
+        .collect()
+}
 
+/// The operators rebuild the preimage from its shares as a secp256k1 scalar.
+fn preimage_scalar(preimage: &Preimage) -> Result<k256::Scalar, ServiceError> {
+    secret_sharing::from_bytes_to_scalar(&preimage.to_vec())
+        .ok()
+        .filter(|scalar| *scalar != k256::Scalar::ZERO)
+        .ok_or_else(|| {
+            ServiceError::InvalidInput(
+                "preimage must be nonzero and below the secp256k1 group order".to_string(),
+            )
+        })
+}
+
+async fn store_encrypted_preimage_shares(
+    operator_pool: &OperatorPool,
+    split_secret_threshold: u32,
+    payment_hash: sha256::Hash,
+    encrypted_preimage_shares: HashMap<String, Vec<u8>>,
+    invoice_string: String,
+    identity_pubkey: PublicKey,
+) -> Result<(), ServiceError> {
     operator_pool
         .get_coordinator()
         .client
         .store_preimage_share_v2(StorePreimageShareV2Request {
-            payment_hash: preimage.compute_hash().to_byte_array().to_vec(),
-            encrypted_preimage_shares: encrypted_shares.into_iter().collect(),
+            payment_hash: payment_hash.to_byte_array().to_vec(),
+            encrypted_preimage_shares,
             threshold: split_secret_threshold,
             invoice_string,
             user_identity_public_key: identity_pubkey.serialize().to_vec(),
@@ -114,6 +155,21 @@ impl InvoiceDescription {
     }
 }
 
+/// The preimage of a new Lightning invoice, and who holds it.
+#[derive(Debug, Clone)]
+pub enum InvoicePreimage {
+    /// The signer generates the preimage. The operators receive its shares, so the
+    /// SSP can settle a payment while the receiver is offline.
+    FromSigner,
+    /// A preimage the receiver supplies. The operators receive its shares, as with a
+    /// signer-generated preimage.
+    FromCaller(Preimage),
+    /// The hash of a preimage the receiver keeps. The operators receive no shares,
+    /// so the SSP holds the HTLC until the receiver provides the preimage, or until
+    /// the HTLC expires.
+    Hodl(sha256::Hash),
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LightningSendPayment {
     pub id: String,
@@ -126,6 +182,16 @@ pub struct LightningSendPayment {
     pub status: LightningSendStatus,
     pub transfer_id: Option<TransferId>,
     pub payment_preimage: Option<String>,
+}
+
+/// The amounts of a Lightning send, named so the two cannot trade places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightningSendAmounts {
+    /// The sats to pay. Unset pays the invoice's own amount; an invoice without
+    /// one needs it.
+    pub amount_sat: Option<u64>,
+    /// The most the payer pays the provider in fees. Unset accepts any fee.
+    pub max_fee_sat: Option<u64>,
 }
 
 #[derive(Debug, Copy, Clone, Deserialize, Serialize)]
@@ -261,7 +327,9 @@ impl TryFrom<crate::ssp::LightningReceiveRequest> for LightningReceivePayment {
 
 pub struct PayLightningResult {
     pub transfer: Transfer,
-    pub lightning_send_payment: LightningSendPayment,
+    /// Unset when the request for the SSP to pay failed. The operators hold the
+    /// leaves for it by then, and `resume_lightning_send` asks again.
+    pub lightning_send_payment: Option<LightningSendPayment>,
     pub payment_hash: sha256::Hash,
 }
 
@@ -296,7 +364,7 @@ fn validate_received_invoice(
     }
     // A zero request asks for an amountless invoice, so a fixed amount is as much
     // of a mismatch as the wrong one: it pins the payer to an amount we never asked for.
-    let expected_amount_msats = (amount_sats > 0).then(|| amount_sats.saturating_mul(1000));
+    let expected_amount_msats = (amount_sats > 0).then(|| sat_to_msat(amount_sats));
     if decoded_invoice.amount_milli_satoshis() != expected_amount_msats {
         return Err(ServiceError::ValidationError(
             "SSP invoice amount does not match the requested amount".to_string(),
@@ -404,56 +472,7 @@ impl LightningService {
         &self,
         amount_sats: u64,
         description: Option<InvoiceDescription>,
-        preimage: Option<Vec<u8>>,
-        expiry_secs: Option<u32>,
-        include_spark_address: bool,
-        identity_pubkey: Option<PublicKey>,
-    ) -> Result<LightningReceivePayment, ServiceError> {
-        self.create_lightning_invoice_inner(
-            amount_sats,
-            description,
-            preimage,
-            None,
-            expiry_secs,
-            include_spark_address,
-            identity_pubkey,
-        )
-        .await
-    }
-
-    /// Creates a HODL lightning invoice using an externally-provided payment hash.
-    /// No preimage shares are stored with operators, so the SSP will hold the HTLC
-    /// until `provide_preimage` is called with the matching preimage, or the HTLC expires.
-    ///
-    /// Spark addresses are never included in HODL invoices because a direct Spark
-    /// transfer would bypass the Lightning HTLC hold mechanism entirely.
-    pub async fn create_hodl_lightning_invoice(
-        &self,
-        amount_sats: u64,
-        description: Option<InvoiceDescription>,
-        payment_hash: sha256::Hash,
-        expiry_secs: Option<u32>,
-        identity_pubkey: Option<PublicKey>,
-    ) -> Result<LightningReceivePayment, ServiceError> {
-        self.create_lightning_invoice_inner(
-            amount_sats,
-            description,
-            None,
-            Some(payment_hash),
-            expiry_secs,
-            false,
-            identity_pubkey,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn create_lightning_invoice_inner(
-        &self,
-        amount_sats: u64,
-        description: Option<InvoiceDescription>,
-        preimage: Option<Vec<u8>>,
-        external_payment_hash: Option<sha256::Hash>,
+        preimage: InvoicePreimage,
         expiry_secs: Option<u32>,
         include_spark_address: bool,
         identity_pubkey: Option<PublicKey>,
@@ -474,20 +493,10 @@ impl LightningService {
             None => self.spark_signer.get_identity_public_key().await?,
         };
 
-        let is_hodl = external_payment_hash.is_some();
-        if !is_hodl && preimage.is_some() {
-            return Err(ServiceError::InvalidInput(
-                "external preimage is not supported; the signer generates it in-enclave"
-                    .to_string(),
-            ));
-        }
-
-        // For non-HODL invoices the signer generates the preimage in-enclave
-        // (it never leaves), returning its hash plus the per-operator encrypted
-        // preimage shares to store with the coordinator.
-        let (payment_hash, prepared_receive) = match external_payment_hash {
-            Some(hash) => (hash, None),
-            None => {
+        let (payment_hash, encrypted_preimage_shares) = match preimage {
+            // The signer generates the preimage in-enclave (it never leaves),
+            // returning its hash plus the per-operator encrypted preimage shares.
+            InvoicePreimage::FromSigner => {
                 let prepared = self
                     .spark_signer
                     .prepare_lightning_receive(PrepareLightningReceiveRequest {
@@ -495,11 +504,30 @@ impl LightningService {
                         threshold: self.split_secret_threshold,
                     })
                     .await?;
+                let encrypted_preimage_shares = prepared
+                    .operator_preimage_packages
+                    .into_iter()
+                    .map(|p| {
+                        (
+                            hex::encode(p.operator_identifier.serialize()),
+                            p.encrypted_package,
+                        )
+                    })
+                    .collect();
                 (
                     sha256::Hash::from_byte_array(prepared.payment_hash),
-                    Some(prepared),
+                    Some(encrypted_preimage_shares),
                 )
             }
+            InvoicePreimage::FromCaller(preimage) => (
+                preimage.compute_hash(),
+                Some(encrypt_preimage_shares(
+                    &self.operator_pool,
+                    self.split_secret_threshold,
+                    &preimage,
+                )?),
+            ),
+            InvoicePreimage::Hodl(payment_hash) => (payment_hash, None),
         };
 
         let expiry = expiry_secs.unwrap_or(DEFAULT_RECEIVE_EXPIRY_SECS);
@@ -543,34 +571,16 @@ impl LightningService {
             identity_pubkey,
         )?;
 
-        if let Some(prepared) = prepared_receive {
-            // The signer already Feldman-split the preimage and ECIES-encrypted
-            // a share per operator; just forward them to the coordinator.
-            let encrypted_preimage_shares: std::collections::HashMap<String, Vec<u8>> = prepared
-                .operator_preimage_packages
-                .into_iter()
-                .map(|p| {
-                    (
-                        hex::encode(p.operator_identifier.serialize()),
-                        p.encrypted_package,
-                    )
-                })
-                .collect();
-
-            self.operator_pool
-                .get_coordinator()
-                .client
-                .store_preimage_share_v2(StorePreimageShareV2Request {
-                    payment_hash: payment_hash.to_byte_array().to_vec(),
-                    encrypted_preimage_shares,
-                    threshold: self.split_secret_threshold,
-                    invoice_string: invoice.invoice.encoded_invoice.clone(),
-                    user_identity_public_key: identity_pubkey.serialize().to_vec(),
-                })
-                .await
-                .map_err(|e: crate::operator::rpc::OperatorRpcError| {
-                    ServiceError::PreimageShareStoreFailed(e.to_string())
-                })?;
+        if let Some(encrypted_preimage_shares) = encrypted_preimage_shares {
+            store_encrypted_preimage_shares(
+                &self.operator_pool,
+                self.split_secret_threshold,
+                payment_hash,
+                encrypted_preimage_shares,
+                invoice.invoice.encoded_invoice.clone(),
+                identity_pubkey,
+            )
+            .await?;
         }
 
         invoice.try_into()
@@ -603,6 +613,7 @@ impl LightningService {
         prepared: Option<PreparedTransfer>,
     ) -> Result<PayLightningResult, ServiceError> {
         let ssp_identity_public_key = self.ssp_client.identity_public_key();
+        #[allow(clippy::arithmetic_side_effects)] // now plus a constant expiry
         let expiry_time = SystemTime::now() + Duration::from_secs(DEFAULT_SEND_EXPIRY_SECS);
         let decoded_invoice = Bolt11Invoice::from_str(invoice)
             .map_err(|err| ServiceError::InvoiceDecodingError(err.to_string()))?;
@@ -665,14 +676,22 @@ impl LightningService {
             }
         };
 
-        self.request_lightning_send_result(
+        // The operators hold the leaves for this send from here on. An error would
+        // tell the caller that nothing was sent, and a second send would pay twice
+        // or find the wallet short.
+        let lightning_send_payment = self
+            .request_lightning_send(&transfer, transfer_id, invoice, amount_to_send)
+            .await
+            .inspect_err(|e| {
+                warn!("The request for the SSP to pay transfer {transfer_id} failed: {e:?}");
+            })
+            .ok();
+
+        Ok(PayLightningResult {
             transfer,
-            transfer_id,
-            invoice,
-            amount_to_send,
+            lightning_send_payment,
             payment_hash,
-        )
-        .await
+        })
     }
 
     /// Asks the SSP to pay a send whose preimage swap is already committed with
@@ -704,15 +723,15 @@ impl LightningService {
             .map_err(|err| ServiceError::InvoiceDecodingError(err.to_string()))?;
         let payment_hash = *decoded_invoice.payment_hash();
 
-        self.request_lightning_send_result(
+        let lightning_send_payment = self
+            .request_lightning_send(&transfer, transfer_id, invoice, amount_to_send)
+            .await?;
+
+        Ok(Some(PayLightningResult {
             transfer,
-            transfer_id,
-            invoice,
-            amount_to_send,
+            lightning_send_payment: Some(lightning_send_payment),
             payment_hash,
-        )
-        .await
-        .map(Some)
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -739,14 +758,13 @@ impl LightningService {
         .await
     }
 
-    async fn request_lightning_send_result(
+    async fn request_lightning_send(
         &self,
-        transfer: Transfer,
+        transfer: &Transfer,
         transfer_id: &TransferId,
         invoice: &str,
         amount_to_send: Option<u64>,
-        payment_hash: sha256::Hash,
-    ) -> Result<PayLightningResult, ServiceError> {
+    ) -> Result<LightningSendPayment, ServiceError> {
         let mut lightning_send_payment: LightningSendPayment = self
             .ssp_client
             .request_lightning_send(RequestLightningSendInput {
@@ -766,11 +784,7 @@ impl LightningService {
             lightning_send_payment.transfer_id = Some(transfer.id.clone());
         }
 
-        Ok(PayLightningResult {
-            lightning_send_payment,
-            transfer,
-            payment_hash,
-        })
+        Ok(lightning_send_payment)
     }
 
     pub fn prepare_lightning_send(
@@ -822,8 +836,7 @@ impl LightningService {
     pub async fn validate_payment(
         &self,
         invoice: &str,
-        max_fee_sat: Option<u64>,
-        amount_to_send: Option<u64>,
+        amounts: LightningSendAmounts,
         prefer_spark: bool,
     ) -> Result<(u64, Option<SparkAddress>), ServiceError> {
         let decoded_invoice = Bolt11Invoice::from_str(invoice)
@@ -836,7 +849,7 @@ impl LightningService {
         }
 
         // get the invoice amount in sats, then validate the amount
-        let to_pay_sat = get_invoice_amount_sats(&decoded_invoice, amount_to_send)?;
+        let to_pay_sat = get_invoice_amount_sats(&decoded_invoice, amounts.amount_sat)?;
         if prefer_spark && let Some(receiver_address) = self.extract_spark_address(&decoded_invoice)
         {
             return Ok((to_pay_sat, Some(receiver_address)));
@@ -850,7 +863,7 @@ impl LightningService {
         let fee_sat = fee_estimate
             .as_sats()
             .map_err(|_| ServiceError::Generic("Failed to parse fee".to_string()))?;
-        if let Some(max_fee_sat) = max_fee_sat
+        if let Some(max_fee_sat) = amounts.max_fee_sat
             && fee_sat > max_fee_sat
         {
             return Err(ServiceError::ValidationError(format!(
@@ -858,7 +871,7 @@ impl LightningService {
             )));
         }
 
-        Ok((fee_sat + to_pay_sat, None))
+        Ok((fee_sat.saturating_add(to_pay_sat), None))
     }
 
     pub fn extract_spark_address_from_invoice(
@@ -950,10 +963,8 @@ fn get_invoice_amount_sats(
     invoice: &Bolt11Invoice,
     amount_to_send: Option<u64>,
 ) -> Result<u64, ServiceError> {
-    let invoice_amount_sats = invoice
-        .amount_milli_satoshis()
-        .unwrap_or_default()
-        .div_ceil(1000);
+    // amount: an amountless invoice reads as zero, which needs `amount_to_send` below.
+    let invoice_amount_sats = msat_to_sat_ceil(invoice.amount_milli_satoshis().unwrap_or_default());
     let to_pay_sat = amount_to_send.unwrap_or(invoice_amount_sats);
     if to_pay_sat == 0 {
         return Err(ServiceError::ValidationError(
@@ -970,453 +981,13 @@ fn get_invoice_amount_sats(
 }
 
 #[cfg(test)]
-mod validate_received_invoice_tests {
-    use super::{
-        ServiceError, SparkAddress, validate_received_invoice, validate_received_spark_address,
-    };
-    use bitcoin::hashes::{Hash, sha256};
-    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
-    use lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder, PaymentSecret};
-
-    const EXPIRY_SECS: u32 = 3600;
-
-    fn pubkey(byte: u8) -> PublicKey {
-        let secp = Secp256k1::new();
-        SecretKey::from_slice(&[byte; 32])
-            .unwrap()
-            .public_key(&secp)
-    }
-
-    fn hash(byte: u8) -> sha256::Hash {
-        sha256::Hash::from_byte_array([byte; 32])
-    }
-
-    fn invoice(
-        currency: Currency,
-        payment_hash: sha256::Hash,
-        amount_msat: Option<u64>,
-        desc_hash: Option<sha256::Hash>,
-    ) -> Bolt11Invoice {
-        let secp = Secp256k1::new();
-        let key = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let sign = |m: &_| secp.sign_ecdsa_recoverable(m, &key);
-        // `InvoiceBuilder` encodes description kind and amount in its type, so no
-        // shared base builder is possible and each arm chains in full. Only one arm
-        // runs, so `sign` moving into each is fine.
-        match (desc_hash, amount_msat) {
-            (Some(dh), Some(amt)) => InvoiceBuilder::new(currency)
-                .description_hash(dh)
-                .payment_hash(payment_hash)
-                .payment_secret(PaymentSecret([0x22; 32]))
-                .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))
-                .min_final_cltv_expiry_delta(144)
-                .expiry_time(std::time::Duration::from_secs(EXPIRY_SECS as u64))
-                .amount_milli_satoshis(amt)
-                .build_signed(sign)
-                .unwrap(),
-            (Some(dh), None) => InvoiceBuilder::new(currency)
-                .description_hash(dh)
-                .payment_hash(payment_hash)
-                .payment_secret(PaymentSecret([0x22; 32]))
-                .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))
-                .min_final_cltv_expiry_delta(144)
-                .expiry_time(std::time::Duration::from_secs(EXPIRY_SECS as u64))
-                .build_signed(sign)
-                .unwrap(),
-            (None, Some(amt)) => InvoiceBuilder::new(currency)
-                .description("test".to_string())
-                .payment_hash(payment_hash)
-                .payment_secret(PaymentSecret([0x22; 32]))
-                .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))
-                .min_final_cltv_expiry_delta(144)
-                .expiry_time(std::time::Duration::from_secs(EXPIRY_SECS as u64))
-                .amount_milli_satoshis(amt)
-                .build_signed(sign)
-                .unwrap(),
-            (None, None) => InvoiceBuilder::new(currency)
-                .description("test".to_string())
-                .payment_hash(payment_hash)
-                .payment_secret(PaymentSecret([0x22; 32]))
-                .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))
-                .min_final_cltv_expiry_delta(144)
-                .expiry_time(std::time::Duration::from_secs(EXPIRY_SECS as u64))
-                .build_signed(sign)
-                .unwrap(),
-        }
-    }
-
-    /// Assert the validation failed, and specifically on the guard identified by
-    /// `needle`. Every check returns `ValidationError`, so asserting the message
-    /// keyword proves the intended guard fired rather than an unrelated one.
-    fn assert_rejected(result: Result<(), ServiceError>, needle: &str) {
-        match result {
-            Err(ServiceError::ValidationError(msg)) => assert!(
-                msg.contains(needle),
-                "expected a `{needle}` validation error, got: {msg}"
-            ),
-            other => panic!("expected a `{needle}` ValidationError, got: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn accepts_matching_invoice() {
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), None);
-        assert!(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                50,
-                None,
-                None,
-                EXPIRY_SECS
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn rejects_payment_hash_mismatch() {
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), None);
-        assert_rejected(
-            validate_received_invoice(
-                &inv,
-                hash(2),
-                bitcoin::Network::Regtest,
-                50,
-                None,
-                None,
-                EXPIRY_SECS,
-            ),
-            "payment hash",
-        );
-    }
-
-    #[test]
-    fn rejects_network_mismatch() {
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), None);
-        assert_rejected(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Bitcoin,
-                50,
-                None,
-                None,
-                EXPIRY_SECS,
-            ),
-            "network",
-        );
-    }
-
-    #[test]
-    fn rejects_amount_mismatch() {
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), None);
-        assert_rejected(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                60,
-                None,
-                None,
-                EXPIRY_SECS,
-            ),
-            "amount",
-        );
-    }
-
-    #[test]
-    fn accepts_amountless_invoice_when_amountless_requested() {
-        let inv = invoice(Currency::Regtest, hash(1), None, None);
-        assert!(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                0,
-                None,
-                None,
-                EXPIRY_SECS
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn accepts_matching_description_hash() {
-        let dh = hash(9);
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), Some(dh));
-        assert!(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                50,
-                Some(dh.to_byte_array()),
-                None,
-                EXPIRY_SECS,
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn rejects_description_hash_mismatch() {
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), Some(hash(9)));
-        assert_rejected(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                50,
-                Some(hash(8).to_byte_array()),
-                None,
-                EXPIRY_SECS,
-            ),
-            "description hash",
-        );
-    }
-
-    #[test]
-    fn rejects_direct_description_when_hash_requested() {
-        // The invoice carries a plain-text description, but we requested a
-        // description hash: the wrong description *type* must be rejected too.
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), None);
-        assert_rejected(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                50,
-                Some(hash(9).to_byte_array()),
-                None,
-                EXPIRY_SECS,
-            ),
-            "description hash",
-        );
-    }
-
-    #[test]
-    fn rejects_fixed_amount_when_amountless_requested() {
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), None);
-        assert_rejected(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                0,
-                None,
-                None,
-                EXPIRY_SECS,
-            ),
-            "amount",
-        );
-    }
-
-    /// Memo and expiry are advisory, so a mismatch must still return `Ok`.
-    #[test]
-    fn memo_and_expiry_mismatch_are_accepted() {
-        // `invoice` builds a "test" description and an `EXPIRY_SECS` expiry.
-        let inv = invoice(Currency::Regtest, hash(1), Some(50_000), None);
-        assert!(
-            validate_received_invoice(
-                &inv,
-                hash(1),
-                bitcoin::Network::Regtest,
-                50,
-                None,
-                Some("not the memo we asked for"),
-                EXPIRY_SECS + 1,
-            )
-            .is_ok()
-        );
-    }
-
-    fn spark_address(byte: u8) -> SparkAddress {
-        SparkAddress::new(pubkey(byte), crate::core::Network::Regtest, None)
-    }
-
-    #[test]
-    fn accepts_requested_spark_address_matching_identity() {
-        assert!(
-            validate_received_spark_address(Some(&spark_address(0x11)), true, pubkey(0x11)).is_ok()
-        );
-    }
-
-    #[test]
-    fn rejects_requested_spark_address_for_another_identity() {
-        assert_rejected(
-            validate_received_spark_address(Some(&spark_address(0x22)), true, pubkey(0x11)),
-            "does not match our identity",
-        );
-    }
-
-    #[test]
-    fn rejects_missing_spark_address_when_requested() {
-        assert_rejected(
-            validate_received_spark_address(None, true, pubkey(0x11)),
-            "missing the requested Spark address",
-        );
-    }
-
-    /// A payer transfers straight to an address found in the invoice, so one we
-    /// never asked for is a redirect of the funds even when it names our identity.
-    #[test]
-    fn rejects_unrequested_spark_address() {
-        assert_rejected(
-            validate_received_spark_address(Some(&spark_address(0x22)), false, pubkey(0x11)),
-            "not requested",
-        );
-        assert_rejected(
-            validate_received_spark_address(Some(&spark_address(0x11)), false, pubkey(0x11)),
-            "not requested",
-        );
-    }
-
-    #[test]
-    fn accepts_absent_spark_address_when_not_requested() {
-        assert!(validate_received_spark_address(None, false, pubkey(0x11)).is_ok());
-    }
-}
+mod validate_received_invoice_tests;
 
 #[cfg(test)]
-mod get_invoice_amount_sats_tests {
-    use super::{ServiceError, get_invoice_amount_sats};
-    use bitcoin::hashes::{Hash, sha256};
-    use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use lightning_invoice::{Bolt11Invoice, Currency, InvoiceBuilder, PaymentSecret};
-
-    fn invoice(amount_msat: Option<u64>) -> Bolt11Invoice {
-        let secp = Secp256k1::new();
-        let key = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let sign = |m: &_| secp.sign_ecdsa_recoverable(m, &key);
-        let builder = InvoiceBuilder::new(Currency::Bitcoin)
-            .description("test".to_string())
-            .payment_hash(sha256::Hash::from_byte_array([0x33; 32]))
-            .payment_secret(PaymentSecret([0x22; 32]))
-            .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))
-            .min_final_cltv_expiry_delta(144);
-        match amount_msat {
-            Some(amt) => builder
-                .amount_milli_satoshis(amt)
-                .build_signed(sign)
-                .unwrap(),
-            None => builder.build_signed(sign).unwrap(),
-        }
-    }
-
-    #[test]
-    fn rounds_a_sub_sat_remainder_up() {
-        assert_eq!(
-            get_invoice_amount_sats(&invoice(Some(1_500)), None).unwrap(),
-            2
-        );
-        assert_eq!(get_invoice_amount_sats(&invoice(Some(1)), None).unwrap(), 1);
-        assert_eq!(
-            get_invoice_amount_sats(&invoice(Some(2_000)), None).unwrap(),
-            2
-        );
-    }
-
-    #[test]
-    fn accepts_the_rounded_up_invoice_amount() {
-        assert_eq!(
-            get_invoice_amount_sats(&invoice(Some(1_500)), Some(2)).unwrap(),
-            2
-        );
-    }
-
-    #[test]
-    fn rejects_an_amount_below_the_rounded_up_invoice_amount() {
-        assert!(matches!(
-            get_invoice_amount_sats(&invoice(Some(1_500)), Some(1)),
-            Err(ServiceError::ValidationError(_))
-        ));
-    }
-
-    #[test]
-    fn rejects_an_amountless_invoice_without_an_amount() {
-        assert!(matches!(
-            get_invoice_amount_sats(&invoice(None), None),
-            Err(ServiceError::ValidationError(_))
-        ));
-    }
-}
+mod get_invoice_amount_sats_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    const EVERY_STATUS: [TransferStatus; 12] = [
-        TransferStatus::SenderInitiated,
-        TransferStatus::SenderKeyTweakPending,
-        TransferStatus::SenderKeyTweaked,
-        TransferStatus::ReceiverKeyTweaked,
-        TransferStatus::ReceiverRefundSigned,
-        TransferStatus::Completed,
-        TransferStatus::Expired,
-        TransferStatus::Returned,
-        TransferStatus::SenderInitiatedCoordinator,
-        TransferStatus::ReceiverKeyTweakLocked,
-        TransferStatus::ReceiverKeyTweakApplied,
-        TransferStatus::ApplyingSenderKeyTweak,
-    ];
-
-    const EVERY_TYPE: [TransferType; 8] = [
-        TransferType::PreimageSwap,
-        TransferType::CooperativeExit,
-        TransferType::Transfer,
-        TransferType::UtxoSwap,
-        TransferType::Swap,
-        TransferType::CounterSwap,
-        TransferType::PrimarySwapV3,
-        TransferType::CounterSwapV3,
-    ];
-
-    /// The money-critical case: a Spark-routed send pays the invoice itself, so
-    /// resuming one would pay the same invoice a second time over Lightning.
-    #[test]
-    fn only_preimage_swaps_resume() {
-        for transfer_type in EVERY_TYPE {
-            for status in EVERY_STATUS {
-                if transfer_type != TransferType::PreimageSwap {
-                    assert!(
-                        !is_resumable_send(transfer_type, status),
-                        "{transfer_type:?} at {status} must never be resumed"
-                    );
-                }
-            }
-        }
-    }
-
-    /// A settled or released transfer has no leaves left under the preimage
-    /// condition, so asking the SSP to pay again would open a request against
-    /// leaves that are gone.
-    #[test]
-    fn terminal_preimage_swaps_do_not_resume() {
-        for status in [
-            TransferStatus::Completed,
-            TransferStatus::Expired,
-            TransferStatus::Returned,
-        ] {
-            assert!(!is_resumable_send(TransferType::PreimageSwap, status));
-        }
-    }
-
-    #[test]
-    fn in_flight_preimage_swaps_resume() {
-        for status in EVERY_STATUS {
-            if matches!(
-                status,
-                TransferStatus::Completed | TransferStatus::Expired | TransferStatus::Returned
-            ) {
-                continue;
-            }
-            assert!(
-                is_resumable_send(TransferType::PreimageSwap, status),
-                "{status} still holds committed leaves and must resume"
-            );
-        }
-    }
-}
+#[cfg(test)]
+mod preimage_scalar_tests;
