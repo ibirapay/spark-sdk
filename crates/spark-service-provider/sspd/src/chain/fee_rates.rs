@@ -1,30 +1,33 @@
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use tokio::sync::Mutex;
+use bitcoin::FeeRate;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::fees::{FeeRateSource, MIN_FEE_RATE_SAT_PER_KW};
+use crate::fees::{FeeRateSource, MIN_FEE_RATE};
 
-use super::ChainClient;
+use super::{ChainClient, ChainError};
 
 /// Fees quoted seconds apart should agree, and the fee market does not move fast
-/// enough for a fresher rate to be worth a round trip per quote.
-const DEFAULT_TTL: Duration = Duration::from_secs(60);
+/// enough for a fresher rate to be worth a call to bitcoind.
+const REFRESH_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Deep enough that the estimate is a market rate rather than the next-block
 /// spike.
 const DEFAULT_CONF_TARGET: u32 = 6;
 
-/// How old the last rate can be and still stand in for a failed estimate: an
-/// older one may no longer match the market.
-const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How old the last rate can be while sspd still gives it out. An older rate
+/// may no longer match the market.
+const STALE_AFTER: Duration = Duration::from_mins(10);
 
+/// sspd refreshes the fee rate from bitcoind's estimate on a timer, so a caller
+/// gets the rate without a call to bitcoind.
 pub struct CachedFeeRates {
     chain: Arc<dyn ChainClient + Send + Sync>,
     conf_target: u32,
-    ttl: Duration,
-    cached: Mutex<Option<(Instant, u64)>>,
+    cached: Mutex<Option<(Instant, FeeRate)>>,
 }
 
 impl CachedFeeRates {
@@ -32,34 +35,39 @@ impl CachedFeeRates {
         Self {
             chain,
             conf_target: DEFAULT_CONF_TARGET,
-            ttl: DEFAULT_TTL,
             cached: Mutex::new(None),
+        }
+    }
+
+    pub async fn refresh(&self) -> Result<(), ChainError> {
+        let rate = self.chain.estimate_fee_rate(self.conf_target).await?;
+        *self.cached.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((Instant::now(), rate.max(MIN_FEE_RATE)));
+        Ok(())
+    }
+
+    pub async fn run(self: Arc<Self>, token: CancellationToken) {
+        loop {
+            tokio::select! {
+                () = token.cancelled() => return,
+                () = tokio::time::sleep(REFRESH_INTERVAL) => {}
+            }
+            if let Err(e) = self.refresh().await {
+                warn!("could not get a fee rate estimate, keeping the last rate: {e}");
+            }
         }
     }
 }
 
 #[async_trait::async_trait]
 impl FeeRateSource for CachedFeeRates {
-    async fn sat_per_kw(&self) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let mut cached = self.cached.lock().await;
-        if let Some((fetched_at, rate)) = *cached
-            && fetched_at.elapsed() < self.ttl
-        {
-            return Ok(rate);
-        }
-        match self.chain.estimate_fee_rate(self.conf_target).await {
-            Ok(rate) => {
-                let rate = rate.max(MIN_FEE_RATE_SAT_PER_KW);
-                *cached = Some((Instant::now(), rate));
-                Ok(rate)
-            }
-            Err(e) => match *cached {
-                Some((fetched_at, rate)) if fetched_at.elapsed() < STALE_AFTER => {
-                    warn!("fee rate estimate failed, using the last rate {rate} sat/kw: {e}");
-                    Ok(rate)
-                }
-                _ => Err(format!("no fee rate available: {e}").into()),
-            },
+    async fn fee_rate(&self) -> Result<FeeRate, Box<dyn std::error::Error + Send + Sync>> {
+        match *self.cached.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some((fetched_at, rate)) if fetched_at.elapsed() < STALE_AFTER => Ok(rate),
+            _ => Err("no fee rate available".into()),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -80,12 +80,12 @@ class EncryptingSessionStore: SessionStore {
 
     func getSession(serviceIdentityKey: String) async throws -> Session {
         let session = try await inner.getSession(serviceIdentityKey: serviceIdentityKey)
-        // Decrypt session.token here before returning it.
+        // Decrypt session.token and session.refreshToken here before returning it.
         return session
     }
 
     func setSession(serviceIdentityKey: String, session: Session) async throws {
-        // Encrypt session.token here before persisting it.
+        // Encrypt session.token and session.refreshToken here before persisting it.
         try await inner.setSession(serviceIdentityKey: serviceIdentityKey, session: session)
     }
 }
@@ -193,11 +193,25 @@ func initSdkServer() async throws -> BreezSdk {
     var config = defaultServerConfig(network: Network.mainnet)
     config.apiKey = "<breez api key>"
 
-    // Typically server-mode SDKs are built per request and share infrastructure
-    // (DB pool, REST chain service, SSP/Connection Manager) across instances.
-    // Pass the shared resources via the builder.
+    // At startup, create one shared SDK context. It holds the PostgreSQL (or
+    // MySQL) pool that every wallet's SDK uses, the SSP HTTP client and the
+    // gRPC channels to the Spark operators. See the "Customizing the SDK" page
+    // for the other shared resources, such as a REST chain service.
+    let postgresConfig = defaultPostgresStorageConfig(
+        connectionString: "host=localhost user=postgres dbname=spark"
+    )
+    let sdkContext = try await newSharedSdkContext(
+        config: SdkContextConfig(
+            network: config.network,
+            apiKey: config.apiKey,
+            storage: postgresStorage(config: postgresConfig)
+        )
+    )
+
+    // Per request, build the SDK from the shared context. The storage comes
+    // from the context, so do not set one on the builder.
     let builder = SdkBuilder(config: config, seed: seed)
-    await builder.withDefaultStorage(storageDir: "./.data")
+    await builder.withSharedContext(context: sdkContext)
     let sdk = try await builder.build()
     // ANCHOR_END: init-sdk-server
 
@@ -246,11 +260,12 @@ func serverModeRequestHandler(sdk: BreezSdk) async throws -> String {
     let response = try await sdk.receivePayment(
         request: ReceivePaymentRequest(
             paymentMethod: ReceivePaymentMethod.bolt11Invoice(
-                description: "<invoice description>",
+                description: Bolt11InvoiceDescription.memo(memo: "<invoice description>"),
                 amountSats: 5_000,
                 expirySecs: 3600,
                 paymentHash: nil,
-                receiverIdentityPublicKey: nil
+                receiverIdentityPublicKey: nil,
+                preimage: nil
             )
         ))
 

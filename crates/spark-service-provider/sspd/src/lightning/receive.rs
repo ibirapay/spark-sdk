@@ -13,20 +13,18 @@ use spark::operator::OperatorPool;
 use spark::operator::rpc::spark::PreimageRequestRole;
 use spark::services::{
     HtlcService, LeafKeyTweak, Preimage, PreimageRequestStatus, PreimageRequestWithTransfer,
-    QueryHtlcFilter, Transfer, TransferId, TransferStatus, TransferType,
+    QueryHtlcFilter, TransferId, TransferStatus, TransferType,
 };
-use spark::signer::LeafSigningKey;
 use spark::signer::Signer;
-use spark::tree::{
-    LeavesReservation, ReservationPurpose, ReserveResult, TargetAmounts, TreeNode, TreeNodeId,
-    TreeNodeStatus, TreeService, TreeStore,
-};
+use spark::tree::TreeNode;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
-use crate::handover::{HandoverOutcome, HandoverReservation, is_refusal, observe_handover};
-use crate::leaves::{LeafSigningKeys, release_reserved_leaves};
+use crate::handover::{HandoverOutcome, is_refusal, observe_handover};
+use crate::leaves::{self, LeafSigningKeys};
+use crate::pool::operator_view;
+use crate::postgresql::PostgresLeafStore;
 use crate::swap::select::decompose_into_powers_of_two;
 use crate::wakeup::Wakeup;
 
@@ -36,8 +34,6 @@ use super::node::{
 use super::repository::{HoldInvoiceStatus, LightningReceiveRecord, LightningStore};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
-const RECEIVE_BACKUP_INTERVAL: Duration = Duration::from_secs(60);
 
 const OPERATOR_EVENT_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
@@ -51,9 +47,9 @@ const EXPIRED_RECEIVES_PER_PASS: i64 = 100;
 
 /// Half the ten minute block target, so the margin keeps its confidence while
 /// blocks come up to twice as fast as the target.
-const ASSUMED_BLOCK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const ASSUMED_BLOCK_INTERVAL: Duration = Duration::from_mins(5);
 
-const SETTLE_HEADROOM: Duration = Duration::from_secs(10 * 60);
+const SETTLE_HEADROOM: Duration = Duration::from_mins(10);
 
 const MARGIN_CONFIDENCE: f64 = 0.99;
 
@@ -217,7 +213,6 @@ impl LightningReceiveService {
             encoded_invoice,
             transfer_id: None,
             transfer_amount_sats: None,
-            reservation: None,
             preimage: None,
             invoice_status: HoldInvoiceStatus::Pending,
             expires_at,
@@ -283,13 +278,15 @@ pub struct ReceiveWorkerDeps {
     pub operator_pool: Arc<OperatorPool>,
     pub signer: Arc<dyn Signer>,
     pub htlc_service: Arc<HtlcService>,
-    pub tree_service: Arc<dyn TreeService>,
-    pub tree_store: Arc<dyn TreeStore>,
+    pub leaf_store: Arc<PostgresLeafStore>,
     pub key_resolver: Arc<dyn LeafSigningKeys>,
     pub network: spark::Network,
     pub wakeup: Wakeup,
     pub leaf_transfer_expiry: Duration,
     pub largest_denomination: u64,
+    /// The longest the worker waits before checking again on its own. Paid
+    /// invoices and the coordinator's events wake it sooner.
+    pub backup_interval: Duration,
 }
 
 pub async fn run_receive_loop(deps: ReceiveWorkerDeps, token: CancellationToken) {
@@ -301,7 +298,7 @@ pub async fn run_receive_loop(deps: ReceiveWorkerDeps, token: CancellationToken)
                 return;
             }
             () = deps.wakeup.waited() => {}
-            () = tokio::time::sleep(RECEIVE_BACKUP_INTERVAL) => {}
+            () = tokio::time::sleep(deps.backup_interval) => {}
         }
         if let Err(e) = process_pending_receives(&deps).await {
             error!("Lightning receive check failed: {e}");
@@ -351,6 +348,7 @@ pub async fn wake_on_handover_events(
 }
 
 pub async fn process_pending_receives(deps: &ReceiveWorkerDeps) -> Result<(), BoxError> {
+    debug!("lightning receive: checking the pending receives");
     let paid: Vec<sha256::Hash> = deps
         .node
         .paid_hold_invoices()
@@ -380,12 +378,9 @@ async fn process_receive(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
 ) -> Result<(), BoxError> {
-    match (&record.transfer_id, &record.reservation) {
-        (None, _) => give_leaves(deps, record).await,
-        (Some(transfer_id), Some(reservation)) => {
-            settle_handover(deps, record, transfer_id, reservation).await
-        }
-        (Some(transfer_id), None) => advance_after_give(deps, record, transfer_id).await,
+    match &record.transfer_id {
+        None => give_leaves(deps, record).await,
+        Some(transfer_id) => advance_handover(deps, record, transfer_id).await,
     }
 }
 
@@ -428,8 +423,9 @@ async fn held_payment(
     }
 }
 
-/// The handover is recorded before it is made, so a pass after a crash settles it
-/// by its transfer id.
+/// The worker records the handover before it reserves the leaves and makes the
+/// handover. After a crash, the worker can then query the operators for the
+/// handover by its transfer id.
 async fn give_leaves(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
@@ -454,37 +450,11 @@ async fn give_leaves(
     }
 
     let transfer_id = TransferId::generate();
-    let reservation = reserve_leaves(deps, amount_sats).await?;
-    if let Err(e) = deps
-        .store
-        .set_receive_handover(
-            &record.id,
-            &transfer_id,
-            amount_sats,
-            &HandoverReservation::from(&reservation),
-        )
-        .await
-    {
-        // The write may have committed without its answer arriving; a recorded
-        // handover keeps its reservation.
-        match deps.store.get_receive(&record.id).await {
-            Ok(Some(stored)) if stored.transfer_id.is_none() => {
-                if let Err(cancel_err) = deps
-                    .tree_store
-                    .cancel_reservation(&reservation.id, &reservation.leaves)
-                    .await
-                {
-                    error!(reservation_id = %reservation.id, "Failed to cancel reservation: {cancel_err:?}");
-                }
-            }
-            Ok(_) => {}
-            Err(read) => {
-                error!(reservation_id = %reservation.id, "could not tell whether a handover was recorded, so its leaves stay reserved: {read}");
-            }
-        }
-        return Err(e.into());
-    }
-    hand_over(deps, record, &transfer_id, amount_sats, &reservation).await
+    deps.store
+        .set_receive_handover(&record.id, &transfer_id, amount_sats)
+        .await?;
+    let leaves = reserve_leaves(deps, record, &transfer_id, amount_sats).await?;
+    hand_over(deps, record, &transfer_id, amount_sats, &leaves).await
 }
 
 fn expired(record: &LightningReceiveRecord) -> bool {
@@ -520,24 +490,17 @@ async fn payment_backs_handover(
     Ok(true)
 }
 
-async fn settle_handover(
+async fn advance_handover(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
     transfer_id: &TransferId,
-    reservation: &HandoverReservation,
 ) -> Result<(), BoxError> {
     let sender = spark::signer::derive_identity_public_key(deps.signer.as_ref()).await?;
     let outcome = observe_handover(&deps.operator_pool, &sender, deps.network, transfer_id).await?;
     match outcome {
-        HandoverOutcome::Committed => {
-            deps.tree_store
-                .finalize_reservation(&reservation.id, None)
-                .await?;
-            deps.store.clear_receive_reservation(&record.id).await?;
-            info!(receive_id = %record.id, "lightning receive: the handover went through");
-        }
+        HandoverOutcome::Committed => return advance_after_give(deps, record, transfer_id).await,
         HandoverOutcome::RolledBack { settled: true } => {
-            release_handover(deps, record, reservation).await?;
+            release_handover(deps, record, transfer_id).await?;
             info!(receive_id = %record.id, "lightning receive: the operators rolled the handover back; its leaves are back in the pool");
             if held_payment(deps, record).await?.is_none() {
                 return cancel_receive(deps, record).await;
@@ -549,11 +512,11 @@ async fn settle_handover(
                 .ok_or("a recorded handover has no amount")?;
             match held_payment(deps, record).await? {
                 Some(held) if payment_backs_handover(deps, record, amount_sats, held).await? => {
-                    let reservation = reservation.leaves(deps.tree_store.as_ref()).await?;
-                    return hand_over(deps, record, transfer_id, amount_sats, &reservation).await;
+                    let leaves = reserve_leaves(deps, record, transfer_id, amount_sats).await?;
+                    return hand_over(deps, record, transfer_id, amount_sats, &leaves).await;
                 }
                 _ => {
-                    release_handover(deps, record, reservation).await?;
+                    release_handover(deps, record, transfer_id).await?;
                     info!(receive_id = %record.id, "lightning receive: gave up a handover no operator has seen, which the payment no longer backs");
                     return cancel_receive(deps, record).await;
                 }
@@ -567,17 +530,26 @@ async fn settle_handover(
     Ok(())
 }
 
+async fn release_leaves(
+    deps: &ReceiveWorkerDeps,
+    transfer_id: &TransferId,
+) -> Result<(), BoxError> {
+    operator_view::release(
+        &deps.operator_pool,
+        deps.network,
+        &deps.leaf_store,
+        transfer_id,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn release_handover(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
-    reservation: &HandoverReservation,
+    transfer_id: &TransferId,
 ) -> Result<(), BoxError> {
-    release_reserved_leaves(
-        deps.tree_store.as_ref(),
-        &reservation.id,
-        &reservation.leaf_ids,
-    )
-    .await?;
+    release_leaves(deps, transfer_id).await?;
     deps.store.clear_receive_handover(&record.id).await?;
     Ok(())
 }
@@ -585,6 +557,7 @@ async fn release_handover(
 /// Settles once the operators have applied the sender key tweak, which puts the
 /// leaves out of the SSP's reach, or once the claim deadline is near: a preimage
 /// alone can be learned from a `ProvidePreimage` call the operators rolled back.
+/// The leaves stay reserved until the operators apply the tweak or return them.
 async fn advance_after_give(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
@@ -613,8 +586,9 @@ async fn advance_after_give(
     // leaves are the SSP's again, so the payer is refunded even with the preimage
     // known.
     if request.status == PreimageRequestStatus::Returned {
-        reclaim_returned_leaves(deps, record, request.transfer.as_ref()).await?;
-        return cancel_receive(deps, record).await;
+        release_leaves(deps, transfer_id).await?;
+        info!(receive_id = %record.id, "lightning receive: the operators returned the handover; its leaves are back in the pool");
+        return end_returned(deps, record).await;
     }
     let Some(preimage) = preimage else {
         return Ok(());
@@ -623,8 +597,13 @@ async fn advance_after_give(
         .transfer
         .as_ref()
         .is_some_and(|transfer| sender_key_tweaked(transfer.status));
-    if tweaked || settle_deadline_reached(deps, record).await? {
-        return settle_receive(deps, record, preimage).await;
+    if tweaked {
+        deps.leaf_store.transferred(transfer_id).await?;
+        return settle_receive(deps, record, preimage, true).await;
+    }
+    if settle_deadline_reached(deps, record).await? {
+        // The SSP claims the payment before ldk-server fails it back.
+        return settle_receive(deps, record, preimage, false).await;
     }
     info!(receive_id = %record.id, "lightning receive: waiting for the operators to apply or return the handover");
     Ok(())
@@ -656,10 +635,29 @@ async fn settle_deadline_reached(
     Ok(held.claim_deadline.saturating_sub(tip) <= min_blocks_until_deadline(Duration::ZERO))
 }
 
+async fn end_returned(
+    deps: &ReceiveWorkerDeps,
+    record: &LightningReceiveRecord,
+) -> Result<(), BoxError> {
+    let payment_hash = record.payment_hash.to_byte_array();
+    let payment = deps.node.incoming_payment(&payment_hash).await?;
+    if payment.is_some_and(|payment| payment.state == PaymentState::Succeeded) {
+        deps.store
+            .set_receive_invoice_status(&record.id, HoldInvoiceStatus::Settled)
+            .await?;
+        error!(receive_id = %record.id, "lightning receive: the SSP claimed the payment at its claim deadline and the operators returned the handover, so the SSP owes the receiver the amount");
+        return Ok(());
+    }
+    cancel_receive(deps, record).await
+}
+
+/// `handed_over` is true once the operators have applied the handover. Until
+/// then, the function leaves the receive open.
 async fn settle_receive(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
     preimage: &Preimage,
+    handed_over: bool,
 ) -> Result<(), BoxError> {
     let payment_hash = record.payment_hash.to_byte_array();
     let payment = deps
@@ -675,6 +673,8 @@ async fn settle_receive(
         deps.node
             .settle_hold_invoice(&payment_hash, &preimage)
             .await?;
+    } else if !handed_over {
+        info!(receive_id = %record.id, "lightning receive: waiting for the operators to apply or return the handover");
     } else if payment.state == PaymentState::Succeeded {
         deps.store
             .set_receive_invoice_status(&record.id, HoldInvoiceStatus::Settled)
@@ -689,62 +689,14 @@ async fn settle_receive(
     Ok(())
 }
 
-/// Safe once the request is `Returned`, since the operators unlock the leaves in the
-/// transaction that marks it. A returned leaf keeps its signing key: only a transfer
-/// whose sender key tweak was never applied is returned.
-async fn reclaim_returned_leaves(
-    deps: &ReceiveWorkerDeps,
-    record: &LightningReceiveRecord,
-    transfer: Option<&Transfer>,
-) -> Result<(), BoxError> {
-    let node_ids: Vec<TreeNodeId> = transfer
-        .map(|t| t.leaves.iter().map(|l| l.leaf.id.clone()).collect())
-        .unwrap_or_default();
-    if node_ids.is_empty() {
-        return Ok(());
-    }
-
-    let identity_public_key =
-        spark::signer::derive_identity_public_key(deps.signer.as_ref()).await?;
-    let reclaimed: Vec<TreeNode> = deps
-        .tree_service
-        .fetch_nodes(&node_ids, false)
-        .await?
-        .into_iter()
-        .filter(|node| {
-            node.status == TreeNodeStatus::Available
-                && node.owner_identity_public_key == Some(identity_public_key)
-        })
-        .collect();
-
-    if reclaimed.len() != node_ids.len() {
-        warn!(
-            receive_id = %record.id,
-            reclaimed = reclaimed.len(),
-            fronted = node_ids.len(),
-            "lightning receive: returned transfer gave back fewer leaves than were fronted"
-        );
-    }
-    if reclaimed.is_empty() {
-        return Ok(());
-    }
-    deps.tree_store.add_leaves(&reclaimed).await?;
-    info!(
-        receive_id = %record.id,
-        count = reclaimed.len(),
-        "lightning receive: took the returned transfer's leaves back into the pool"
-    );
-    Ok(())
-}
-
 async fn hand_over(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
     transfer_id: &TransferId,
     amount_sats: u64,
-    reservation: &LeavesReservation,
+    leaves: &[TreeNode],
 ) -> Result<(), BoxError> {
-    let leaf_key_tweaks = build_leaf_key_tweaks(deps, reservation).await?;
+    let leaf_key_tweaks = build_leaf_key_tweaks(deps, leaves).await?;
 
     // The operators drop this expiry when they hold the preimage shares, so it only
     // returns the leaves of a handover whose preimage has not arrived by then.
@@ -769,14 +721,10 @@ async fn hand_over(
         Err(e) if matches!(&e, spark::services::ServiceError::ServiceConnectionError(rpc) if is_refusal(rpc)) =>
         {
             warn!(receive_id = %record.id, "lightning receive: the operators refused the handover: {e}");
-            return refused_handover(deps, record, transfer_id, reservation).await;
+            return refused_handover(deps, record, transfer_id).await;
         }
         Err(e) => return Err(e.into()),
     };
-    deps.tree_store
-        .finalize_reservation(&reservation.id, None)
-        .await?;
-    deps.store.clear_receive_reservation(&record.id).await?;
 
     match preimage {
         Some(preimage) => {
@@ -799,13 +747,12 @@ async fn refused_handover(
     deps: &ReceiveWorkerDeps,
     record: &LightningReceiveRecord,
     transfer_id: &TransferId,
-    reservation: &LeavesReservation,
 ) -> Result<(), BoxError> {
     let sender = spark::signer::derive_identity_public_key(deps.signer.as_ref()).await?;
     match observe_handover(&deps.operator_pool, &sender, deps.network, transfer_id).await? {
         HandoverOutcome::Undetermined { held: false }
         | HandoverOutcome::RolledBack { settled: true } => {
-            release_handover(deps, record, &HandoverReservation::from(reservation)).await?;
+            release_handover(deps, record, transfer_id).await?;
             cancel_receive(deps, record).await
         }
         _ => Ok(()),
@@ -848,199 +795,30 @@ async fn query_htlc(
     Ok(result.items.into_iter().next())
 }
 
+/// When the pool is short of leaves, the function forgets the handover, so
+/// that the worker starts over in its next pass.
 async fn reserve_leaves(
     deps: &ReceiveWorkerDeps,
+    record: &LightningReceiveRecord,
+    transfer_id: &TransferId,
     amount: u64,
-) -> Result<LeavesReservation, BoxError> {
+) -> Result<Vec<TreeNode>, BoxError> {
     let denominations = decompose_into_powers_of_two(amount, deps.largest_denomination);
-    let target = TargetAmounts::new_exact_denominations(denominations);
-    match deps
-        .tree_store
-        .try_reserve_leaves(Some(&target), true, ReservationPurpose::Payment)
-        .await?
-    {
-        ReserveResult::Success(reservation) => Ok(reservation),
-        ReserveResult::InsufficientFunds | ReserveResult::WaitForPending { .. } => {
-            Err(format!("insufficient pool leaves for amount {amount}").into())
-        }
+    if let Some(leaves) = deps.leaf_store.reserve(&denominations, transfer_id).await? {
+        return Ok(leaves);
     }
+    deps.store.clear_receive_handover(&record.id).await?;
+    Err(format!("insufficient pool leaves for amount {amount}").into())
 }
 
 async fn build_leaf_key_tweaks(
     deps: &ReceiveWorkerDeps,
-    reservation: &LeavesReservation,
+    leaves: &[TreeNode],
 ) -> Result<Vec<LeafKeyTweak>, BoxError> {
-    let mut leaf_key_tweaks = Vec::with_capacity(reservation.leaves.len());
-    for node in &reservation.leaves {
-        let signing_leaf_id = deps
-            .key_resolver
-            .get_signing_leaf_id(&node.id.to_string())
-            .await
-            .map_err(|e| format!("key resolver error: {e}"))?
-            .map(|id| id.parse::<TreeNodeId>())
-            .transpose()
-            .map_err(|e| format!("invalid leaf id: {e}"))?
-            .unwrap_or_else(|| node.id.clone());
-        leaf_key_tweaks.push(LeafKeyTweak {
-            node: node.clone(),
-            signing_key: LeafSigningKey {
-                derived_from: signing_leaf_id,
-            },
-        });
-    }
-    Ok(leaf_key_tweaks)
+    leaves::leaf_key_tweaks(deps.key_resolver.as_ref(), leaves)
+        .await
+        .map_err(|e| format!("key resolver error: {e}").into())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lightning::node::mock::MockLightningNode;
-    use crate::lightning::repository::InMemoryLightningStore;
-
-    fn pubkey(byte: u8) -> PublicKey {
-        use bitcoin::secp256k1::{Secp256k1, SecretKey};
-        let secp = Secp256k1::new();
-        PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[byte; 32]).expect("secret"))
-    }
-
-    #[test]
-    fn poisson_quantile_matches_known_cdfs() {
-        assert_eq!(poisson_quantile(0.0, 0.99), 0);
-        // Poisson(3): CDF(7) = 0.988 < 0.99 <= CDF(8) = 0.996.
-        assert_eq!(poisson_quantile(3.0, 0.99), 8);
-        // Poisson(1): CDF(3) = 0.981 < 0.99 <= CDF(4) = 0.996.
-        assert_eq!(poisson_quantile(1.0, 0.99), 4);
-        assert!(poisson_quantile(6.0, 0.50) <= poisson_quantile(6.0, 0.99));
-    }
-
-    #[test]
-    fn min_blocks_until_deadline_covers_window_and_headroom() {
-        let window = Duration::from_secs(30 * 60);
-        let expected_mean = (window.as_secs_f64() + SETTLE_HEADROOM.as_secs_f64())
-            / ASSUMED_BLOCK_INTERVAL.as_secs_f64();
-        assert!(f64::from(min_blocks_until_deadline(window)) > expected_mean);
-        assert!(
-            min_blocks_until_deadline(Duration::from_secs(60 * 60))
-                > min_blocks_until_deadline(window)
-        );
-    }
-
-    #[test]
-    fn hold_invoices_demand_the_cltv_the_configured_expiry_needs() {
-        let delta = |secs| hold_invoice_cltv_delta(Duration::from_secs(secs));
-        assert!(delta(0).is_err());
-        assert_eq!(
-            u32::from(delta(1800).unwrap()),
-            min_blocks_until_deadline(Duration::from_secs(1800)) + LDK_HTLC_FAIL_BACK_BUFFER_BLOCKS
-        );
-        assert!(delta(24 * 60 * 60).unwrap() > delta(1800).unwrap());
-        assert!(delta(7 * 24 * 60 * 60).is_err());
-    }
-
-    #[tokio::test]
-    async fn request_creates_invoice_and_is_idempotent() {
-        let node: Arc<dyn LightningNode> = Arc::new(MockLightningNode);
-        let store: Arc<dyn LightningStore> = Arc::new(InMemoryLightningStore::default());
-        let service = LightningReceiveService::new(
-            Arc::clone(&node),
-            Arc::clone(&store),
-            None,
-            hold_invoice_cltv_delta(Duration::from_secs(1800)).unwrap(),
-        );
-
-        let payment_hash = [7u8; 32];
-        let user = pubkey(3);
-        let first = service
-            .request_lightning_receive(
-                payment_hash,
-                2_000,
-                &user,
-                &user,
-                &InvoiceDescription::Memo("test".into()),
-                3600,
-                false,
-            )
-            .await
-            .expect("request");
-        assert!(!first.encoded_invoice.is_empty());
-        assert_eq!(first.amount_sats, 2_000);
-        assert_eq!(store.pending_receives().await.unwrap().len(), 1);
-
-        let second = service
-            .request_lightning_receive(
-                payment_hash,
-                2_000,
-                &user,
-                &user,
-                &InvoiceDescription::Memo("test".into()),
-                3600,
-                false,
-            )
-            .await
-            .expect("request");
-        assert_eq!(first.id, second.id);
-        assert_eq!(store.pending_receives().await.unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn request_rejects_payment_hash_taken_by_another_request() {
-        let node: Arc<dyn LightningNode> = Arc::new(MockLightningNode);
-        let store: Arc<dyn LightningStore> = Arc::new(InMemoryLightningStore::default());
-        let service = LightningReceiveService::new(
-            Arc::clone(&node),
-            Arc::clone(&store),
-            None,
-            hold_invoice_cltv_delta(Duration::from_secs(1800)).unwrap(),
-        );
-
-        let payment_hash = [8u8; 32];
-        let alice = pubkey(1);
-        service
-            .request_lightning_receive(
-                payment_hash,
-                2_000,
-                &alice,
-                &alice,
-                &InvoiceDescription::Memo("test".into()),
-                3600,
-                false,
-            )
-            .await
-            .expect("alice's request");
-
-        let bob = pubkey(2);
-        let other_user = service
-            .request_lightning_receive(
-                payment_hash,
-                2_000,
-                &bob,
-                &bob,
-                &InvoiceDescription::Memo("test".into()),
-                3600,
-                false,
-            )
-            .await;
-        assert!(matches!(
-            other_user,
-            Err(LightningReceiveError::PaymentHashConflict)
-        ));
-
-        let other_amount = service
-            .request_lightning_receive(
-                payment_hash,
-                3_000,
-                &alice,
-                &alice,
-                &InvoiceDescription::Memo("test".into()),
-                3600,
-                false,
-            )
-            .await;
-        assert!(matches!(
-            other_amount,
-            Err(LightningReceiveError::PaymentHashConflict)
-        ));
-
-        assert_eq!(store.pending_receives().await.unwrap().len(), 1);
-    }
-}
+mod tests;

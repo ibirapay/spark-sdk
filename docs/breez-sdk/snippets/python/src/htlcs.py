@@ -3,8 +3,10 @@ import hashlib
 import logging
 from typing import cast
 from breez_sdk_spark import (
+    Bolt11InvoiceDescription,
     BreezSdk,
     ClaimHtlcPaymentRequest,
+    FetchHtlcPaymentsRequest,
     ListPaymentsRequest,
     PaymentDetails,
     PaymentDetailsFilter,
@@ -69,11 +71,12 @@ async def receive_hodl_invoice_payment(sdk: BreezSdk):
     response = await sdk.receive_payment(
         request=ReceivePaymentRequest(
             payment_method=ReceivePaymentMethod.BOLT11_INVOICE(
-                description="HODL invoice",
+                description=Bolt11InvoiceDescription.MEMO(memo="HODL invoice"),
                 amount_sats=50_000,
                 expiry_secs=None,
                 payment_hash=payment_hash,
                 receiver_identity_public_key=None,
+                preimage=None,
             )
         )
     )
@@ -112,11 +115,32 @@ async def list_claimable_htlc_payments(sdk: BreezSdk):
     # ANCHOR_END: list-claimable-htlc-payments
 
 
+async def fetch_htlc_payments(sdk: BreezSdk):
+    # ANCHOR: fetch-htlc-payments
+    payment_hash = "<payment hash hex>"
+    response = await sdk.fetch_htlc_payments(
+        request=FetchHtlcPaymentsRequest(payment_hash=payment_hash)
+    )
+    payments = response.payments
+
+    for payment in payments:
+        logging.debug(f"HTLC payment ID: {payment.id}")
+    # ANCHOR_END: fetch-htlc-payments
+
+
 async def claim_htlc_payment(sdk: BreezSdk):
     # ANCHOR: claim-htlc-payment
     preimage = "<preimage hex>"
+    # Optionally, set the ID of the payment to claim
+    optional_transfer_id = "<payment id>"
+    # Optionally, set the least you expect to receive
+    optional_min_amount_sats = 50_000
     response = await sdk.claim_htlc_payment(
-        request=ClaimHtlcPaymentRequest(preimage=preimage)
+        request=ClaimHtlcPaymentRequest(
+            preimage=preimage,
+            transfer_id=optional_transfer_id,
+            min_amount_sats=optional_min_amount_sats,
+        )
     )
     payment = response.payment
     # ANCHOR_END: claim-htlc-payment

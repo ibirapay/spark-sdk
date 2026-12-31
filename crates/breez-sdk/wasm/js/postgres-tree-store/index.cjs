@@ -315,6 +315,26 @@ class PostgresTreeStore {
   }
 
   /**
+   * Ids of the reservations made for a swap.
+   * @returns {Promise<Array<string>>}
+   */
+  async swapReservationIds() {
+    try {
+      const result = await this.pool.query(
+        "SELECT id FROM brz_tree_reservations WHERE user_id = $1 AND purpose = 'Swap'",
+        [this.identity]
+      );
+      return result.rows.map((r) => r.id);
+    } catch (error) {
+      if (error instanceof TreeStoreError) throw error;
+      throw new TreeStoreError(
+        `Failed to get swap reservation ids: ${error.message}`,
+        error
+      );
+    }
+  }
+
+  /**
    * Reconstruct the exit chains for many leaves in one query, each as
    * { leaf, ancestors } with ancestors nearest first. A leaf absent from the store
    * is skipped; a chain that hits a gap comes back partial.
@@ -1081,7 +1101,8 @@ class PostgresTreeStore {
       const amountLeaves = this._selectLeavesByExactAmount(leaves, targetAmounts.amountSats);
       if (amountLeaves === null) return null;
 
-      if (targetAmounts.feeSats != null && targetAmounts.feeSats > 0) {
+      // A zero fee fails selection, as in Rust: there is no exact match for 0.
+      if (targetAmounts.feeSats != null) {
         const amountIds = new Set(amountLeaves.map((l) => l.id));
         const remaining = leaves.filter((l) => !amountIds.has(l.id));
         const feeLeaves = this._selectLeavesByExactAmount(remaining, targetAmounts.feeSats);
@@ -1128,7 +1149,10 @@ class PostgresTreeStore {
       const idx = remaining.findIndex((l) => l.value === denomination);
       if (idx === -1) return null; // Can't match this denomination
       selected.push(remaining[idx]);
-      remaining.splice(idx, 1);
+      // Rust's `swap_remove`: the last leaf takes the place of the one taken, which
+      // decides which of several equal leaves later denominations take.
+      const last = remaining.pop();
+      if (idx < remaining.length) remaining[idx] = last;
     }
 
     return selected;
@@ -1194,7 +1218,8 @@ class PostgresTreeStore {
    * Check if value is a power of two.
    */
   _isPowerOfTwo(value) {
-    return value > 0 && (value & (value - 1)) === 0;
+    // Not `value & (value - 1)`: bitwise operators keep only the low 32 bits.
+    return value > 0 && 2 ** Math.round(Math.log2(value)) === value;
   }
 
   /**
@@ -1351,7 +1376,8 @@ class PostgresTreeStore {
   }
 
   /**
-   * Batch insert spent leaf markers.
+   * Batch insert spent leaf markers. A leaf spent again keeps the later time:
+   * a refresh that started between the two spends still reports it.
    */
   async _batchInsertSpentLeaves(client, leafIds) {
     if (leafIds.length === 0) return;
@@ -1359,7 +1385,7 @@ class PostgresTreeStore {
     await client.query(
       `INSERT INTO brz_tree_spent_leaves (user_id, leaf_id)
        SELECT $2, leaf_id FROM UNNEST($1::text[]) AS t(leaf_id)
-       ON CONFLICT DO NOTHING`,
+       ON CONFLICT (user_id, leaf_id) DO UPDATE SET spent_at = NOW()`,
       [leafIds, this.identity]
     );
   }

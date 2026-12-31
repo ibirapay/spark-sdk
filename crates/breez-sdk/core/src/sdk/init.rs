@@ -30,12 +30,13 @@ impl BreezSdk {
             lnurl_server_client: params.lnurl_server_client,
             lnurl_auth_signer: params.lnurl_auth_signer,
             event_emitter: params.event_emitter,
-            shutdown_sender: params.shutdown_sender,
+            shutdown_sender: params.shutdown_sender.clone(),
             exit_chain_trigger: super::exit_chain_downloader::ExitChainTrigger::new(),
             runtime: params.runtime,
             sync_coordinator: params.sync_coordinator,
             claim_guards: super::deposits::ClaimGuards::default(),
             initial_synced_watcher,
+            last_sync_error: Arc::default(),
             input_parser: params.input_parser,
             spark_private_mode_initialized: Arc::new(OnceCell::new()),
             token_converter: params.token_converter,
@@ -43,9 +44,14 @@ impl BreezSdk {
             stable_balance: params.stable_balance,
             buy_bitcoin_provider: params.buy_bitcoin_provider,
             cross_chain_context: params.cross_chain_context,
+            orchestra: params.orchestra,
             lightning_sender: params.lightning_sender,
+            _shutdown_handle: Some(Arc::new(super::ShutdownHandle::new(params.shutdown_sender))),
         };
 
+        if let Err(e) = sdk.clear_lightning_address_on_other_domain().await {
+            error!("Failed to check the domain of the cached lightning address: {e:?}");
+        }
         sdk.start(initial_synced_sender).await;
         Ok(sdk)
     }
@@ -58,7 +64,7 @@ impl BreezSdk {
     }
 
     pub(crate) fn spawn_spark_private_mode_initialization(&self) {
-        let sdk = self.clone();
+        let sdk = self.background_clone();
         platform_utils::spawn(async move {
             if let Err(e) = sdk.maybe_ensure_spark_private_mode_initialized().await {
                 error!("Failed to initialize spark private mode: {e:?}");
@@ -68,7 +74,7 @@ impl BreezSdk {
 
     /// Refreshes the user's lightning address on the server on startup.
     pub(crate) fn try_recover_lightning_address(&self) {
-        let sdk = self.clone();
+        let sdk = self.background_clone();
         platform_utils::spawn(async move {
             if sdk.config.lnurl_domain.is_none() {
                 return;

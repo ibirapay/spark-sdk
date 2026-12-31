@@ -18,7 +18,7 @@ try {
     Database = require("better-sqlite3");
   } catch (fallbackError) {
     throw new Error(
-      `better-sqlite3 not found. Please install it in your project: npm install better-sqlite3@^9.2.2\n` +
+      `better-sqlite3 not found. Please install it in your project: npm install better-sqlite3@^12.2.0\n` +
         `Original error: ${error.message}\nFallback error: ${fallbackError.message}`
     );
   }
@@ -49,6 +49,8 @@ const SELECT_PAYMENT_SQL = `
            p.timestamp,
            p.method,
            p.withdraw_tx_id,
+           p.withdraw_vout,
+           p.withdraw_destination_address,
            pd.tx_id AS deposit_tx_id,
            pd.vout AS deposit_vout,
            p.spark,
@@ -72,6 +74,7 @@ const SELECT_PAYMENT_SQL = `
            lrm.nostr_zap_request AS lnurl_nostr_zap_request,
            lrm.nostr_zap_receipt AS lnurl_nostr_zap_receipt,
            lrm.sender_comment AS lnurl_sender_comment,
+           lrm.lightning_address AS lnurl_lightning_address,
            lrm.payment_hash AS lnurl_payment_hash,
            pm.parent_payment_id
       FROM payments p
@@ -198,6 +201,17 @@ class SqliteStorage {
         params.push(...request.statusFilter);
       }
 
+      if (
+        request.conversionStatusFilter &&
+        request.conversionStatusFilter.length > 0
+      ) {
+        const placeholders = request.conversionStatusFilter
+          .map(() => "?")
+          .join(", ");
+        whereClauses.push(`pm.conversion_status IN (${placeholders})`);
+        params.push(...request.conversionStatusFilter);
+      }
+
       // Filter by timestamp range
       if (request.fromTimestamp != null) {
         whereClauses.push("p.timestamp >= ?");
@@ -255,8 +269,8 @@ class SqliteStorage {
               paymentDetailsFilter.type === "lightning") &&
               paymentDetailsFilter.conversionFilter !== undefined
           ) {
-            // Lightning carries the Boltz conversion; its `conversion_info.type`
-            // is the authoritative discriminator, so no payment-type column check.
+            // For Lightning, `conversion_info.type` is the discriminator, so there
+            // is no payment-type column check.
             const typeCheck =
               paymentDetailsFilter.type === "spark"
                 ? "p.spark = 1"
@@ -268,8 +282,8 @@ class SqliteStorage {
               statusClause = "json_extract(pm.conversion_info, '$.type') = 'amm' AND json_extract(pm.conversion_info, '$.status') = 'refundNeeded'";
             } else if (paymentDetailsFilter.conversionFilter === "orchestraPending") {
               statusClause = "json_extract(pm.conversion_info, '$.type') = 'orchestra' AND json_extract(pm.conversion_info, '$.status') NOT IN ('completed', 'failed', 'refunded')";
-            } else if (paymentDetailsFilter.conversionFilter === "boltzPending") {
-              statusClause = "json_extract(pm.conversion_info, '$.type') = 'boltz' AND json_extract(pm.conversion_info, '$.status') NOT IN ('completed', 'failed', 'refunded')";
+            } else if (paymentDetailsFilter.conversionFilter === "ammUnsettled") {
+              statusClause = "json_extract(pm.conversion_info, '$.type') = 'amm' AND json_extract(pm.conversion_info, '$.status') IN ('pending', 'refundNeeded')";
             }
             if (statusClause) {
               const prefix = typeCheck ? `${typeCheck} AND ` : "";
@@ -319,7 +333,14 @@ class SqliteStorage {
       }
 
       // Exclude child payments (those with a parent_payment_id)
-      whereClauses.push("pm.parent_payment_id IS NULL");
+      // Nested payments are listed only for unsettled conversion legs, which
+      // usually sit under the payment they serve.
+      const includesNested = (request.paymentDetailsFilter || []).some(
+        (filter) => filter.conversionFilter === "ammUnsettled"
+      );
+      if (!includesNested) {
+        whereClauses.push("pm.parent_payment_id IS NULL");
+      }
 
       // Build the WHERE clause
       const whereSql =
@@ -327,7 +348,7 @@ class SqliteStorage {
 
       // Determine sort order
       const orderDirection = request.sortAscending ? "ASC" : "DESC";
-      const query = `${SELECT_PAYMENT_SQL} ${whereSql} ORDER BY p.timestamp ${orderDirection} LIMIT ? OFFSET ?`;
+      const query = `${SELECT_PAYMENT_SQL} ${whereSql} ORDER BY p.timestamp ${orderDirection}, p.id ${orderDirection} LIMIT ? OFFSET ?`;
 
       params.push(actualLimit, actualOffset);
       const stmt = this.db.prepare(query);
@@ -367,13 +388,15 @@ class SqliteStorage {
           this._runPaymentUpsert(payment);
           shouldEmit = true;
         } else if (stored === next) {
-          console.debug(
+          this._log(
+            "DEBUG",
             `Skipping redundant payment event: id=${payment.id} status=${next}`
           );
           this._runPaymentUpsert(payment);
           shouldEmit = false;
         } else if (this._isFinalPaymentStatus(stored)) {
-          console.warn(
+          this._log(
+            "WARN",
             `Skipping payment update (would replace terminal status): id=${payment.id} stored=${stored} new=${next}`
           );
           shouldEmit = false;
@@ -395,8 +418,8 @@ class SqliteStorage {
 
   _runPaymentUpsert(payment) {
     const paymentInsert = this.db.prepare(
-      `INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method, withdraw_tx_id, spark)
-       VALUES (@id, @paymentType, @status, @amount, @fees, @timestamp, @method, @withdrawTxId, @spark)
+      `INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method, withdraw_tx_id, withdraw_vout, withdraw_destination_address, spark)
+       VALUES (@id, @paymentType, @status, @amount, @fees, @timestamp, @method, @withdrawTxId, @withdrawVout, @withdrawDestinationAddress, @spark)
        ON CONFLICT(id) DO UPDATE SET
          payment_type=excluded.payment_type,
          status=excluded.status,
@@ -405,6 +428,8 @@ class SqliteStorage {
          timestamp=excluded.timestamp,
          method=excluded.method,
          withdraw_tx_id=excluded.withdraw_tx_id,
+         withdraw_vout=excluded.withdraw_vout,
+         withdraw_destination_address=excluded.withdraw_destination_address,
          spark=excluded.spark`
     );
     const depositInsert = this.db.prepare(
@@ -447,6 +472,7 @@ class SqliteStorage {
           htlc_details=COALESCE(excluded.htlc_details, payment_details_spark.htlc_details)`
     );
 
+    const withdraw = payment.details?.type === "withdraw" ? payment.details : null;
     paymentInsert.run({
       id: payment.id,
       paymentType: payment.paymentType,
@@ -455,8 +481,9 @@ class SqliteStorage {
       fees: payment.fees.toString(),
       timestamp: payment.timestamp,
       method: payment.method ? toJson(payment.method) : null,
-      withdrawTxId:
-        payment.details?.type === "withdraw" ? payment.details.txId : null,
+      withdrawTxId: withdraw?.txId ?? null,
+      withdrawVout: withdraw?.vout ?? null,
+      withdrawDestinationAddress: withdraw?.destinationAddress ?? null,
       spark: payment.details?.type === "spark" ? 1 : null,
     });
 
@@ -508,6 +535,10 @@ class SqliteStorage {
           : null,
       });
     }
+  }
+
+  _log(level, line) {
+    this.logger?.log({ line, level });
   }
 
   _normalizePaymentStatus(status) {
@@ -580,7 +611,7 @@ class SqliteStorage {
   /**
    * Gets payments that have any of the specified parent payment IDs.
    * @param {string[]} parentPaymentIds - Array of parent payment IDs
-   * @returns {Promise<Object>} Map of parentPaymentId -> array of RelatedPayment objects
+   * @returns {Promise<Object>} Map of parentPaymentId -> array of Payment objects
    */
   getPaymentsByParentIds(parentPaymentIds) {
     try {
@@ -1015,7 +1046,7 @@ class SqliteStorage {
   setLnurlMetadata(metadata) {
     try {
       const stmt = this.db.prepare(
-        "INSERT OR REPLACE INTO lnurl_receive_metadata (payment_hash, nostr_zap_request, nostr_zap_receipt, sender_comment) VALUES (?, ?, ?, ?)"
+        "INSERT OR REPLACE INTO lnurl_receive_metadata (payment_hash, nostr_zap_request, nostr_zap_receipt, sender_comment, lightning_address) VALUES (?, ?, ?, ?, ?)"
       );
 
       const transaction = this.db.transaction(() => {
@@ -1024,7 +1055,8 @@ class SqliteStorage {
             item.paymentHash,
             item.nostrZapRequest || null,
             item.nostrZapReceipt || null,
-            item.senderComment || null
+            item.senderComment || null,
+            item.lightningAddress || null
           );
         }
       });
@@ -1088,6 +1120,7 @@ class SqliteStorage {
           nostrZapRequest: row.lnurl_nostr_zap_request || null,
           nostrZapReceipt: row.lnurl_nostr_zap_receipt || null,
           senderComment: row.lnurl_sender_comment || null,
+          lightningAddress: row.lnurl_lightning_address || null,
         };
       }
 
@@ -1102,10 +1135,16 @@ class SqliteStorage {
         }
       }
     } else if (row.withdraw_tx_id) {
-      details = {
-        type: "withdraw",
-        txId: row.withdraw_tx_id,
-      };
+      // A withdrawal stored before the SDK kept these values has no details
+      // until the next sync rewrites it.
+      if (row.withdraw_vout != null && row.withdraw_destination_address != null) {
+        details = {
+          type: "withdraw",
+          txId: row.withdraw_tx_id,
+          vout: row.withdraw_vout,
+          destinationAddress: row.withdraw_destination_address,
+        };
+      }
     } else if (row.deposit_tx_id) {
       details = {
         type: "deposit",
@@ -1599,7 +1638,7 @@ class SqliteStorage {
       const stmt = this.db.prepare(`
         SELECT id, name, payment_identifier AS paymentIdentifier, created_at AS createdAt, updated_at AS updatedAt
         FROM contacts
-        ORDER BY name ASC
+        ORDER BY name ASC, id ASC
         LIMIT ? OFFSET ?
       `);
       const rows = stmt.all(limit, offset);

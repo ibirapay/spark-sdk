@@ -1,15 +1,18 @@
 [package]
 name = "breez-sdk-common"
 edition = "2024"
+rust-version.workspace = true
 version.workspace = true
+
+# The code tonic-build generates uses it.
+[package.metadata.cargo-machete]
+ignored = ["prost"]
 
 [features]
 browser-tests = [] # Enable browser wasm-pack tests
-# flutter = ["dep:flutter_rust_bridge"]
 test-utils = []
 
 [lib]
-crate-type = ["staticlib", "cdylib", "lib"]
 name = "breez_sdk_common"
 
 [lints]
@@ -23,7 +26,6 @@ base64.workspace = true
 bech32.workspace = true
 bitcoin.workspace = true
 cbc = { workspace = true, features = ["std"] }
-# flutter_rust_bridge = { workspace = true, optional = true}
 hex.workspace = true
 lightning.workspace = true
 macros.workspace = true
@@ -37,6 +39,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 spark.workspace = true
+utils.workspace = true
 spark-wallet.workspace = true
 futures.workspace = true
 url.workspace = true
@@ -72,9 +75,11 @@ getrandom = { version = "0.2", features = ["js"] }
 [dev-dependencies]
 rand.workspace = true
 mockall = "0.12.1"
+rstest.workspace = true
 
 # The DoH tests serve an oversized body from a local socket.
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [build-dependencies]

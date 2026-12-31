@@ -16,12 +16,12 @@ use frost_secp256k1_tr::round2::SignatureShare;
 use frost_secp256k1_tr::{Identifier, VerifyingKey};
 use thiserror::Error;
 
+use crate::signer::SecretSource;
 use crate::signer::nonce_store::NonceStore;
 use crate::signer::{
     CommitAndSignFrostRequest, CommittedFrostShare, EncryptedSecret, SignFrostRequest,
-    secret_sharing,
 };
-use crate::signer::{SecretSource, SecretToSplit};
+use crate::utils::secret_sharing;
 use crate::{
     Network,
     signer::{Signer, SignerError},
@@ -42,9 +42,7 @@ pub fn default_account_number(network: Network) -> u32 {
 /// Path of the identity / ECIES key under the account master: the `0'` child.
 /// The SDK-layer `BreezSigner` roots here and the Spark identity lives here too.
 fn identity_path() -> DerivationPath {
-    DerivationPath::from(vec![
-        ChildNumber::from_hardened_idx(0).expect("0 is a valid hardened index"),
-    ])
+    DerivationPath::from(vec![ChildNumber::Hardened { index: 0 }])
 }
 
 /// Derives the identity / ECIES public key (the `0'` child under the account
@@ -159,6 +157,12 @@ impl DefaultSigner {
     }
 }
 
+impl Drop for DefaultSigner {
+    fn drop(&mut self) {
+        self.master.private_key.non_secure_erase();
+    }
+}
+
 impl DefaultSigner {
     /// Derives the raw secret key at `path` under the master.
     fn derive_at(&self, path: &DerivationPath) -> Result<SecretKey, SignerError> {
@@ -175,6 +179,7 @@ impl DefaultSigner {
         Ok(self.derive_at(&identity_path())?.public_key(&self.secp))
     }
 
+    #[expect(clippy::unused_self)]
     fn encrypt_message_ecies(
         &self,
         message: &[u8],
@@ -224,7 +229,7 @@ impl DefaultSigner {
             request.message,
             request.statechain_commitments,
             request.self_nonce_commitment,
-            request.adaptor_public_key,
+            request.adaptor,
         )?;
 
         let secret_key = request.private_key.to_secret_key(self)?;
@@ -233,8 +238,8 @@ impl DefaultSigner {
         // This allows it to be used with the FROST API for creating signature shares
         let signing_share = SigningShare::deserialize(&secret_key.secret_bytes()).map_err(|e| {
             SignerError::SerializationError(format!(
-                "Failed to deserialize secret key: {e} (culprit: {:?})",
-                e.culprit()
+                "Failed to deserialize secret key: {e} (culprits: {:?})",
+                e.culprits()
             ))
         })?;
 
@@ -245,8 +250,8 @@ impl DefaultSigner {
         )
         .map_err(|e| {
             SignerError::SerializationError(format!(
-                "Failed to deserialize private as public key: {e} (culprit: {:?})",
-                e.culprit()
+                "Failed to deserialize private as public key: {e} (culprits: {:?})",
+                e.culprits()
             ))
         })?;
 
@@ -255,8 +260,8 @@ impl DefaultSigner {
         let verifying_key = VerifyingKey::deserialize(request.verifying_key.serialize().as_slice())
             .map_err(|e| {
                 SignerError::SerializationError(format!(
-                    "Failed to deserialize verifying key: {e} (culprit: {:?})",
-                    e.culprit()
+                    "Failed to deserialize verifying key: {e} (culprits: {:?})",
+                    e.culprits()
                 ))
             })?;
 
@@ -295,8 +300,8 @@ impl DefaultSigner {
             frost_secp256k1_tr::round2::sign(&signing_package, signing_nonces, &key_package)
                 .map_err(|e| {
                     SignerError::FrostError(format!(
-                        "Failed to sign: {e} (culprit: {:?})",
-                        e.culprit()
+                        "Failed to sign: {e} (culprits: {:?})",
+                        e.culprits()
                     ))
                 })?;
 
@@ -415,6 +420,7 @@ impl Signer for DefaultSigner {
         Ok(SecretSource::new_encrypted(ciphertext))
     }
 
+    #[expect(clippy::similar_names)]
     async fn split_signing_key(
         &self,
         parent_key: &SecretSource,
@@ -434,7 +440,7 @@ impl Signer for DefaultSigner {
         let mut child_keys = Vec::with_capacity(n);
         let mut sum_sk: Option<SecretKey> = None;
 
-        for _ in 0..n - 1 {
+        for _ in 1..n {
             let (sk, _) = self.secp.generate_keypair(&mut thread_rng());
             sum_sk = Some(match sum_sk {
                 Some(prev) => prev
@@ -447,13 +453,9 @@ impl Signer for DefaultSigner {
             child_keys.push((SecretSource::new_encrypted(ciphertext), pk));
         }
 
+        let sum_sk = sum_sk.ok_or_else(|| SignerError::Generic("no random keys".to_string()))?;
         let last_sk = parent_sk
-            .add_tweak(
-                &sum_sk
-                    .expect("n >= 2 guarantees at least one random key")
-                    .negate()
-                    .into(),
-            )
+            .add_tweak(&sum_sk.negate().into())
             .map_err(|e| SignerError::Generic(format!("failed to compute last child key: {e}")))?;
         let last_pk = last_sk.public_key(&self.secp);
         let last_ciphertext = self.encrypt_private_key_ecies(&last_sk, &encryption_pk)?;
@@ -501,16 +503,11 @@ impl Signer for DefaultSigner {
 
     async fn split_secret_with_proofs(
         &self,
-        secret: &SecretToSplit,
+        secret: &SecretSource,
         threshold: u32,
         num_shares: usize,
     ) -> Result<Vec<VerifiableSecretShare>, SignerError> {
-        let secret_bytes = match secret {
-            SecretToSplit::SecretSource(privkey_source) => {
-                privkey_source.to_secret_key(self)?.secret_bytes().to_vec()
-            }
-            SecretToSplit::Preimage(bytes) => bytes.clone(),
-        };
+        let secret_bytes = secret.to_secret_key(self)?.secret_bytes();
         let secret_as_scalar = secret_sharing::from_bytes_to_scalar(&secret_bytes)?;
         let shares = secret_sharing::split_secret_with_proofs(
             &secret_as_scalar,
@@ -537,7 +534,7 @@ impl Signer for DefaultSigner {
                 verifying_key: request.verifying_key,
                 self_nonce_commitment: &commitments,
                 statechain_commitments: request.statechain_commitments,
-                adaptor_public_key: request.adaptor_public_key,
+                adaptor: request.adaptor,
             },
             &signing_nonces,
         )?;
@@ -587,8 +584,11 @@ fn frost_request_hash(request: &SignFrostRequest<'_>) -> Result<[u8; 32], Signer
         field(&mut engine, &identifier.serialize());
         field(&mut engine, &serialize(commitments)?);
     }
-    match request.adaptor_public_key {
-        Some(key) => field(&mut engine, &key.serialize()),
+    match request.adaptor {
+        Some(adaptor) => {
+            field(&mut engine, &adaptor.public_key.serialize());
+            field(&mut engine, &[adaptor.v2 as u8]);
+        }
         None => field(&mut engine, &[]),
     }
     match request.private_key {
@@ -610,616 +610,4 @@ impl SecretSource {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::{account_master_key, default_account_number, identity_public_key};
-    use bitcoin::secp256k1::rand::thread_rng;
-    use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
-    use macros::async_test_all;
-    use std::str::FromStr;
-
-    use crate::signer::{
-        CommitAndSignFrostRequest, EncryptedSecret, NonceStore, SecretSource, SignFrostRequest,
-        Signer, SignerError,
-    };
-    use crate::utils::verify_signature::verify_signature_ecdsa;
-    use crate::{Network, signer::default_signer::DefaultSigner};
-    use bitcoin::bip32::DerivationPath;
-    use frost_core::round1::Nonce;
-    use frost_secp256k1_tr::round1::{SigningCommitments, SigningNonces};
-    use std::sync::Arc;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    pub(crate) fn create_test_signer() -> DefaultSigner {
-        let test_seed = [42u8; 32]; // Deterministic seed for testing
-        DefaultSigner::new(&test_seed, Network::Regtest).expect("Failed to create test signer")
-    }
-
-    #[test]
-    fn signet_defaults_to_regtest_account() {
-        let seed = [42; 32];
-        for (network, account) in [
-            (Network::Mainnet, 1),
-            (Network::Testnet, 0),
-            (Network::Regtest, 0),
-            (Network::Signet, 0),
-        ] {
-            assert_eq!(default_account_number(network), account);
-            assert_eq!(
-                account_master_key(&seed, network, None).unwrap(),
-                account_master_key(&seed, network, Some(account)).unwrap()
-            );
-        }
-        let signet_key = identity_public_key(&seed, Network::Signet, None).unwrap();
-        assert_eq!(
-            signet_key,
-            identity_public_key(&seed, Network::Regtest, None).unwrap()
-        );
-        assert_ne!(
-            signet_key,
-            identity_public_key(&seed, Network::Mainnet, None).unwrap()
-        );
-        // Pinning account 1 still recovers wallets created with the old default.
-        assert_eq!(
-            identity_public_key(&seed, Network::Signet, Some(1)).unwrap(),
-            identity_public_key(&seed, Network::Mainnet, None).unwrap()
-        );
-    }
-
-    /// Splitting a key and combining the parts gets the key back. A tree's node
-    /// keys are derived this way, so children that did not sum to their parent
-    /// would produce leaves the operators cannot co-sign for.
-    #[async_test_all]
-    async fn test_split_signing_key_children_sum_to_the_parent() {
-        let signer = create_test_signer();
-        let parent = SecretSource::Derived("m/0'".parse::<DerivationPath>().unwrap());
-        let parent_pk = signer
-            .public_key_from_secret(&parent)
-            .await
-            .expect("parent public key");
-
-        for n in [2usize, 3, 8] {
-            let children = signer
-                .split_signing_key(&parent, n)
-                .await
-                .expect("split the parent key");
-            assert_eq!(children.len(), n);
-
-            let sources: Vec<SecretSource> =
-                children.iter().map(|(source, _)| source.clone()).collect();
-            let (_, combined_pk) = signer
-                .combine_signing_keys(&sources)
-                .await
-                .expect("combine the children");
-            assert_eq!(
-                combined_pk, parent_pk,
-                "{n} children must combine back to the parent they came from"
-            );
-        }
-    }
-
-    /// Every split is fresh, so the same parent never yields the same children
-    /// twice and one tree's keys say nothing about another's.
-    #[async_test_all]
-    async fn test_split_signing_key_is_not_deterministic() {
-        let signer = create_test_signer();
-        let parent = SecretSource::Derived("m/0'".parse::<DerivationPath>().unwrap());
-
-        let first = signer
-            .split_signing_key(&parent, 3)
-            .await
-            .expect("first split");
-        let second = signer
-            .split_signing_key(&parent, 3)
-            .await
-            .expect("second split");
-
-        let first_pks: Vec<PublicKey> = first.iter().map(|(_, pk)| *pk).collect();
-        let second_pks: Vec<PublicKey> = second.iter().map(|(_, pk)| *pk).collect();
-        assert_ne!(first_pks, second_pks);
-    }
-
-    /// A split of fewer than two is not a split, and silently returning the
-    /// parent would hand the same key to two places.
-    #[async_test_all]
-    async fn test_split_signing_key_refuses_fewer_than_two() {
-        let signer = create_test_signer();
-        let parent = SecretSource::Derived("m/0'".parse::<DerivationPath>().unwrap());
-
-        for n in [0usize, 1] {
-            assert!(
-                signer.split_signing_key(&parent, n).await.is_err(),
-                "splitting into {n} must be refused"
-            );
-        }
-    }
-
-    #[async_test_all]
-    async fn test_sign_verify_signature_ecdsa_round_trip() {
-        let signer = create_test_signer();
-        let message = "test message";
-        let signature = signer
-            .sign_message_ecdsa(
-                &"m/0'".parse::<DerivationPath>().unwrap(),
-                message.as_bytes(),
-            )
-            .await
-            .expect("Failed to sign message");
-
-        verify_signature_ecdsa(
-            &signer.secp,
-            message,
-            &signature,
-            &signer
-                .derive_public_key(&"m/0'".parse::<DerivationPath>().unwrap())
-                .await
-                .unwrap(),
-        )
-        .expect("Failed to verify signature");
-    }
-
-    #[async_test_all]
-    async fn test_verify_signature_ecdsa_invalid_signature() {
-        let signer = create_test_signer();
-        let signature = signer
-            .sign_message_ecdsa(
-                &"m/0'".parse::<DerivationPath>().unwrap(),
-                "signed message".as_bytes(),
-            )
-            .await
-            .expect("Failed to sign message");
-
-        // Wrong message
-        let result = verify_signature_ecdsa(
-            &signer.secp,
-            "another message",
-            &signature,
-            &signer
-                .derive_public_key(&"m/0'".parse::<DerivationPath>().unwrap())
-                .await
-                .unwrap(),
-        );
-        assert!(result.is_err());
-        assert!(matches!(result, Err(secp256k1::Error::IncorrectSignature)));
-
-        // Wrong public key
-        let result = verify_signature_ecdsa(
-            &signer.secp,
-            "signed message",
-            &signature,
-            &PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::new(&mut thread_rng())),
-        );
-        assert!(result.is_err());
-        assert!(matches!(result, Err(secp256k1::Error::IncorrectSignature)));
-    }
-
-    #[async_test_all]
-    async fn test_encrypt_decrypt_private_key_ecies_round_trip() {
-        let signer = create_test_signer();
-        let secp = Secp256k1::new();
-        let mut rng = thread_rng();
-
-        // Generate a test private key to encrypt
-        let test_private_key = SecretKey::new(&mut rng);
-
-        // Get the signer's identity public key (receiver)
-        let receiver_public_key = signer
-            .derive_public_key(&"m/0'".parse::<DerivationPath>().unwrap())
-            .await
-            .expect("Failed to get identity public key");
-
-        // Encrypt the private key
-        let ciphertext = signer
-            .encrypt_private_key_ecies(&test_private_key, &receiver_public_key)
-            .expect("Failed to encrypt private key");
-
-        // Verify ciphertext is not empty
-        assert!(!ciphertext.is_empty());
-
-        // Decrypt the private key
-        let decrypted_private_key = signer
-            .decrypt_private_key_ecies(&ciphertext)
-            .expect("Failed to decrypt private key");
-
-        // Verify the decrypted key matches the original
-        assert_eq!(
-            test_private_key.secret_bytes(),
-            decrypted_private_key.secret_bytes()
-        );
-
-        // Verify the public keys match
-        let original_public_key = test_private_key.public_key(&secp);
-        let decrypted_public_key = decrypted_private_key.public_key(&secp);
-        assert_eq!(original_public_key, decrypted_public_key);
-    }
-
-    #[async_test_all]
-    async fn test_subtract_secrets_success() {
-        let signer = create_test_signer();
-        let mut rng = thread_rng();
-
-        // Generate two different private keys
-        let key_a = SecretKey::new(&mut rng);
-        let key_b = SecretKey::new(&mut rng);
-
-        // Encrypt both keys using the signer's identity public key
-        let identity_public_key = signer
-            .derive_public_key(&"m/0'".parse::<DerivationPath>().unwrap())
-            .await
-            .expect("Failed to get identity public key");
-
-        let encrypted_a = signer
-            .encrypt_private_key_ecies(&key_a, &identity_public_key)
-            .expect("Failed to encrypt key A");
-        let encrypted_b = signer
-            .encrypt_private_key_ecies(&key_b, &identity_public_key)
-            .expect("Failed to encrypt key B");
-
-        let source_a = SecretSource::new_encrypted(encrypted_a);
-        let source_b = SecretSource::new_encrypted(encrypted_b);
-
-        // Perform subtraction: A - B = C
-        let result = signer
-            .subtract_secrets(&source_a, &source_b)
-            .await
-            .expect("Failed to subtract private keys");
-
-        // Verify result is encrypted
-        assert!(matches!(result, SecretSource::Encrypted(_)));
-
-        // Verify mathematical correctness: C + B should equal A
-        let result_key = result
-            .to_secret_key(&signer)
-            .expect("Failed to decrypt result");
-        let reconstructed_a = result_key
-            .add_tweak(&key_b.into())
-            .expect("Failed to add tweak");
-
-        assert_eq!(key_a.secret_bytes(), reconstructed_a.secret_bytes());
-    }
-
-    #[async_test_all]
-    async fn test_subtract_secrets_same_key_error() {
-        let signer = create_test_signer();
-        let mut rng = thread_rng();
-
-        // Generate a private key
-        let key = SecretKey::new(&mut rng);
-
-        // Encrypt the key using the signer's identity public key
-        let identity_public_key = signer
-            .derive_public_key(&"m/0'".parse::<DerivationPath>().unwrap())
-            .await
-            .expect("Failed to get identity public key");
-
-        let encrypted_key = signer
-            .encrypt_private_key_ecies(&key, &identity_public_key)
-            .expect("Failed to encrypt key");
-
-        let source = SecretSource::new_encrypted(encrypted_key);
-
-        // Try to subtract the same key from itself
-        let result = signer.subtract_secrets(&source, &source).await;
-
-        // Should return an error
-        assert!(result.is_err());
-        if let Err(SignerError::Generic(msg)) = result {
-            assert_eq!(msg, "Signing key and new signing key are the same");
-        } else {
-            panic!("Expected Generic error about same keys");
-        }
-    }
-
-    #[async_test_all]
-    async fn test_encrypt_secret_for_receiver_success() {
-        let signer = create_test_signer();
-        let mut rng = thread_rng();
-
-        // Generate a private key and encrypt it with identity key
-        let private_key = SecretKey::new(&mut rng);
-        let identity_public_key = signer
-            .derive_public_key(&"m/0'".parse::<DerivationPath>().unwrap())
-            .await
-            .expect("Failed to get identity public key");
-
-        let encrypted_private_key = signer
-            .encrypt_private_key_ecies(&private_key, &identity_public_key)
-            .expect("Failed to encrypt private key");
-
-        // Generate receiver's key pair
-        let receiver_private_key = SecretKey::new(&mut rng);
-        let receiver_public_key = receiver_private_key.public_key(&signer.secp);
-
-        // Encrypt for receiver
-        let result = signer
-            .encrypt_secret_for_receiver(
-                &SecretSource::Encrypted(EncryptedSecret::new(encrypted_private_key)),
-                &receiver_public_key,
-            )
-            .await
-            .expect("Failed to encrypt for receiver");
-
-        // Verify result is not empty
-        assert!(!result.is_empty());
-
-        // Verify receiver can decrypt it
-        let decrypted = utils::ecies::decrypt(&receiver_private_key.secret_bytes(), &result)
-            .expect("Failed to decrypt with receiver key");
-        let decrypted_key =
-            SecretKey::from_slice(&decrypted).expect("Failed to parse decrypted key");
-
-        assert_eq!(private_key.secret_bytes(), decrypted_key.secret_bytes());
-    }
-
-    #[async_test_all]
-    async fn test_public_key_from_secret() {
-        let signer = create_test_signer();
-        let secp = Secp256k1::new();
-        let mut rng = thread_rng();
-
-        // Test with encrypted private key source
-        let private_key = SecretKey::new(&mut rng);
-        let expected_public_key = private_key.public_key(&secp);
-
-        let identity_public_key = signer
-            .derive_public_key(&"m/0'".parse::<DerivationPath>().unwrap())
-            .await
-            .expect("Failed to get identity public key");
-
-        let encrypted_private_key = signer
-            .encrypt_private_key_ecies(&private_key, &identity_public_key)
-            .expect("Failed to encrypt private key");
-
-        let encrypted_source = SecretSource::new_encrypted(encrypted_private_key);
-
-        let result_public_key = signer
-            .public_key_from_secret(&encrypted_source)
-            .await
-            .expect("Failed to get public key from encrypted source");
-
-        assert_eq!(expected_public_key, result_public_key);
-
-        // Test with derived private key source
-        let path = DerivationPath::from_str("m/1'/0'").expect("Failed to parse path");
-        let derived_source = SecretSource::Derived(path.clone());
-
-        let result_public_key = signer
-            .public_key_from_secret(&derived_source)
-            .await
-            .expect("Failed to get public key from derived source");
-
-        // Verify it matches what derive_public_key returns for the same path
-        let expected_public_key = signer
-            .derive_public_key(&path)
-            .await
-            .expect("Failed to derive public key");
-
-        assert_eq!(expected_public_key, result_public_key);
-    }
-
-    /// Builds a `sign_frost` request over `commitment` for the static-deposit
-    /// key, with no operator commitments (the signer's own share is all this
-    /// exercises).
-    fn frost_request<'a>(
-        message: &'a [u8],
-        public_key: &'a PublicKey,
-        private_key: &'a SecretSource,
-        commitment: &'a SigningCommitments,
-    ) -> SignFrostRequest<'a> {
-        SignFrostRequest {
-            message,
-            public_key,
-            private_key,
-            verifying_key: public_key,
-            self_nonce_commitment: commitment,
-            statechain_commitments: std::collections::BTreeMap::new(),
-            adaptor_public_key: None,
-        }
-    }
-
-    #[async_test_all]
-    async fn test_commit_and_sign_frost_leaves_no_replayable_nonce() {
-        let signer = create_test_signer();
-        let private_key = SecretSource::Derived(DerivationPath::from_str("m/3'/0'").unwrap());
-        let public_key = signer.public_key_from_secret(&private_key).await.unwrap();
-
-        let share = signer
-            .commit_and_sign_frost(CommitAndSignFrostRequest {
-                message: &[1u8; 32],
-                public_key: &public_key,
-                private_key: &private_key,
-                verifying_key: &public_key,
-                statechain_commitments: std::collections::BTreeMap::new(),
-                adaptor_public_key: None,
-            })
-            .await
-            .expect("commit_and_sign_frost should succeed");
-
-        // The nonce was consumed inside the call, so its commitment cannot be
-        // carried round to the commit-then-sign path.
-        let commitment = share.commitments;
-        let err = signer
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect_err("a committed-and-signed nonce must not sign again");
-        assert!(matches!(err, SignerError::UnknownNonceCommitment));
-    }
-
-    #[async_test_all]
-    async fn test_sign_frost_rejects_reused_nonce_commitment() {
-        let signer = create_test_signer();
-        let private_key = SecretSource::Derived(DerivationPath::from_str("m/3'/0'").unwrap());
-        let public_key = signer.public_key_from_secret(&private_key).await.unwrap();
-        let commitment = signer
-            .generate_random_signing_commitment()
-            .await
-            .expect("Failed to generate frost signing commitments");
-
-        signer
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect("first sign_frost should succeed");
-
-        // Same message again: two shares under one nonce leak the signing share
-        // even over one message, because the operators choose the commitments
-        // that go into the binding factor and can vary them between attempts.
-        let err = signer
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect_err("second sign_frost over the same nonce must fail");
-        assert!(matches!(err, SignerError::UnknownNonceCommitment));
-    }
-
-    #[async_test_all]
-    async fn test_sign_frost_rejects_foreign_nonce_commitment() {
-        let signer = create_test_signer();
-        let private_key = SecretSource::Derived(DerivationPath::from_str("m/3'/0'").unwrap());
-        let public_key = signer.public_key_from_secret(&private_key).await.unwrap();
-
-        // Nothing stops a caller presenting a well-formed commitment of its own
-        // choosing; it is rejected because the signer never issued it.
-        let nonces = {
-            let mut rng = thread_rng();
-            SigningNonces::from_nonces(
-                Nonce::deserialize(&SecretKey::new(&mut rng).secret_bytes()).unwrap(),
-                Nonce::deserialize(&SecretKey::new(&mut rng).secret_bytes()).unwrap(),
-            )
-        };
-        let forged = *nonces.commitments();
-
-        let err = signer
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &forged,
-            ))
-            .await
-            .expect_err("sign_frost must reject a commitment it did not issue");
-        assert!(matches!(err, SignerError::UnknownNonceCommitment));
-    }
-
-    /// Backends that build a short-lived signer per call commit on one signer and
-    /// sign on another. A shared store keeps the commitment usable across that
-    /// gap, and still only once.
-    #[async_test_all]
-    async fn test_sign_frost_accepts_nonce_from_signer_sharing_the_store() {
-        let store = Arc::new(NonceStore::new());
-        let master = account_master_key(&[42u8; 32], Network::Regtest, None).unwrap();
-        let committing = DefaultSigner::with_nonce_store(master, Arc::clone(&store));
-        let signing = DefaultSigner::with_nonce_store(master, store);
-
-        let private_key = SecretSource::Derived(DerivationPath::from_str("m/3'/0'").unwrap());
-        let public_key = signing.public_key_from_secret(&private_key).await.unwrap();
-        let commitment = committing
-            .generate_random_signing_commitment()
-            .await
-            .unwrap();
-
-        signing
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect("a shared store carries the commitment across signers");
-
-        let err = signing
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect_err("the shared nonce is still single-use");
-        assert!(matches!(err, SignerError::UnknownNonceCommitment));
-    }
-
-    /// A durable store keeps an issued nonce across a restart: a new signer on a
-    /// new store instance over the same directory signs with it once, and only once.
-    #[cfg(not(target_family = "wasm"))]
-    #[tokio::test]
-    async fn test_durable_nonce_signs_once_after_a_restart() {
-        let dir = std::env::temp_dir().join(format!(
-            "spark-durable-signer-{}",
-            SecretKey::new(&mut thread_rng()).display_secret()
-        ));
-        let master = account_master_key(&[42u8; 32], Network::Regtest, None).unwrap();
-        let private_key = SecretSource::Derived(DerivationPath::from_str("m/3'/0'").unwrap());
-
-        let before_restart =
-            DefaultSigner::with_nonce_store(master, Arc::new(NonceStore::durable(&dir).unwrap()));
-        let commitment = before_restart
-            .generate_random_signing_commitment()
-            .await
-            .unwrap();
-        drop(before_restart);
-
-        let after_restart =
-            DefaultSigner::with_nonce_store(master, Arc::new(NonceStore::durable(&dir).unwrap()));
-        let public_key = after_restart
-            .public_key_from_secret(&private_key)
-            .await
-            .unwrap();
-        after_restart
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect("the nonce issued before the restart signs once");
-        let first_share = after_restart
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect("a retry of the same request is answered");
-
-        let again =
-            DefaultSigner::with_nonce_store(master, Arc::new(NonceStore::durable(&dir).unwrap()));
-        let retried = again
-            .sign_frost(frost_request(
-                &[1u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect("a retry after another restart is answered");
-        assert_eq!(retried.serialize(), first_share.serialize());
-        let err = again
-            .sign_frost(frost_request(
-                &[2u8; 32],
-                &public_key,
-                &private_key,
-                &commitment,
-            ))
-            .await
-            .expect_err("a nonce that signed one request must not sign another");
-        assert!(matches!(err, SignerError::UnknownNonceCommitment));
-    }
-}
+pub(crate) mod tests;

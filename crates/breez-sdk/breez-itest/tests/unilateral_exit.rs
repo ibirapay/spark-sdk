@@ -26,22 +26,22 @@ use bitcoin::{
     consensus::encode::deserialize,
 };
 use breez_sdk_itest::{
-    LocalSdk, SignerBackend, build_local_sdk, rebuild_on_empty_storage, wait_for_balance,
+    LocalSdk, POLL, SignerBackend, build_local_sdk, rebuild_on_empty_storage, wait_for_balance,
 };
 use breez_sdk_spark::signer::{CpfpSigner, single_key_cpfp_signer};
 use breez_sdk_spark::{
     CheckRecoverFundsRequest, CooperativeRecoveryError, CooperativeRecoveryFailure,
-    CpfpFundingKind, CpfpInput, ExitLeafSelection, ExitRefundState, ExitTransactionStatus,
-    GetInfoRequest, GetInfoResponse, ImportUnilateralExitStateRequest, PrepareRecoverFundsRequest,
-    PrepareRecoverFundsResponse, RecoverFundsRequest, RecoverFundsResponse, RecoveryFunding,
-    RecoveryMethod, RecoveryTransaction, RecoveryTxKind, RecoveryVerdict, SdkError, SdkEvent,
-    SkippedLeaf, SkippedLeafReason, SyncWalletRequest,
+    CpfpFundingKind, CpfpFundingStrategy, CpfpInput, ExitLeafSelection, ExitRefundState,
+    ExitTransactionStatus, GetInfoRequest, GetInfoResponse, ImportUnilateralExitStateRequest,
+    PrepareRecoverFundsRequest, PrepareRecoverFundsResponse, RecoverFundsRequest,
+    RecoverFundsResponse, RecoveryFunding, RecoveryMethod, RecoveryTransaction, RecoveryTxKind,
+    RecoveryVerdict, SdkError, SdkEvent, SkippedLeaf, SkippedLeafReason, SyncWalletRequest,
 };
 use rstest::*;
 use rstest_reuse::{apply, template};
 use spark_itest::fixtures::setup::TestFixtures;
 use spark_itest::helpers::{
-    FundedUtxo, deposit_with_amount, fund_p2tr_utxo, fund_p2tr_utxo_unmined,
+    FundedUtxo, deposit_through_ssp, deposit_with_amount, fund_p2tr_utxo, fund_p2tr_utxo_unmined,
     fund_p2tr_utxo_with_key, fund_p2wpkh_utxo, fund_p2wpkh_utxo_with_key, sign_cpfp_psbt_p2tr,
     submit_package_with_csv_retry, wait_for_event,
 };
@@ -54,6 +54,8 @@ const FEE_RATE: u64 = 1;
 // weight-based math and direct spark-wallet calls (which take sat/kW) expect.
 const FEE_RATE_KW: u64 = FEE_RATE * 250;
 const LEAF_SATS: u64 = 200_000;
+/// The largest leaf the SSP holds, for a test that passes a balance on as one leaf.
+const SSP_LEAF_SATS: u64 = 1 << spark_itest::fixtures::sspd::MAX_DENOMINATION_POWER;
 const CPFP_SATS: u64 = 200_000;
 
 // The Turnkey case needs the `turnkey` feature and TURNKEY_* credentials;
@@ -72,14 +74,28 @@ fn each_backend(#[case] backend: SignerBackend) {}
 fn each_backend(#[case] backend: SignerBackend) {}
 
 async fn new_local_sdk(backend: SignerBackend) -> Result<LocalSdk> {
-    let fixtures = Arc::new(TestFixtures::new().await?);
+    let fixtures = Arc::new(TestFixtures::builder().with_sspd().build().await?);
     build_local_sdk(fixtures, backend, None).await
 }
 
 /// Through the side-channel `SparkWallet`, whose deposit claim needs only the
 /// operators, not the SSP.
 async fn deposit_and_claim(sdk: &LocalSdk, amount: Amount) -> Result<()> {
-    deposit_with_amount(&sdk.spark_wallet, &sdk.fixtures.bitcoind, amount.to_sat()).await
+    deposit_with_amount(&sdk.spark_wallet, &sdk.fixtures.bitcoind, amount.to_sat()).await?;
+    Ok(())
+}
+
+/// Like [`deposit_and_claim`], then swaps the deposit's leaf with the SSP once its
+/// pool holds a leaf of every denomination. The operators let a single-use
+/// deposit's leaf go to no one but the SSP, so only the swapped leaves can be
+/// passed on to another user.
+async fn deposit_and_swap(sdk: &LocalSdk, amount: Amount) -> Result<()> {
+    let fixtures = &sdk.fixtures;
+    fixtures
+        .sspd()
+        .wait_for_pool(&fixtures.bitcoind, 1, Duration::from_secs(600))
+        .await?;
+    deposit_through_ssp(&sdk.spark_wallet, &fixtures.bitcoind, amount.to_sat()).await
 }
 
 /// Every leaf in an exit state, mapped to its chain as node ids root first. The
@@ -206,7 +222,9 @@ fn is_package(entry: &RecoveryTransaction) -> bool {
 /// dust`, `single_utxo_funding = sum(per_branch) + fanout_fee`, `total_fee =
 /// sum(estimated_cost) + fanout_fee + refund_fee`, so `single_utxo_funding -
 /// (total_fee - refund_fee) == n*dust`, and `fanout_fee == 0` iff a single
-/// branch.
+/// branch. Per node, an entry is one transaction's CPFP fee plus dust and
+/// carries no sweep share, so the dust identity counts entries and adds the
+/// sweep back, and the fan-out appears as soon as there is more than one entry.
 fn assert_quote_consistent(
     quote: &PrepareRecoverFundsResponse,
     fee_rate_sat_per_vbyte: u64,
@@ -231,13 +249,22 @@ fn assert_quote_consistent(
         "recoverable_value_sats must equal the sum of selected leaf values"
     );
 
-    // One funding recommendation per branch, each naming a selected leaf.
+    // One funding recommendation per branch, or per transaction, each naming a
+    // selected leaf.
     let funding = quoted_funding(quote);
-    assert_eq!(
-        funding.per_branch.len(),
-        quote.leaves.len(),
-        "one per-branch funding entry per selected leaf"
-    );
+    let per_node = funding.strategy == CpfpFundingStrategy::PerNode;
+    if per_node {
+        assert!(
+            funding.per_branch.len() >= quote.leaves.len(),
+            "every selected leaf has at least one transaction to fund"
+        );
+    } else {
+        assert_eq!(
+            funding.per_branch.len(),
+            quote.leaves.len(),
+            "one per-branch funding entry per selected leaf"
+        );
+    }
     let leaf_ids: HashSet<&String> = quote.leaves.iter().map(|l| &l.leaf_id).collect();
     for b in &funding.per_branch {
         assert!(
@@ -248,16 +275,17 @@ fn assert_quote_consistent(
         assert!(b.funding_sats > 0, "a per-branch funding amount is zero");
     }
 
-    // A single branch never fans out; multiple branches do at a positive rate.
-    if n == 1 {
+    // A single entry never fans out; several do at a positive rate.
+    let entries = funding.per_branch.len() as u64;
+    if entries == 1 {
         assert_eq!(
             quote.fanout_fee_sats, 0,
-            "a single branch has no fan-out fee"
+            "a single entry has no fan-out fee"
         );
     } else if fee_rate_sat_per_vbyte > 0 {
         assert!(
             quote.fanout_fee_sats > 0,
-            "multiple branches carry a positive fan-out fee at a positive rate"
+            "several entries carry a positive fan-out fee at a positive rate"
         );
     }
     assert!(
@@ -276,11 +304,20 @@ fn assert_quote_consistent(
             + quote.fanout_fee_sats,
         "single_utxo_sats = sum(per_branch) + fanout_fee"
     );
-    assert_eq!(
-        funding.single_utxo_sats - (quote.total_fee_sats - quote.refund_fee_sats),
-        n * dust,
-        "single_utxo_sats reserves exactly one dust output per branch above the funded fees"
-    );
+    if per_node {
+        assert_eq!(
+            funding.single_utxo_sats + quote.sweep_fee_sats
+                - (quote.total_fee_sats - quote.refund_fee_sats),
+            entries * dust,
+            "per node, single_utxo_sats reserves one dust output per transaction and no sweep"
+        );
+    } else {
+        assert_eq!(
+            funding.single_utxo_sats - (quote.total_fee_sats - quote.refund_fee_sats),
+            n * dust,
+            "single_utxo_sats reserves exactly one dust output per branch above the funded fees"
+        );
+    }
 
     // The quote echoes the request verbatim.
     assert_eq!(
@@ -546,6 +583,7 @@ async fn quote_then_build_single(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: utxo.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -580,6 +618,7 @@ async fn test_nothing_confirmed(#[case] backend: SignerBackend) -> Result<()> {
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -593,6 +632,7 @@ async fn test_nothing_confirmed(#[case] backend: SignerBackend) -> Result<()> {
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: None,
+            funding_strategy: None,
             destination: destination.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -664,6 +704,7 @@ async fn test_full_exit_and_sweep(#[case] backend: SignerBackend) -> Result<()> 
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -724,12 +765,12 @@ async fn test_full_exit_and_sweep(#[case] backend: SignerBackend) -> Result<()> 
 async fn test_exit_of_a_leaf_received_with_a_fee_ladder() -> Result<()> {
     let sender = new_local_sdk(SignerBackend::Seed).await?;
     let sdk = build_local_sdk(Arc::clone(&sender.fixtures), SignerBackend::Seed, None).await?;
-    deposit_and_claim(&sender, Amount::from_sat(LEAF_SATS)).await?;
+    deposit_and_swap(&sender, Amount::from_sat(SSP_LEAF_SATS)).await?;
     let address = sdk.spark_wallet.get_spark_address()?;
     let mut events = sdk.spark_wallet.subscribe_events();
     sender
         .spark_wallet
-        .transfer(LEAF_SATS, &address, None)
+        .transfer(SSP_LEAF_SATS, &address, None)
         .await?;
     wait_for_event(&mut events, 30, "TransferClaimed", |event| match &event {
         spark_wallet::WalletEvent::TransferClaimed(_) => Ok(Some(event)),
@@ -754,6 +795,7 @@ async fn test_exit_of_a_leaf_received_with_a_fee_ladder() -> Result<()> {
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -855,6 +897,7 @@ async fn test_completed_exit_rerun_builds_nothing(#[case] backend: SignerBackend
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -881,6 +924,7 @@ async fn test_completed_exit_rerun_builds_nothing(#[case] backend: SignerBackend
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -902,6 +946,7 @@ async fn test_completed_exit_rerun_builds_nothing(#[case] backend: SignerBackend
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::Specific {
                 leaf_ids: exited_leaf_ids.clone(),
@@ -963,6 +1008,11 @@ async fn test_completed_exit_rerun_builds_nothing(#[case] backend: SignerBackend
             .all(|t| matches!(t.status, ExitTransactionStatus::Confirmed { .. })),
         "every step of it, the sweep included"
     );
+    let verdict = check(&sdk, checked.recovery).await?;
+    assert!(
+        matches!(verdict, RecoveryVerdict::Done),
+        "read back as the check returned it, the exit is still finished: {verdict:?}"
+    );
     Ok(())
 }
 
@@ -980,6 +1030,7 @@ async fn test_first_package_confirmed_resumes(#[case] backend: SignerBackend) ->
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1009,6 +1060,7 @@ async fn test_first_package_confirmed_resumes(#[case] backend: SignerBackend) ->
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1064,6 +1116,7 @@ async fn test_sweep_is_rbf_replaceable(#[case] backend: SignerBackend) -> Result
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1146,6 +1199,7 @@ async fn test_sweep_is_rbf_replaceable(#[case] backend: SignerBackend) -> Result
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: higher_rate,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::Specific { leaf_ids },
         })
@@ -1229,6 +1283,7 @@ async fn test_multi_leaf_fan_out_and_sweep(#[case] backend: SignerBackend) -> Re
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1345,6 +1400,7 @@ async fn test_multi_leaf_offline_exit(#[case] backend: SignerBackend) -> Result<
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1463,7 +1519,7 @@ async fn test_importing_another_wallets_state_takes_nothing(
 ) -> Result<()> {
     // Two wallets over one operator pool and bitcoind. Each `build_local_sdk`
     // derives its own identity, which is what makes them different parties.
-    let fixtures = Arc::new(TestFixtures::new().await?);
+    let fixtures = Arc::new(TestFixtures::builder().with_sspd().build().await?);
     let theirs = build_local_sdk(Arc::clone(&fixtures), backend, None).await?;
     let ours = build_local_sdk(fixtures, backend, None).await?;
     deposit_and_claim(&theirs, Amount::from_sat(LEAF_SATS)).await?;
@@ -1494,6 +1550,7 @@ async fn test_importing_another_wallets_state_takes_nothing(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1542,6 +1599,7 @@ async fn test_settled_single_branch_needs_no_further_funding(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1580,6 +1638,7 @@ async fn test_settled_single_branch_needs_no_further_funding(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: None,
+            funding_strategy: None,
             destination: dest.to_string(),
             selection: ExitLeafSelection::Specific { leaf_ids },
         })
@@ -1654,6 +1713,7 @@ async fn test_partly_exited_branch_gated_on_what_it_still_builds(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1689,6 +1749,7 @@ async fn test_partly_exited_branch_gated_on_what_it_still_builds(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.to_string(),
             selection: ExitLeafSelection::Specific { leaf_ids },
         })
@@ -1741,6 +1802,7 @@ async fn test_partly_exited_leaf_is_rebuilt_for_what_is_left(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -1772,6 +1834,7 @@ async fn test_partly_exited_leaf_is_rebuilt_for_what_is_left(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.to_string(),
             selection: ExitLeafSelection::Specific { leaf_ids },
         })
@@ -1840,6 +1903,7 @@ async fn test_one_settled_branch_leaves_the_other_on_its_own_output(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -1882,6 +1946,7 @@ async fn test_one_settled_branch_leaves_the_other_on_its_own_output(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::Specific {
                 leaf_ids: leaf_ids.clone(),
@@ -1983,6 +2048,7 @@ async fn test_a_confirmed_fan_outs_outputs_fund_the_resume(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -2006,6 +2072,7 @@ async fn test_a_confirmed_fan_outs_outputs_fund_the_resume(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -2058,6 +2125,7 @@ async fn test_confirmed_fan_out_insufficient_at_higher_fee(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -2079,6 +2147,7 @@ async fn test_confirmed_fan_out_insufficient_at_higher_fee(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE * 40,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest,
             selection: ExitLeafSelection::All,
         })
@@ -2147,6 +2216,7 @@ async fn test_fees_p2wpkh_never_below_rate(#[case] backend: SignerBackend) -> Re
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2wpkh),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2190,6 +2260,7 @@ async fn test_single_leaf_multiple_utxos(#[case] backend: SignerBackend) -> Resu
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: u1.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2246,6 +2317,7 @@ async fn test_two_leaves_two_utxos_no_fanout(#[case] backend: SignerBackend) -> 
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: u1.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2279,6 +2351,284 @@ async fn test_two_leaves_two_utxos_no_fanout(#[case] backend: SignerBackend) -> 
     Ok(())
 }
 
+fn per_node_request(
+    fee_rate_sat_per_vbyte: u64,
+    destination: &Address,
+    selection: ExitLeafSelection,
+) -> PrepareRecoverFundsRequest {
+    PrepareRecoverFundsRequest {
+        fee_rate_sat_per_vbyte,
+        funding_kind: Some(CpfpFundingKind::P2tr),
+        funding_strategy: Some(CpfpFundingStrategy::PerNode),
+        destination: destination.to_string(),
+        selection,
+    }
+}
+
+/// Each fee-bumped transaction's txid with the funding outpoints its CPFP child
+/// spends: every input but the parent's anchor.
+fn child_funding(resp: &RecoverFundsResponse) -> Result<HashMap<String, Vec<OutPoint>>> {
+    let mut by_parent = HashMap::new();
+    for entry in &resp.transactions {
+        let Some(child_hex) = &entry.cpfp_tx_hex else {
+            continue;
+        };
+        let parent = Txid::from_str(&entry.txid)?;
+        let funding = decode_tx(child_hex)?
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .filter(|outpoint| outpoint.txid != parent)
+            .collect();
+        by_parent.insert(entry.txid.clone(), funding);
+    }
+    Ok(by_parent)
+}
+
+/// One UTXO per transaction, each at the amount quoted for it: no fan-out, and no
+/// child spends anything but its own UTXO. A claimed deposit is a single node
+/// that is both root and leaf, so the exit bumps two transactions, its node and
+/// its refund, both funded under the one leaf.
+#[apply(each_backend)]
+#[test_log::test(tokio::test)]
+async fn test_per_node_funding_no_fanout(#[case] backend: SignerBackend) -> Result<()> {
+    let sdk = new_local_sdk(backend).await?;
+    deposit_and_claim(&sdk, Amount::from_sat(LEAF_SATS)).await?;
+    let key = fixed_key(0x31);
+    // A key of its own, so the sweep's payment is told apart from the change every
+    // child leaves on the funding script.
+    let destination = p2tr_address(&fixed_key(0x32));
+
+    let quote = sdk
+        .sdk
+        .prepare_recover_funds(per_node_request(
+            FEE_RATE,
+            &destination,
+            ExitLeafSelection::All,
+        ))
+        .await?;
+    assert_quote_consistent(&quote, FEE_RATE, &destination.to_string(), p2tr_dust());
+    let funding = quoted_funding(&quote);
+    assert_eq!(funding.strategy, CpfpFundingStrategy::PerNode);
+    assert_eq!(funding.per_branch.len(), 2, "the node and the refund");
+    assert!(
+        funding
+            .per_branch
+            .iter()
+            .all(|entry| entry.leaf_id == quote.leaves[0].leaf_id)
+    );
+
+    let mut utxos = Vec::new();
+    for entry in &funding.per_branch {
+        utxos.push(
+            fund_p2tr_utxo_with_key(
+                &sdk.fixtures.bitcoind,
+                Amount::from_sat(entry.funding_sats),
+                &key,
+            )
+            .await?,
+        );
+    }
+    let resp = sdk
+        .sdk
+        .recover_funds(
+            RecoverFundsRequest {
+                prepared: quote.clone(),
+                funding_inputs: utxos.iter().map(cpfp_input_for).collect(),
+            },
+            Some(signer_for(&key.secret_bytes())?),
+        )
+        .await?;
+    assert_build_matches_quote(&quote, &resp);
+    assert!(
+        !resp
+            .transactions
+            .iter()
+            .any(|t| matches!(t.kind, RecoveryTxKind::FanOut)),
+        "one UTXO per transaction needs no fan-out"
+    );
+
+    let supplied: HashSet<OutPoint> = utxos.iter().map(|u| u.outpoint).collect();
+    let mut used = HashSet::new();
+    let spent = child_funding(&resp)?;
+    assert_eq!(spent.len(), 2);
+    for outpoints in spent.values() {
+        assert_eq!(outpoints.len(), 1, "a child spends one funding UTXO");
+        assert!(
+            supplied.contains(&outpoints[0]),
+            "and it is one of the supplied ones"
+        );
+        assert!(used.insert(outpoints[0]), "and no other child spends it");
+    }
+    // Funded at exactly the quoted amounts, every package pays exactly the rate.
+    assert_fee_rate(&resp, &utxos.iter().collect::<Vec<_>>(), FEE_RATE_KW, true)?;
+    assert_all_mined(&sdk, &resp, &destination).await?;
+    Ok(())
+}
+
+/// One UTXO for a per-node exit is fanned out into an output per transaction, and
+/// every child waits for the fan-out, since every child spends one of its outputs.
+#[apply(each_backend)]
+#[test_log::test(tokio::test)]
+async fn test_per_node_single_utxo_fans_out_per_transaction(
+    #[case] backend: SignerBackend,
+) -> Result<()> {
+    let sdk = new_local_sdk(backend).await?;
+    deposit_and_claim(&sdk, Amount::from_sat(LEAF_SATS)).await?;
+    let key = fixed_key(0x33);
+    let destination = p2tr_address(&fixed_key(0x34));
+
+    let quote = sdk
+        .sdk
+        .prepare_recover_funds(per_node_request(
+            FEE_RATE,
+            &destination,
+            ExitLeafSelection::All,
+        ))
+        .await?;
+    assert_quote_consistent(&quote, FEE_RATE, &destination.to_string(), p2tr_dust());
+    let funding = quoted_funding(&quote);
+    let single = fund_p2tr_utxo_with_key(
+        &sdk.fixtures.bitcoind,
+        Amount::from_sat(funding.single_utxo_sats),
+        &key,
+    )
+    .await?;
+
+    let resp = sdk
+        .sdk
+        .recover_funds(
+            RecoverFundsRequest {
+                prepared: quote.clone(),
+                funding_inputs: vec![cpfp_input_for(&single)],
+            },
+            Some(signer_for(&key.secret_bytes())?),
+        )
+        .await?;
+    let fan_out = resp
+        .transactions
+        .iter()
+        .find(|t| matches!(t.kind, RecoveryTxKind::FanOut))
+        .expect("one UTXO for two transactions is fanned out");
+    assert_eq!(
+        decode_tx(&fan_out.tx_hex)?.output.len(),
+        funding.per_branch.len(),
+        "one output per transaction"
+    );
+
+    let spent = child_funding(&resp)?;
+    let mut used = HashSet::new();
+    for outpoints in spent.values() {
+        assert_eq!(outpoints.len(), 1);
+        assert_eq!(outpoints[0].txid.to_string(), fan_out.txid);
+        assert!(used.insert(outpoints[0].vout), "each child its own output");
+    }
+    for entry in resp.transactions.iter().filter(|t| t.cpfp_tx_hex.is_some()) {
+        assert!(
+            entry.depends_on.contains(&fan_out.txid),
+            "{:?} spends a fan-out output, so waits for the fan-out",
+            entry.kind
+        );
+    }
+    assert_all_mined(&sdk, &resp, &destination).await?;
+    Ok(())
+}
+
+/// What per-node funding is for: fund each transaction once, at the highest fee
+/// rate you will use, then build the exit once per fee rate. Every build has to
+/// spend the same UTXO for the same transaction, or the children signed at
+/// different rates would not replace one another. The UTXOs come from separate
+/// transactions and are handed over in a different order each time, and the SDK
+/// reorders funding itself before it plans, so nothing here relies on order.
+#[apply(each_backend)]
+#[test_log::test(tokio::test)]
+async fn test_per_node_children_keep_their_utxos_at_every_fee_rate(
+    #[case] backend: SignerBackend,
+) -> Result<()> {
+    const TOP_RATE: u64 = 20;
+    let sdk = new_local_sdk(backend).await?;
+    deposit_and_claim(&sdk, Amount::from_sat(LEAF_SATS)).await?;
+    let key = fixed_key(0x35);
+    let destination = p2tr_address(&fixed_key(0x36));
+
+    let discovered = sdk
+        .sdk
+        .prepare_recover_funds(per_node_request(
+            FEE_RATE,
+            &destination,
+            ExitLeafSelection::All,
+        ))
+        .await?;
+    let leaf_ids: Vec<String> = discovered
+        .leaves
+        .iter()
+        .map(|l| l.leaf_id.clone())
+        .collect();
+    let selection = || ExitLeafSelection::Specific {
+        leaf_ids: leaf_ids.clone(),
+    };
+
+    let top = sdk
+        .sdk
+        .prepare_recover_funds(per_node_request(TOP_RATE, &destination, selection()))
+        .await?;
+    let mut utxos = Vec::new();
+    for entry in &quoted_funding(&top).per_branch {
+        utxos.push(
+            fund_p2tr_utxo_with_key(
+                &sdk.fixtures.bitcoind,
+                Amount::from_sat(entry.funding_sats),
+                &key,
+            )
+            .await?,
+        );
+    }
+    let inputs: Vec<CpfpInput> = utxos.iter().map(cpfp_input_for).collect();
+
+    let mut pinned: Option<HashMap<String, Vec<OutPoint>>> = None;
+    let mut cheapest = None;
+    for (round, rate) in [FEE_RATE, 5, TOP_RATE].into_iter().enumerate() {
+        let quote = sdk
+            .sdk
+            .prepare_recover_funds(per_node_request(rate, &destination, selection()))
+            .await?;
+        let mut supplied = inputs.clone();
+        if round % 2 == 1 {
+            supplied.reverse();
+        }
+        let resp = sdk
+            .sdk
+            .recover_funds(
+                RecoverFundsRequest {
+                    prepared: quote,
+                    funding_inputs: supplied,
+                },
+                Some(signer_for(&key.secret_bytes())?),
+            )
+            .await?;
+        assert!(
+            !resp
+                .transactions
+                .iter()
+                .any(|t| matches!(t.kind, RecoveryTxKind::FanOut)),
+            "funded for {TOP_RATE} sat/vB, {rate} sat/vB needs no fan-out"
+        );
+        let spent = child_funding(&resp)?;
+        match &pinned {
+            None => pinned = Some(spent),
+            Some(first) => assert_eq!(
+                &spent, first,
+                "at {rate} sat/vB every transaction keeps the UTXO it had at {FEE_RATE}"
+            ),
+        }
+        cheapest.get_or_insert(resp);
+    }
+
+    // And the children signed at the lowest rate go through on their own.
+    assert_all_mined(&sdk, &cheapest.expect("built at least once"), &destination).await?;
+    Ok(())
+}
+
 /// Two leaves, two UTXOs where one is too small for its branch and there are not
 /// enough inputs to combine, so the exit falls back to a fan-out.
 #[apply(each_backend)]
@@ -2297,6 +2647,7 @@ async fn test_two_leaves_undersized_utxo_fans_out(#[case] backend: SignerBackend
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: big.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2343,6 +2694,7 @@ async fn test_two_leaves_subset_assignment_no_fanout(#[case] backend: SignerBack
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: big.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2392,6 +2744,7 @@ async fn test_higher_rate_is_funded_from_the_fan_out_within_headroom(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -2414,6 +2767,7 @@ async fn test_higher_rate_is_funded_from_the_fan_out_within_headroom(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE * 2,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest,
             selection: ExitLeafSelection::All,
         })
@@ -2464,6 +2818,7 @@ async fn test_higher_rate_recovers_by_refunding(#[case] backend: SignerBackend) 
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -2486,6 +2841,7 @@ async fn test_higher_rate_recovers_by_refunding(#[case] backend: SignerBackend) 
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: high_rate,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest.clone(),
             selection: ExitLeafSelection::All,
         })
@@ -2525,6 +2881,7 @@ async fn test_higher_rate_recovers_by_refunding(#[case] backend: SignerBackend) 
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: high_rate,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: dest,
             selection: ExitLeafSelection::All,
         })
@@ -2565,6 +2922,7 @@ async fn test_no_profitable_leaves_all(#[case] backend: SignerBackend) -> Result
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE * 500,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2622,6 +2980,7 @@ async fn test_specific_ignores_other_leaves(#[case] backend: SignerBackend) -> R
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::Specific {
                 leaf_ids: vec![first_id.clone()],
@@ -2661,6 +3020,7 @@ async fn test_prepare_is_idempotent(#[case] backend: SignerBackend) -> Result<()
     let request = || PrepareRecoverFundsRequest {
         fee_rate_sat_per_vbyte: FEE_RATE,
         funding_kind: Some(CpfpFundingKind::P2tr),
+        funding_strategy: None,
         destination: cpfp.address.to_string(),
         selection: ExitLeafSelection::All,
     };
@@ -2723,6 +3083,7 @@ async fn test_higher_rate_changes_sweep_txid(#[case] backend: SignerBackend) -> 
     let request = |rate| PrepareRecoverFundsRequest {
         fee_rate_sat_per_vbyte: rate,
         funding_kind: Some(CpfpFundingKind::P2tr),
+        funding_strategy: None,
         destination: cpfp.address.to_string(),
         selection: ExitLeafSelection::All,
     };
@@ -2782,6 +3143,7 @@ async fn test_empty_funding_rejected(#[case] backend: SignerBackend) -> Result<(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2814,6 +3176,7 @@ async fn test_explicit_empty_list_rejected(#[case] backend: SignerBackend) -> Re
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::Specific { leaf_ids: vec![] },
         })
@@ -2837,6 +3200,7 @@ async fn test_zero_fee_rate_succeeds(#[case] backend: SignerBackend) -> Result<(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: 0,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2880,6 +3244,7 @@ async fn test_mixed_p2tr_p2wpkh_funding(#[case] backend: SignerBackend) -> Resul
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: taproot.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -2948,6 +3313,7 @@ async fn test_single_leaf_funding_boundary(#[case] backend: SignerBackend) -> Re
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: short.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3012,6 +3378,7 @@ async fn test_two_leaf_fanout_funding_boundary(#[case] backend: SignerBackend) -
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: floor.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3049,6 +3416,7 @@ async fn test_two_leaf_fanout_funding_boundary(#[case] backend: SignerBackend) -
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: short.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3089,6 +3457,7 @@ async fn test_custom_funding_input(#[case] backend: SignerBackend) -> Result<()>
                 script_pubkey_hex: script_pubkey_hex.clone(),
                 signed_input_weight: 230,
             }),
+            funding_strategy: None,
             destination: utxo.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3136,6 +3505,7 @@ async fn test_all_nodes_confirmed_resumes_at_refund(#[case] backend: SignerBacke
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3171,6 +3541,7 @@ async fn test_all_nodes_confirmed_resumes_at_refund(#[case] backend: SignerBacke
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3228,6 +3599,7 @@ async fn test_unconfirmed_funding_accepted(#[case] backend: SignerBackend) -> Re
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3454,6 +3826,7 @@ async fn test_node_confirmed_by_foreign_cpfp_resumes(#[case] backend: SignerBack
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3493,6 +3866,7 @@ async fn test_node_confirmed_by_foreign_cpfp_resumes(#[case] backend: SignerBack
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::Specific {
                 leaf_ids: leaf_ids.clone(),
@@ -3571,6 +3945,7 @@ async fn test_refund_confirmed_by_foreign_cpfp_is_adopted(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: cpfp.address.to_string(),
             selection: ExitLeafSelection::All,
         })
@@ -3618,6 +3993,7 @@ async fn test_refund_confirmed_by_foreign_cpfp_is_adopted(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::Specific {
                 leaf_ids: leaf_ids.clone(),
@@ -3706,6 +4082,7 @@ async fn test_refund_broadcast_by_the_operators_is_swept(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte: FEE_RATE,
             funding_kind: None,
+            funding_strategy: None,
             destination: destination.to_string(),
             selection: ExitLeafSelection::Specific {
                 leaf_ids: vec![leaf.leaf_id.clone()],
@@ -3873,19 +4250,25 @@ async fn test_an_exit_is_recoverable_until_swept(#[case] backend: SignerBackend)
 #[test_log::test(tokio::test)]
 async fn test_watchtower_exited_funds_are_recovered() -> Result<()> {
     let mut sdk = new_local_sdk(SignerBackend::Seed).await?;
-    deposit_and_claim(&sdk, Amount::from_sat(LEAF_SATS)).await?;
+    deposit_and_swap(&sdk, Amount::from_sat(SSP_LEAF_SATS)).await?;
     let destination = p2tr_address(&fixed_key(0x40));
 
-    // Twice: the watchtower leaves the first split node alone, at the top of the
-    // tree it has no parent to time it against. The second hangs off the first.
+    // Twice: a zero-timelock renewal gives the split node it adds the leaf's
+    // direct tx, and a leaf of the SSP's tree has none. The second split node
+    // takes the direct tx the first renewal gave the leaf, and hangs off the
+    // first split node.
     let partner = build_local_sdk(Arc::clone(&sdk.fixtures), SignerBackend::Seed, None).await?;
     transfer_until_renewed(&sdk, &partner).await?;
     transfer_until_renewed(&sdk, &partner).await?;
     let leaf_id = single_leaf_id(&sdk).await?.to_string();
     let leaf_value = sdk.spark_wallet.get_balance().await?;
+    let chain = single_chain(&sdk).await?;
+    let [.., first_split_node, _second_split_node, _leaf] = chain.as_slice() else {
+        anyhow::bail!("expected the leaf below two split nodes, got {chain:?}");
+    };
 
-    // Start the exit and stop after its first transaction: that confirmation is
-    // what starts the watchtower's clock on the split node below it.
+    // Start the exit and stop once the first split node confirms: that
+    // confirmation is what starts the watchtower's clock on the split node below it.
     let funding = fund_p2tr_utxo(&sdk.fixtures.bitcoind, Amount::from_sat(CPFP_SATS)).await?;
     let started = sdk
         .sdk
@@ -3898,23 +4281,7 @@ async fn test_watchtower_exited_funds_are_recovered() -> Result<()> {
             Some(signer_for(&funding.secret_key.secret_bytes())?),
         )
         .await?;
-    let first_node = started
-        .transactions
-        .iter()
-        .find(|t| t.kind == RecoveryTxKind::Node)
-        .expect("the exit broadcasts at least one node");
-    submit_package_with_csv_retry(
-        &sdk.fixtures.bitcoind,
-        &decode_tx(&first_node.tx_hex)?,
-        &decode_tx(
-            first_node
-                .cpfp_tx_hex
-                .as_deref()
-                .expect("a node has a CPFP child"),
-        )?,
-    )
-    .await?;
-    sdk.fixtures.bitcoind.generate_blocks(1).await?;
+    confirm_nodes_through(&sdk, &started, first_split_node).await?;
     wait_for_recoverable_funds_event(&mut sdk, leaf_value).await?;
     let info = get_info(&sdk).await?;
     assert_eq!(
@@ -3957,6 +4324,20 @@ async fn test_watchtower_exited_funds_are_recovered() -> Result<()> {
     })
     .await
     .context("the watchtower spent an output the exit builds on")?;
+    // An app stores the recovery that check_recover_funds returns. For that
+    // stored recovery, check_recover_funds returns Redo too.
+    let stored = sdk
+        .sdk
+        .check_recover_funds(CheckRecoverFundsRequest {
+            recovery: started.clone(),
+        })
+        .await?
+        .recovery;
+    let verdict = check(&sdk, stored).await?;
+    assert!(
+        matches!(verdict, RecoveryVerdict::Redo { .. }),
+        "{verdict:?}"
+    );
     for selection in [
         ExitLeafSelection::All,
         ExitLeafSelection::Specific {
@@ -4224,6 +4605,101 @@ async fn test_watchtower_exited_funds_are_recovered() -> Result<()> {
     Ok(())
 }
 
+/// A leaf renewed once at a zero timelock is the node with the 50-block direct
+/// tx, and has no direct refund spending it. When the owner's exit stalls, the
+/// watchtower broadcasts that direct tx, and the operators co-sign a recovery of
+/// its output. Seed only: a Turnkey signer cannot co-sign a recovery yet.
+#[test_log::test(tokio::test)]
+async fn test_a_zero_timelock_leafs_own_watchtower_exit_is_recovered() -> Result<()> {
+    let mut sdk = new_local_sdk(SignerBackend::Seed).await?;
+    deposit_and_swap(&sdk, Amount::from_sat(SSP_LEAF_SATS)).await?;
+    let destination = p2tr_address(&fixed_key(0x42));
+
+    let partner = build_local_sdk(Arc::clone(&sdk.fixtures), SignerBackend::Seed, None).await?;
+    transfer_until_renewed(&sdk, &partner).await?;
+    let leaf_id = single_leaf_id(&sdk).await?.to_string();
+    let leaf_value = sdk.spark_wallet.get_balance().await?;
+    let chain = single_chain(&sdk).await?;
+    let [.., split_node, _leaf] = chain.as_slice() else {
+        anyhow::bail!("expected the leaf below a split node, got {chain:?}");
+    };
+
+    // Confirm the exit through the split node above the leaf and stop: the
+    // leaf's own node tx never goes out, so its direct tx is the one the
+    // watchtower can send.
+    let funding = fund_p2tr_utxo(&sdk.fixtures.bitcoind, Amount::from_sat(CPFP_SATS)).await?;
+    let started = sdk
+        .sdk
+        .recover_funds(
+            RecoverFundsRequest {
+                prepared: prepare_recovery(&sdk, &destination, FEE_RATE, ExitLeafSelection::All)
+                    .await?,
+                funding_inputs: vec![cpfp_input(&funding)],
+            },
+            Some(signer_for(&funding.secret_key.secret_bytes())?),
+        )
+        .await?;
+    confirm_nodes_through(&sdk, &started, split_node).await?;
+    wait_for_recoverable_funds_event(&mut sdk, leaf_value).await?;
+
+    // Past the 50-block timelock, with room for the operators to see the blocks.
+    sdk.fixtures.bitcoind.generate_blocks(60).await?;
+
+    let prepared = wait_for_cooperative_funds(&sdk, &destination).await?;
+    let [leaf] = prepared.leaves.as_slice() else {
+        anyhow::bail!("expected one leaf, got {:?}", prepared.leaves);
+    };
+    assert_eq!(leaf.leaf_id, leaf_id);
+    assert_eq!(leaf.method, RecoveryMethod::Cooperative);
+    assert!(prepared.skipped.is_empty(), "{:?}", prepared.skipped);
+    assert_eq!(
+        stored_leaves(&sdk).await?.get(&leaf_id).map(String::as_str),
+        Some("OnChain"),
+        "the leaf's own direct tx took it on-chain"
+    );
+
+    let (_, recovery) = recover_single(&sdk, prepared.clone()).await?;
+    assert_eq!(recovery.kind, RecoveryTxKind::Cooperative);
+    let recovery_tx = decode_tx(&recovery.tx_hex)?;
+    assert_eq!(
+        recovery_tx.output[0].script_pubkey,
+        destination.script_pubkey()
+    );
+    assert_eq!(
+        recovery_tx.output[0].value.to_sat(),
+        leaf_value - prepared.cooperative_fee_sats,
+        "the recovery pays the quoted fee"
+    );
+
+    // The operators now report the leaf as recovered, and co-sign it again from
+    // the same output at a higher fee.
+    let bumped = prepare_recovery(
+        &sdk,
+        &destination,
+        FEE_RATE * 2,
+        ExitLeafSelection::RecoverableOnly,
+    )
+    .await?;
+    let (bumped, replacement) = recover_single(&sdk, bumped).await?;
+    assert_ne!(replacement.txid, recovery.txid);
+    let replacement_tx = decode_tx(&replacement.tx_hex)?;
+    assert_eq!(
+        replacement_tx.input[0].previous_output,
+        recovery_tx.input[0].previous_output
+    );
+    sdk.fixtures
+        .bitcoind
+        .broadcast_transaction(&replacement_tx)
+        .await?;
+    sdk.fixtures.bitcoind.generate_blocks(1).await?;
+    wait_for_verdict(&sdk, &bumped, |verdict| {
+        matches!(verdict, RecoveryVerdict::Done)
+    })
+    .await?;
+    assert_eq!(get_info(&sdk).await?.recoverable_funds_sats, 0);
+    Ok(())
+}
+
 async fn prepare_recovery(
     sdk: &LocalSdk,
     destination: &Address,
@@ -4235,6 +4711,7 @@ async fn prepare_recovery(
         .prepare_recover_funds(PrepareRecoverFundsRequest {
             fee_rate_sat_per_vbyte,
             funding_kind: Some(CpfpFundingKind::P2tr),
+            funding_strategy: None,
             destination: destination.to_string(),
             selection,
         })
@@ -4309,7 +4786,8 @@ async fn get_info(sdk: &LocalSdk) -> Result<GetInfoResponse> {
 
 async fn wait_for_recoverable_funds_event(sdk: &mut LocalSdk, total: u64) -> Result<()> {
     let mut reported = Vec::new();
-    for _ in 0..30 {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
         sdk.sdk.sync_wallet(SyncWalletRequest {}).await?;
         while let Ok(event) = sdk.events.try_recv() {
             if let SdkEvent::RecoverableFunds {
@@ -4322,7 +4800,7 @@ async fn wait_for_recoverable_funds_event(sdk: &mut LocalSdk, total: u64) -> Res
                 reported.push(recoverable_funds_sats);
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(POLL).await;
     }
     anyhow::bail!("no RecoverableFunds event reported {total} sats, only {reported:?}")
 }
@@ -4390,13 +4868,14 @@ async fn wait_for_verdict(
     expected: impl Fn(&RecoveryVerdict) -> bool,
 ) -> Result<()> {
     let mut last = None;
-    for _ in 0..10 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
         let verdict = check(sdk, recovery.clone()).await?;
         if expected(&verdict) {
             return Ok(());
         }
         last = Some(verdict);
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(POLL).await;
     }
     anyhow::bail!("the verdict stayed {last:?}")
 }
@@ -4405,7 +4884,8 @@ async fn wait_for_verdict(
 /// a chain read fails, the SDK still quotes a recovered leaf.
 async fn wait_for_empty_quote(sdk: &LocalSdk, destination: &Address) -> Result<()> {
     let mut last = None;
-    for _ in 0..10 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
         let quote = prepare_recovery(
             sdk,
             destination,
@@ -4417,7 +4897,7 @@ async fn wait_for_empty_quote(sdk: &LocalSdk, destination: &Address) -> Result<(
             return Ok(());
         }
         last = Some((quote.leaves, quote.skipped));
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(POLL).await;
     }
     anyhow::bail!("the quote kept its leaves: {last:?}")
 }
@@ -4428,26 +4908,32 @@ async fn wait_for_cooperative_funds(
     sdk: &LocalSdk,
     destination: &Address,
 ) -> Result<PrepareRecoverFundsResponse> {
+    let mut prepared = None;
     for _ in 0..30 {
         sdk.sdk.sync_wallet(SyncWalletRequest {}).await?;
-        let prepared = prepare_recovery(
+        let quote = prepare_recovery(
             sdk,
             destination,
             FEE_RATE,
             ExitLeafSelection::RecoverableOnly,
         )
         .await?;
-        if prepared
+        if quote
             .leaves
             .iter()
             .any(|leaf| leaf.method == RecoveryMethod::Cooperative)
         {
-            return Ok(prepared);
+            return Ok(quote);
         }
+        prepared = Some(quote);
         sdk.fixtures.bitcoind.generate_blocks(1).await?;
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
-    anyhow::bail!("no watchtower-exited funds were reported")
+    let (leaves, skipped) = prepared.map(|p| (p.leaves, p.skipped)).unzip();
+    anyhow::bail!(
+        "no watchtower-exited funds were reported; the last quote had {leaves:?}, \
+         skipping {skipped:?}"
+    )
 }
 
 /// Waits until a transaction in bitcoind's mempool spends `outpoint`.
@@ -4456,7 +4942,8 @@ async fn wait_for_mempool_spend(sdk: &LocalSdk, outpoint: OutPoint) -> Result<()
         "txid": outpoint.txid.to_string(),
         "vout": outpoint.vout,
     }]);
-    for _ in 0..600 {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while Instant::now() < deadline {
         let spends: Vec<serde_json::Value> = sdk
             .fixtures
             .bitcoind
@@ -4468,15 +4955,19 @@ async fn wait_for_mempool_spend(sdk: &LocalSdk, outpoint: OutPoint) -> Result<()
         {
             return Ok(());
         }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(POLL).await;
     }
     anyhow::bail!("no transaction in the mempool spends {outpoint}")
 }
 
 /// Each transfer takes one interval off the refund timelock, and the wallet
-/// renews the leaf once that reaches its threshold.
+/// renews the leaf once that reaches its threshold. The renewal resets the
+/// timelock, which `sdk.spark_wallet` sees as soon as the leaf is back. The
+/// SDK's own copy can trail it by several transfers, and transferring until
+/// that catches up can renew the leaf a second time.
 async fn transfer_until_renewed(sdk: &LocalSdk, partner: &LocalSdk) -> Result<()> {
-    let before = chain_len(sdk).await?;
+    let before = single_chain(sdk).await?.len();
+    let mut timelock = held_refund_timelock(sdk).await?;
     for hop in 0..MAX_TRANSFERS_PER_RENEWAL {
         let (from, to) = if hop % 2 == 0 {
             (sdk, partner)
@@ -4485,6 +4976,7 @@ async fn transfer_until_renewed(sdk: &LocalSdk, partner: &LocalSdk) -> Result<()
         };
         let address = to.spark_wallet.get_spark_address()?;
         let mut events = to.spark_wallet.subscribe_events();
+        wait_until_renewed(from).await?;
         let balance = from.spark_wallet.get_balance().await?;
         from.spark_wallet.transfer(balance, &address, None).await?;
         wait_for_event(&mut events, 30, "TransferClaimed", |event| match &event {
@@ -4494,8 +4986,15 @@ async fn transfer_until_renewed(sdk: &LocalSdk, partner: &LocalSdk) -> Result<()
         .await?;
 
         // An even number of hops leaves the leaf where the test expects it.
-        if hop % 2 == 1 && chain_len(sdk).await? > before {
-            return Ok(());
+        if hop % 2 == 1 {
+            let held = held_refund_timelock(sdk).await?;
+            if held > timelock {
+                if renewed(sdk, before).await? {
+                    return Ok(());
+                }
+                anyhow::bail!("the SDK's exit state never showed the renewal");
+            }
+            timelock = held;
         }
     }
 
@@ -4508,6 +5007,41 @@ async fn transfer_until_renewed(sdk: &LocalSdk, partner: &LocalSdk) -> Result<()
     )
 }
 
+/// Syncs `sdk.spark_wallet` until its one leaf is not due a renewal. Both wallets
+/// of `sdk` renew a leaf that arrives due, and the one the operators refuse keeps
+/// its old copy, which they do not accept in a transfer. A sync takes the renewed
+/// leaf, and holds no available leaf while the operators' copies still differ.
+async fn wait_until_renewed(sdk: &LocalSdk) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let held = held_refund_timelock(sdk).await;
+        if matches!(held, Ok(Some(timelock)) if timelock > RENEWAL_TIMELOCK) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("the wallet never got its renewed leaf; it holds {held:?}");
+        }
+        tokio::time::sleep(POLL).await;
+        sdk.spark_wallet.sync().await?;
+    }
+}
+
+/// The refund timelock of the one leaf `sdk.spark_wallet` holds.
+async fn held_refund_timelock(sdk: &LocalSdk) -> Result<Option<u32>> {
+    let leaves = sdk.spark_wallet.list_leaves().await?;
+    let [leaf] = leaves.available.as_slice() else {
+        anyhow::bail!(
+            "expected one available leaf, got {}",
+            leaves.available.len()
+        );
+    };
+    Ok(leaf
+        .refund_tx
+        .as_ref()
+        .and_then(|tx| tx.input.first())
+        .map(|input| input.sequence.to_consensus_u32()))
+}
+
 /// Waits for the renewed leaf's new ancestor to reach the wallet, which fetches
 /// it in the background. A fetch made just after the renewal can come back
 /// incomplete, and the wallet then holds the leaf off for 30 seconds before
@@ -4515,11 +5049,11 @@ async fn transfer_until_renewed(sdk: &LocalSdk, partner: &LocalSdk) -> Result<()
 async fn renewed(sdk: &LocalSdk, before: usize) -> Result<bool> {
     let deadline = Instant::now() + Duration::from_secs(40);
     while Instant::now() < deadline {
-        if chain_len(sdk).await? > before {
+        if single_chain(sdk).await?.len() > before {
             return Ok(true);
         }
         sdk.sdk.sync_wallet(SyncWalletRequest {}).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(POLL).await;
     }
     Ok(false)
 }
@@ -4537,13 +5071,99 @@ async fn refund_sequence(sdk: &LocalSdk) -> Result<Option<u32>> {
         .map(|input| input.sequence.to_consensus_u32()))
 }
 
-async fn chain_len(sdk: &LocalSdk) -> Result<usize> {
-    let exported = sdk.sdk.export_unilateral_exit_state().await?;
-    let chains = exit_state_chains(&exported.exit_state)?;
-    match chains.values().next() {
-        Some(chain) if chains.len() == 1 => Ok(chain.len()),
-        other => anyhow::bail!("expected one exported chain, got {:?}", other.map(Vec::len)),
+/// The node ids of the one leaf `sdk` exports, root first. Just after a swap or
+/// a transfer the SDK's store can still hold the leaf that left, or not yet the
+/// one that arrived, and the wallet fetches a new leaf's ancestors in the
+/// background. This syncs until the export holds the leaf the side-channel
+/// wallet holds, alone, and every node up to its tree's root.
+async fn single_chain(sdk: &LocalSdk) -> Result<Vec<String>> {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let held: Vec<String> = sdk
+            .spark_wallet
+            .list_leaves()
+            .await?
+            .available
+            .iter()
+            .map(|leaf| leaf.id.to_string())
+            .collect();
+        let exported = sdk.sdk.export_unilateral_exit_state().await?;
+        let envelope: serde_json::Value = serde_json::from_str(&exported.exit_state)?;
+        let pedigrees = envelope["pedigrees"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if let ([pedigree], [held]) = (pedigrees, held.as_slice())
+            && pedigree["leaf"]["id"].as_str() == Some(held.as_str())
+            && reaches_root(pedigree)
+            && let Some(chain) = exit_state_chains(&exported.exit_state)?
+                .into_values()
+                .next()
+        {
+            return Ok(chain);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "expected the leaf the wallet holds ({held:?}) alone in the export with its \
+                 chain up to the root, got {} leaves",
+                pedigrees.len()
+            );
+        }
+        sdk.sdk.sync_wallet(SyncWalletRequest {}).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Whether an exported `pedigree` holds every ancestor of its leaf, up to the
+/// tree's root.
+fn reaches_root(pedigree: &serde_json::Value) -> bool {
+    let ancestors = pedigree["ancestors"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let parents: HashMap<&str, Option<&str>> = ancestors
+        .iter()
+        .filter_map(|node| Some((node["id"].as_str()?, node["parent_node_id"].as_str())))
+        .collect();
+    let mut next = pedigree["leaf"]["parent_node_id"].as_str();
+    for _ in 0..=parents.len() {
+        let Some(id) = next else {
+            return true;
+        };
+        let Some(parent) = parents.get(id) else {
+            return false;
+        };
+        next = *parent;
+    }
+    false
+}
+
+/// Broadcasts and confirms `recovery`'s node transactions, root first, through
+/// the one for `last`, and leaves the rest of the exit unbroadcast.
+async fn confirm_nodes_through(
+    sdk: &LocalSdk,
+    recovery: &RecoverFundsResponse,
+    last: &str,
+) -> Result<()> {
+    let nodes = recovery
+        .transactions
+        .iter()
+        .filter(|t| t.kind == RecoveryTxKind::Node);
+    for node in nodes {
+        let child = node
+            .cpfp_tx_hex
+            .as_deref()
+            .context("a node has a CPFP child")?;
+        submit_package_with_csv_retry(
+            &sdk.fixtures.bitcoind,
+            &decode_tx(&node.tx_hex)?,
+            &decode_tx(child)?,
+        )
+        .await?;
+        sdk.fixtures.bitcoind.generate_blocks(1).await?;
+        if node.node_id.as_deref() == Some(last) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the exit has no node transaction for {last}")
 }
 
 async fn single_leaf_id(sdk: &LocalSdk) -> Result<spark_wallet::TreeNodeId> {
@@ -4553,5 +5173,8 @@ async fn single_leaf_id(sdk: &LocalSdk) -> Result<spark_wallet::TreeNodeId> {
         other => anyhow::bail!("expected one available leaf, got {}", other.len()),
     }
 }
+
+/// The refund timelock at which a wallet renews a leaf.
+const RENEWAL_TIMELOCK: u32 = 100;
 
 const MAX_TRANSFERS_PER_RENEWAL: usize = 60;

@@ -32,6 +32,7 @@ fragment CoopExitRequestFragment on CoopExitRequest {
   fee {
     ...CurrencyAmountFragment
   }
+  withdrawal_address
   l1_broadcast_fee {
     ...CurrencyAmountFragment
   }
@@ -107,7 +108,6 @@ fragment LightningReceiveRequestFragment on LightningReceiveRequest {
     ...TransferFragment
   }
   lightning_receive_payment_preimage: payment_preimage
-  receiver_identity_public_key
 }
 
 fragment LightningSendRequestFragment on LightningSendRequest {
@@ -133,10 +133,6 @@ fragment SwapLeafFragment on SwapLeaf {
   leaf_id
   raw_unsigned_refund_transaction
   adaptor_signed_signature
-  direct_raw_unsigned_refund_transaction
-  direct_adaptor_signed_signature
-  direct_from_cpfp_raw_unsigned_refund_transaction
-  direct_from_cpfp_adaptor_signed_signature
 }
 
 fragment TransferFragment on Transfer {
@@ -237,6 +233,23 @@ mutation RequestCoopExit($input: RequestCoopExitInput!) {
   request_coop_exit(input: $input) {
     request {
       ...CoopExitRequestFragment
+    }
+  }
+}
+
+mutation RequestCoopExitWithSilentPaymentProof($input: RequestCoopExitInput!) {
+  request_coop_exit(input: $input) {
+    request {
+      ...CoopExitRequestFragment
+      silent_payment_proof {
+        output_index
+        input_public_keys
+        input_outpoints
+        input_prevout_scripts
+        input_prevout_transactions
+        ecdh_share
+        dleq_proof
+      }
     }
   }
 }

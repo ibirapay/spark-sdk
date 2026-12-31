@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use bitcoin::{Address, Transaction, hashes::sha256, secp256k1::PublicKey};
+use bitcoin::{Transaction, hashes::sha256, secp256k1::PublicKey};
 use platform_utils::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use spark::{
@@ -13,7 +13,7 @@ use spark::{
     services::{
         ExitSpeed, LightningSendPayment, Preimage, PreimageRequestStatus,
         PreimageRequestWithTransfer, TokenTransaction, Transfer, TransferId, TransferLeaf,
-        TransferStatus, TransferType,
+        TransferStatus, TransferType, WithdrawalAddress,
     },
     ssp::{SspTransfer, SspUserRequest},
     token::TokenMetadata,
@@ -63,9 +63,9 @@ impl Display for WalletEvent {
                 write!(f, "TokenTransaction({})", transaction.hash)
             }
             WalletEvent::AutoOptimization(event) => {
-                write!(f, "AutoOptimization({:?})", event)
+                write!(f, "AutoOptimization({event:?})")
             }
-            _ => write!(f, "{:?}", self),
+            _ => write!(f, "{self:?}"),
         }
     }
 }
@@ -83,6 +83,9 @@ pub struct WalletTransfer {
     pub receiver_id: PublicKey,
     pub status: TransferStatus,
     pub total_value_sat: u64,
+    /// This wallet's part of a transfer with several receivers, such as a
+    /// payment that also pays out fees. `None` when this wallet gets it all.
+    pub own_share: Option<TransferShare>,
     pub expiry_time: Option<SystemTime>,
     pub leaves: Vec<WalletTransferLeaf>,
     pub created_at: Option<SystemTime>,
@@ -117,12 +120,20 @@ impl WalletTransfer {
         };
         let is_ssp_transfer = value.receiver_identity_public_key == ssp_public_key
             || value.sender_identity_public_key == ssp_public_key;
+        let own_share = value
+            .receiver(&our_public_key)
+            .filter(|r| r.amount_sats < value.total_value)
+            .map(|r| TransferShare {
+                amount_sat: r.amount_sats,
+                claimed: r.completed,
+            });
         WalletTransfer {
             id: value.id,
             sender_id: value.sender_identity_public_key,
             receiver_id: value.receiver_identity_public_key,
             status: value.status,
             total_value_sat: value.total_value,
+            own_share,
             expiry_time: value
                 .expiry_time
                 .and_then(|t| UNIX_EPOCH.checked_add(Duration::from_secs(t))),
@@ -153,6 +164,9 @@ impl WalletTransfer {
     pub(crate) fn claimed(mut self) -> Self {
         self.status = TransferStatus::Completed;
         self.raw.status = TransferStatus::Completed;
+        if let Some(share) = &mut self.own_share {
+            share.claimed = true;
+        }
         self
     }
 
@@ -173,6 +187,14 @@ impl WalletTransfer {
 
         Ok(transfer)
     }
+}
+
+/// A receiver's part of a transfer with several receivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferShare {
+    pub amount_sat: u64,
+    /// Whether this receiver has claimed its part, whatever the others did.
+    pub claimed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -270,7 +292,8 @@ impl WalletLeaves {
             .sum()
     }
     pub fn balance(&self) -> u64 {
-        self.available_balance() + self.missing_operators_balance()
+        self.available_balance()
+            .saturating_add(self.missing_operators_balance())
     }
 }
 
@@ -489,7 +512,7 @@ pub enum MasterIdentityPublicKeyUpdate {
 }
 
 pub(crate) struct WithdrawInnerParams<'a> {
-    pub address: Address,
+    pub address: WithdrawalAddress,
     pub exit_speed: ExitSpeed,
     pub leaves_reservation: &'a LeavesReservation,
     pub target_amounts: Option<&'a TargetAmounts>,
@@ -497,3 +520,6 @@ pub(crate) struct WithdrawInnerParams<'a> {
     pub fee_quote_id: String,
     pub transfer_id: Option<TransferId>,
 }
+
+#[cfg(test)]
+mod tests;

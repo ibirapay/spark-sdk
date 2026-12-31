@@ -1,22 +1,14 @@
-#![cfg_attr(
-    not(test),
-    warn(
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic,
-        clippy::string_slice,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
-    )
-)]
+// A command line tool prints by design.
+#![allow(clippy::print_stdout)]
 
 use clap::{Parser, Subcommand};
+use ssp_internal_api::ListDisputesRequest;
+use ssp_internal_api::ListReservationsRequest;
 use ssp_internal_api::{
-    BalanceRequest, GetInfoRequest, GetLightningRequestRequest, ListPendingLightningRequest,
-    NewAddressRequest, PoolStatusRequest, RequestRestockRequest, RestockDenomination, StopRequest,
-    SubscribePoolEventsRequest, UtxosRequest, onchain_wallet_client::OnchainWalletClient,
+    BalanceRequest, GetInfoRequest, GetLightningRequestRequest, LeafCounts,
+    ListPendingLightningRequest, ListRefundOutputsRequest, NewAddressRequest, PoolStatusRequest,
+    RequestRestockRequest, RestockDenomination, StopRequest, SubscribePoolEventsRequest,
+    SweepRefundOutputsRequest, UtxosRequest, onchain_wallet_client::OnchainWalletClient,
     pool_client::PoolClient, pool_event, ssp_manager_client::SspManagerClient,
 };
 use tonic::{
@@ -78,6 +70,27 @@ enum PoolCommand {
     },
     /// Follow what the pool service does as it stocks, until interrupted or the daemon stops
     Events,
+    /// List the unspent refund outputs of the leaves the SSP exited unilaterally
+    Exits,
+    /// Sweep those refund outputs into the onchain wallet
+    SweepExits {
+        /// Fee rate in sat/vB. Without it, the daemon uses its own estimate.
+        #[arg(long)]
+        fee_rate: Option<u64>,
+        /// Also sweep the outputs that are inputs of an unconfirmed sweep, to replace it.
+        /// Bitcoin Core accepts the new sweep only at a higher fee rate.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// List the unreserved pool leaves that only one of the SSP and the operators
+    /// would use, with what each side has for them
+    Disputes,
+    /// List the transfers the SSP has pool leaves reserved for
+    Reservations {
+        /// Only those that belong to no swap, lightning receive or static deposit claim.
+        #[arg(long)]
+        orphaned: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -129,25 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Pool { command } => {
             let mut client = PoolClient::connect(args.grpc_uri).await?;
             match command {
-                PoolCommand::Status => {
-                    let status = client
-                        .pool_status(Request::new(PoolStatusRequest {}))
-                        .await?
-                        .into_inner();
-                    println!("available: {} sats", status.available_sats);
-                    for leaves in status.available {
-                        println!("  {:>8} sats x {}", leaves.denomination_sats, leaves.count);
-                    }
-                    if !status.pending_restock.is_empty() {
-                        println!("requested, not yet planned:");
-                        for request in status.pending_restock {
-                            println!(
-                                "  {:>8} sats x {}",
-                                request.denomination_sats, request.count
-                            );
-                        }
-                    }
-                }
+                PoolCommand::Status => pool_status(&mut client).await?,
                 PoolCommand::Restock {
                     denomination_sats,
                     count,
@@ -188,10 +183,114 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                PoolCommand::Exits => list_refund_outputs(&mut client).await?,
+                PoolCommand::SweepExits { fee_rate, replace } => {
+                    sweep_refund_outputs(&mut client, fee_rate, replace).await?;
+                }
+                PoolCommand::Disputes => list_disputes(&mut client).await?,
+                PoolCommand::Reservations { orphaned } => {
+                    list_reservations(&mut client, orphaned).await?;
+                }
             }
         }
     }
 
+    Ok(())
+}
+
+async fn pool_status(client: &mut PoolClient<Channel>) -> Result<(), Box<dyn std::error::Error>> {
+    let status = client
+        .pool_status(Request::new(PoolStatusRequest {}))
+        .await?
+        .into_inner();
+    print_leaf_counts("available", status.available.unwrap_or_default());
+    if !status.pending_restock.is_empty() {
+        println!("requested, not yet planned:");
+        for request in status.pending_restock {
+            println!(
+                "  {:>8} sats x {}",
+                request.denomination_sats, request.count
+            );
+        }
+    }
+    print_leaf_counts(
+        "externally created leaves (trees the SSP did not create), without exiting ones",
+        status.externally_created.unwrap_or_default(),
+    );
+    Ok(())
+}
+
+fn print_leaf_counts(label: &str, counts: LeafCounts) {
+    println!("{label}: {} sats", counts.total_sats);
+    for leaves in counts.by_value {
+        println!("  {:>8} sats x {}", leaves.value_sats, leaves.count);
+    }
+}
+
+async fn list_disputes(client: &mut PoolClient<Channel>) -> Result<(), Box<dyn std::error::Error>> {
+    let response = client
+        .list_disputes(Request::new(ListDisputesRequest {}))
+        .await?
+        .into_inner();
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
+
+async fn list_reservations(
+    client: &mut PoolClient<Channel>,
+    orphaned_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let response = client
+        .list_reservations(Request::new(ListReservationsRequest { orphaned_only }))
+        .await?
+        .into_inner();
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
+
+async fn list_refund_outputs(
+    client: &mut PoolClient<Channel>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let outputs = client
+        .list_refund_outputs(Request::new(ListRefundOutputsRequest {}))
+        .await?
+        .into_inner()
+        .outputs;
+    let total: u64 = outputs.iter().map(|output| output.value_sats).sum();
+    for output in &outputs {
+        let spender = output
+            .spending_txid
+            .as_ref()
+            .map(|txid| format!(", an input of unconfirmed {txid}"))
+            .unwrap_or_default();
+        println!(
+            "{:>8} sats  {}:{}  leaf {}, confirmed at {}{spender}",
+            output.value_sats, output.txid, output.vout, output.leaf_id, output.block_height
+        );
+    }
+    println!("{} outputs, {total} sats", outputs.len());
+    Ok(())
+}
+
+async fn sweep_refund_outputs(
+    client: &mut PoolClient<Channel>,
+    fee_rate: Option<u64>,
+    replace: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sweep = client
+        .sweep_refund_outputs(Request::new(SweepRefundOutputsRequest {
+            fee_rate_sat_per_vbyte: fee_rate,
+            replace_unconfirmed: replace,
+        }))
+        .await?
+        .into_inner();
+    for txid in &sweep.txids {
+        println!("{txid}");
+    }
+    println!(
+        "swept {} outputs: {} sats to the wallet, {} sats in fees",
+        sweep.output_count, sweep.value_sats, sweep.fee_sats
+    );
     Ok(())
 }
 
@@ -275,3 +374,6 @@ impl LightningHandler {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

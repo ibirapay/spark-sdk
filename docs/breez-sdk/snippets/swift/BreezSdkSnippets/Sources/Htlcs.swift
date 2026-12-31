@@ -74,11 +74,12 @@ func receiveHodlInvoicePayment(sdk: BreezSdk) async throws {
     let response = try await sdk.receivePayment(
         request: ReceivePaymentRequest(
             paymentMethod: ReceivePaymentMethod.bolt11Invoice(
-                description: "HODL invoice",
+                description: Bolt11InvoiceDescription.memo(memo: "HODL invoice"),
                 amountSats: 50_000,
                 expirySecs: nil,
                 paymentHash: paymentHash,
-                receiverIdentityPublicKey: nil
+                receiverIdentityPublicKey: nil,
+                preimage: nil
             )
         )
     )
@@ -118,11 +119,34 @@ func listClaimableHtlcPayments(sdk: BreezSdk) async throws -> [Payment] {
     return payments
 }
 
+func fetchHtlcPayments(sdk: BreezSdk) async throws -> [HtlcPayment] {
+    // ANCHOR: fetch-htlc-payments
+    let paymentHash = "<payment hash hex>"
+    let response = try await sdk.fetchHtlcPayments(
+        request: FetchHtlcPaymentsRequest(paymentHash: paymentHash)
+    )
+    let payments = response.payments
+
+    for payment in payments {
+        print("HTLC payment ID: \(payment.id)")
+    }
+    // ANCHOR_END: fetch-htlc-payments
+    return payments
+}
+
 func claimHtlcPayment(sdk: BreezSdk) async throws -> Payment {
     // ANCHOR: claim-htlc-payment
     let preimage = "<preimage hex>"
+    // Optionally, set the ID of the payment to claim
+    let optionalTransferId: String? = "<payment id>"
+    // Optionally, set the least you expect to receive
+    let optionalMinAmountSats: UInt64? = 50_000
     let response = try await sdk.claimHtlcPayment(
-        request: ClaimHtlcPaymentRequest(preimage: preimage)
+        request: ClaimHtlcPaymentRequest(
+            preimage: preimage,
+            transferId: optionalTransferId,
+            minAmountSats: optionalMinAmountSats
+        )
     )
     let payment = response.payment
     // ANCHOR_END: claim-htlc-payment

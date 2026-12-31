@@ -132,32 +132,38 @@ const exampleRemoveEventListener = async (sdk: BreezSdk, listenerId: string) => 
 
 const exampleGetSparkStatus = async () => {
   // ANCHOR: spark-status
-  const sparkStatus = await getSparkStatus({ proxy: undefined })
+  try {
+    const sparkStatus = await getSparkStatus({ proxy: undefined })
 
-  switch (sparkStatus.status) {
-    case ServiceStatus.Operational:
-      console.log('Spark is fully operational')
-      break
-    case ServiceStatus.Degraded:
-      console.log('Spark is experiencing degraded performance')
-      break
-    case ServiceStatus.Partial:
-      console.log('Spark is partially unavailable')
-      break
-    case ServiceStatus.Major:
-      console.log('Spark is experiencing a major outage')
-      break
-    case ServiceStatus.Unknown:
-      console.log('Spark status is unknown')
-      break
+    switch (sparkStatus.status) {
+      case ServiceStatus.Operational:
+        console.log('Spark is fully operational')
+        break
+      case ServiceStatus.Degraded:
+        console.log('Spark is experiencing degraded performance')
+        break
+      case ServiceStatus.Partial:
+        console.log('Spark is partially unavailable')
+        break
+      case ServiceStatus.Major:
+        console.log('Spark is experiencing a major outage')
+        break
+      case ServiceStatus.Unknown:
+        console.log('Spark status is unknown')
+        break
+    }
+
+    console.log(`Last updated: ${sparkStatus.lastUpdated}`)
+  } catch (error) {
+    console.log('Could not check the Spark status:', error)
   }
-
-  console.log(`Last updated: ${sparkStatus.lastUpdated}`)
   // ANCHOR_END: spark-status
 }
 
 const exampleDisconnect = async (sdk: BreezSdk) => {
   // ANCHOR: disconnect
   await sdk.disconnect()
+  // Frees the SDK's native memory now instead of when it is garbage collected.
+  sdk.uniffiDestroy()
   // ANCHOR_END: disconnect
 }

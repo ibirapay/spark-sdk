@@ -7,7 +7,7 @@
 mod attribution;
 pub(super) mod storage_adapter;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,9 +16,9 @@ use breez_sdk_common::fiat::FiatService;
 use breez_sdk_common::input::CrossChainAddressFamily;
 use chrono::DateTime;
 use flashnet::orchestra::{
-    AffiliateErrorMode, AmountMode, EstimateRequest, EstimateResponse, Order, OrderStatus,
-    QuoteRequest, QuoteResponse, Route, RouteAsset, RouteLimits, RouteWithLimits, StatusResponse,
-    SubmitResponse,
+    AffiliateErrorMode, AmountMode, EstimateRequest, EstimateResponse, OnrampOutcome,
+    OnrampRequest, OnrampResponse, Order, OrderStatus, QuoteRequest, QuoteResponse, Route,
+    RouteAsset, RouteLimits, RouteWithLimits, StatusResponse, SubmitResponse,
 };
 use flashnet::{FlashnetError, OrchestraClient, OrchestraConfig, OrchestraConfigResolver};
 use platform_utils::time::Duration;
@@ -37,7 +37,8 @@ use crate::persist::{
     StoragePaymentDetailsFilter,
 };
 use crate::{
-    ConversionInfo, ConversionStatus, Payment, PaymentDetails, PaymentStatus, PaymentType, Storage,
+    ConversionInfo, ConversionStatus, Payment, PaymentDetails, PaymentMethod, PaymentStatus,
+    PaymentTokenMetadata, PaymentType, Storage, TokenTransactionType,
 };
 
 use super::{
@@ -46,16 +47,18 @@ use super::{
     CrossChainRoutePair, CrossChainSendPrepared, CrossChainService, DeliveryMethod, SparkAsset,
     derive_btc_leg_transfer_id, payment_with_conversion_info,
 };
+pub(crate) use attribution::AffiliatePlan;
 use attribution::Attribution;
-use storage_adapter::{OrchestraStorageAdapter, OrchestraSwapData};
+use storage_adapter::{OrchestraStorageAdapter, OrchestraSwapData, ReceiveFailure};
 
 use crate::utils::{
     payments::{
-        emit_payment_metadata_updated, fetch_and_process_payment, insert_payment_metadata_and_emit,
-        resolve_payment_id,
+        emit_payment_metadata_updated, fetch_and_process_payment, get_payment_and_emit_event,
+        insert_payment_metadata_and_emit, resolve_payment_id,
     },
     polling::{PollSchedule, poll_until},
     time::{now_secs, try_now_secs},
+    token::get_tokens_metadata_cached_or_query,
 };
 
 // Orchestra wire values for the local rails, used as `source_chain` on send
@@ -64,8 +67,16 @@ const SOURCE_CHAIN_SPARK: &str = "spark";
 const SOURCE_CHAIN_LIGHTNING: &str = "lightning";
 const SOURCE_CHAIN_BITCOIN: &str = "bitcoin";
 
+/// How many replaced deposits a status lookup follows to the order that
+/// recovered them.
+const MAX_RECOVERY_HOPS: usize = 3;
+
+/// Orchestra's wire symbol for Bitcoin, and its decimals (sats).
+const BTC_ASSET: &str = "BTC";
+const BTC_DECIMALS: u32 = 8;
+
 /// The Orchestra chain wire value for a [`DeliveryMethod`].
-fn delivery_method_to_wire(delivery_method: DeliveryMethod) -> &'static str {
+pub(crate) fn delivery_method_to_wire(delivery_method: DeliveryMethod) -> &'static str {
     match delivery_method {
         DeliveryMethod::Spark => SOURCE_CHAIN_SPARK,
         DeliveryMethod::Lightning => SOURCE_CHAIN_LIGHTNING,
@@ -75,7 +86,7 @@ fn delivery_method_to_wire(delivery_method: DeliveryMethod) -> &'static str {
 
 /// Parses an Orchestra chain wire value into a [`DeliveryMethod`], or `None`
 /// for one that isn't a local delivery rail.
-fn delivery_method_from_wire(chain: &str) -> Option<DeliveryMethod> {
+pub(crate) fn delivery_method_from_wire(chain: &str) -> Option<DeliveryMethod> {
     if chain.eq_ignore_ascii_case(SOURCE_CHAIN_SPARK) {
         Some(DeliveryMethod::Spark)
     } else if chain.eq_ignore_ascii_case(SOURCE_CHAIN_LIGHTNING) {
@@ -93,10 +104,18 @@ const SEND_POLL_MAX_DELAY_MS: u64 = 2000;
 const SEND_POLL_TIMEOUT_SECS: u64 = 30;
 /// Grace period to keep probing a receive quote before giving up.
 const RECEIVE_GRACE_SECS: u64 = 24 * 60 * 60;
+/// How long past expiry an unpaid Lightning-funded row or bridge stays open. A
+/// payment made before expiry can settle up to six hours after it
+/// (docs.flashnet.xyz/orchestra/onramp), and the extra ten minutes cover the
+/// order's status catching up and clock skew.
+pub(crate) const LIGHTNING_RECHECK_SECS: u64 = (6 * 60 + 10) * 60;
 /// How often a receive row is checked once it is off the every-tick cadence:
-/// an expired quote looking for a late deposit (Orchestra reprices those), and
-/// a funded row re-acquiring a rejected read token through `/submit`.
+/// an expired quote looking for a late deposit (Orchestra reprices those), a
+/// funded row re-acquiring a rejected read token through `/submit`, and an
+/// unpaid Lightning order.
 const RECEIVE_EXPIRED_PROBE_SECS: u64 = 10 * 60;
+/// The wait before each retry of a failed quote submit.
+const SUBMIT_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(1)];
 
 /// One-cent margin (in 6-decimal USDB base units) covering Orchestra's
 /// post-quote rounding drift on USDB deliveries: `estimated_out` rounds up
@@ -113,6 +132,24 @@ const USDB_RECEIVE_ROUNDING_MARGIN: u128 = 10_000;
 /// Legitimate rounding at provider-side precision boundaries is bounded.
 /// Anything larger is provider misbehavior we refuse to persist.
 const QUOTE_AMOUNT_IN_TOLERANCE_BPS: u32 = 10;
+
+/// How long the monitor waits between passes while no send or receive is in
+/// flight. Work started on this device wakes it at once, so the wait only
+/// delays work that arrives from another device.
+const IDLE_MONITOR_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// How many more onramp orders a Lightning receive may create when the last
+/// one delivers less than requested. The first resize normally lands, since
+/// it is sized from the fee the first order charged.
+const MAX_LIGHTNING_RECEIVE_RESIZES: u32 = 2;
+
+/// How many times a send to a USD stablecoin doubles an `/estimate` probe the
+/// route rejects as too small, looking for one it accepts.
+const MAX_STABLE_PROBE_DOUBLINGS: u32 = 3;
+
+/// Share of a deposit adjustment kept toward the larger deposit, as margin
+/// against a gap between the SDK's BTC price and the provider's.
+const PRICE_GAP_MARGIN_BPS: u128 = 100;
 
 /// Resolves the Orchestra config from Breez server.
 ///
@@ -204,10 +241,41 @@ fn fulfilled_invoice(payment: &Payment) -> Option<String> {
     }
 }
 
-/// Flashnet Orchestra cross-chain provider.
-pub(crate) struct OrchestraService {
+/// A Lightning receive order, not yet tracked.
+pub(crate) struct LightningReceiveOrder {
+    data: OrchestraSwapData,
+    pub(crate) info: CrossChainReceiveInfo,
+    /// The order's proportional fee rate, which a minimum fee can exceed.
+    fee_bps: u32,
+}
+
+/// Orchestra quoting: routes, estimates, quotes and order status, with no
+/// wallet or storage.
+pub(crate) struct OrchestraQuoter {
     client: Arc<OrchestraClient>,
     attribution: Attribution,
+    fiat_service: Arc<dyn FiatService>,
+}
+
+impl OrchestraQuoter {
+    pub(crate) fn new(
+        config_resolver: Arc<dyn OrchestraConfigResolver>,
+        partner_id: Option<String>,
+        fiat_service: Arc<dyn FiatService>,
+        http_client: Arc<dyn platform_utils::HttpClient>,
+    ) -> Self {
+        Self {
+            client: Arc::new(OrchestraClient::new(config_resolver, http_client)),
+            attribution: Attribution::new(partner_id),
+            fiat_service,
+        }
+    }
+}
+
+/// Flashnet Orchestra cross-chain provider.
+pub(crate) struct OrchestraService {
+    quoter: Arc<OrchestraQuoter>,
+    client: Arc<OrchestraClient>,
     spark_wallet: Arc<SparkWallet>,
     storage: Arc<dyn Storage>,
     fiat_service: Arc<dyn FiatService>,
@@ -218,25 +286,23 @@ pub(crate) struct OrchestraService {
     /// Whether any receive row is still open. Refreshed by every monitor
     /// pass, set when a receive is prepared.
     has_active_receives: Arc<AtomicBool>,
+    /// Whether the monitor polls send orders. Sends only exist when the
+    /// service is a cross-chain payment provider.
+    polls_sends: bool,
 }
 
 impl OrchestraService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn new(
-        config_resolver: Arc<dyn OrchestraConfigResolver>,
-        partner_id: Option<String>,
+        quoter: Arc<OrchestraQuoter>,
         spark_wallet: Arc<SparkWallet>,
         storage: Arc<dyn Storage>,
-        fiat_service: Arc<dyn FiatService>,
-        http_client: Arc<dyn platform_utils::HttpClient>,
         event_emitter: Arc<EventEmitter>,
         shutdown_receiver: watch::Receiver<()>,
+        polls_sends: bool,
     ) -> Self {
-        let client = Arc::new(OrchestraClient::new(
-            config_resolver,
-            Arc::clone(&spark_wallet),
-            http_client,
-        ));
+        let client = Arc::clone(&quoter.client);
+        let fiat_service = Arc::clone(&quoter.fiat_service);
         let (monitor_trigger, _) = broadcast::channel(10);
         let has_active_receives = Arc::new(AtomicBool::new(false));
 
@@ -248,14 +314,15 @@ impl OrchestraService {
             .await;
 
         let service = Self {
+            quoter,
             client,
-            attribution: Attribution::new(partner_id),
             spark_wallet,
             storage,
             fiat_service,
             event_emitter,
             monitor_trigger: monitor_trigger.clone(),
             has_active_receives,
+            polls_sends,
         };
         info!("Orchestra service initialized");
         service.spawn_monitor(shutdown_receiver, &monitor_trigger);
@@ -278,27 +345,41 @@ impl OrchestraService {
         let fiat_service = Arc::clone(&self.fiat_service);
         let event_emitter = Arc::clone(&self.event_emitter);
         let has_active_receives = Arc::clone(&self.has_active_receives);
+        let quoter = Arc::clone(&self.quoter);
+        let polls_sends = self.polls_sends;
         let mut trigger_receiver = monitor_trigger.subscribe();
 
         platform_utils::spawn(async move {
-            // Probe clock for expired receive quotes, keyed by quote id.
-            // In-memory on purpose: a persisted one writes through
-            // `SyncedStorage` and replicates a bump to every device. A
-            // restart costs one extra probe per expired row.
+            // Probe clock for expired receive quotes and unpaid Lightning
+            // orders, keyed by quote id. In-memory on purpose: a persisted
+            // one writes through `SyncedStorage` and replicates a bump to
+            // every device. A restart costs one extra probe per such row.
             let mut probe_clock: HashMap<String, u64> = HashMap::new();
+            // Last order status seen per send payment, so a status is logged
+            // once when it changes rather than on every pass.
+            let mut order_statuses: HashMap<String, OrderStatus> = HashMap::new();
             // Spark invoice of the inbound payment that woke this pass.
             let mut paid_invoice: Option<String> = None;
             loop {
-                if let Err(e) =
-                    Self::poll_in_flight_sends(&storage, &client, &spark_wallet, &event_emitter)
-                        .await
-                {
-                    error!("Orchestra send-monitor poll failed: {e:?}");
-                }
-                if let Err(e) = Self::poll_in_flight_receives(
+                let pending_sends = if polls_sends {
+                    Self::poll_in_flight_sends(
+                        &storage,
+                        &client,
+                        &spark_wallet,
+                        &event_emitter,
+                        &mut order_statuses,
+                    )
+                    .await
+                    .inspect_err(|e| error!("Orchestra send-monitor poll failed: {e:?}"))
+                    .ok()
+                } else {
+                    Some(0)
+                };
+                let receives = Self::poll_in_flight_receives(
                     &storage,
                     &swap_storage,
                     &client,
+                    &quoter,
                     &spark_wallet,
                     fiat_service.as_ref(),
                     &event_emitter,
@@ -307,9 +388,11 @@ impl OrchestraService {
                     paid_invoice.take().as_deref(),
                 )
                 .await
-                {
-                    error!("Orchestra receive-monitor poll failed: {e:?}");
-                }
+                .inspect_err(|e| error!("Orchestra receive-monitor poll failed: {e:?}"));
+                let interval = monitor_interval(
+                    pending_sends,
+                    receives.is_ok() && !has_active_receives.load(Ordering::Relaxed),
+                );
 
                 select! {
                     _ = shutdown_receiver.changed() => {
@@ -320,7 +403,7 @@ impl OrchestraService {
                         debug!("Orchestra monitor triggered");
                         paid_invoice = wake.ok().flatten();
                     }
-                    () = tokio::time::sleep(super::MONITOR_INTERVAL) => {}
+                    () = tokio::time::sleep(interval) => {}
                 }
             }
         });
@@ -375,8 +458,8 @@ impl OrchestraService {
                 Some((response.order_id, response.read_token.map(|t| t.0)))
             }
             Err(e) => {
-                debug!(
-                    "Orchestra: resubmit for payment {} still failing: {e}",
+                warn!(
+                    "Orchestra: resubmit for payment {} (quote {quote_id}) still failing: {e}",
                     payment.id
                 );
                 None
@@ -390,13 +473,15 @@ impl OrchestraService {
     /// calls the Orchestra `/status` endpoint for each, and updates the
     /// `ConversionInfo::Orchestra` metadata when the order reaches a terminal
     /// state (replacing the estimated output with the real `amount_out`).
+    /// Returns how many send orders were pending.
     #[allow(clippy::too_many_lines)]
     async fn poll_in_flight_sends(
         storage: &Arc<dyn Storage>,
         client: &Arc<OrchestraClient>,
         spark_wallet: &Arc<SparkWallet>,
         event_emitter: &EventEmitter,
-    ) -> Result<(), SdkError> {
+        order_statuses: &mut HashMap<String, OrderStatus>,
+    ) -> Result<usize, SdkError> {
         // Receives carry a Pending conversion too, from the moment their
         // invoice is matched, and are the receive monitor's to finish.
         let pending = storage
@@ -534,12 +619,18 @@ impl OrchestraService {
             let status_response = match status_response {
                 Ok(r) => r,
                 Err(e) => {
-                    debug!("Orchestra monitor: status query failed for {order_id}: {e}");
+                    let invalid_read_token = is_invalid_read_token(&e);
+                    if invalid_read_token {
+                        debug!("Orchestra monitor: read token rejected for {order_id}: {e}");
+                    } else {
+                        warn!(
+                            "Orchestra monitor: status query failed for payment {} (order {order_id}): {e}",
+                            payment.id
+                        );
+                    }
                     // Dropped so the next pass reacquires one. The order id
                     // outlives the token, so it stays.
-                    if is_invalid_read_token(&e)
-                        && let Some(stale) = without_read_token(conversion_info)
-                    {
+                    if invalid_read_token && let Some(stale) = without_read_token(conversion_info) {
                         let metadata = crate::PaymentMetadata {
                             conversion_info: Some(stale),
                             ..Default::default()
@@ -558,10 +649,7 @@ impl OrchestraService {
                 }
             };
 
-            debug!(
-                "Orchestra monitor: payment {} order status: {:?} (amount_out={:?})",
-                payment.id, status_response.order.status, status_response.order.amount_out,
-            );
+            log_order_status_change(order_statuses, &payment.id, &status_response.order);
 
             let Some(updated_metadata) = apply_terminal_status(conversion_info, &status_response)
             else {
@@ -597,7 +685,8 @@ impl OrchestraService {
             }
         }
 
-        Ok(())
+        retain_pending_orders(order_statuses, pending.iter().map(|p| p.id.as_str()));
+        Ok(pending.len())
     }
 
     /// Polls Orchestra for status updates on active cross-chain receive orders.
@@ -613,6 +702,7 @@ impl OrchestraService {
         storage: &Arc<dyn Storage>,
         swap_storage: &OrchestraStorageAdapter,
         client: &Arc<OrchestraClient>,
+        quoter: &OrchestraQuoter,
         spark_wallet: &Arc<SparkWallet>,
         fiat_service: &dyn FiatService,
         event_emitter: &EventEmitter,
@@ -634,36 +724,56 @@ impl OrchestraService {
         let mut submits_throttled = false;
         for (row, data) in active {
             let quote_id = data.quote_id.clone();
-            // Long-stop for unfunded quotes
-            if data.order_id.is_none() && is_past_receive_grace(&data) {
-                info!(
-                    "Orchestra receive {quote_id}: unfunded {RECEIVE_GRACE_SECS}s past expiry, closing row"
-                );
-                if let Err(e) = swap_storage.mark_terminal(row).await {
-                    error!(
-                        "Orchestra receive {quote_id}: failed to mark unfunded row terminal: {e:?}"
-                    );
+            let lightning_check_due = is_awaiting_lightning_payment(&data, invoice_paid)
+                && is_probe_due(probe_clock, &quote_id);
+            let (row, data, order_id, status) = if is_unfunded(&data)
+                && (lightning_check_due || is_unfunded_recheck_due(&data, now))
+            {
+                if lightning_check_due {
+                    record_probe(probe_clock, &quote_id);
                 }
-                continue;
-            }
-
-            let Some(((row, data, order_id), status)) = Self::ensure_receive_order_handle(
-                swap_storage,
-                client,
-                row,
-                data,
-                probe_clock,
-                invoice_paid,
-                &mut submits_throttled,
-            )
-            .await
-            else {
-                continue;
+                match Self::recheck_unfunded_row(quoter, swap_storage, data, now).await {
+                    UnfundedRow::Paid(paid) => {
+                        let (data, status) = *paid;
+                        let order_id = status.order.id.clone();
+                        (row, data, order_id, Some(status))
+                    }
+                    UnfundedRow::Keep => continue,
+                    UnfundedRow::Close => {
+                        info!(
+                            "Orchestra receive {quote_id}: still unfunded past expiry, closing \
+                             row"
+                        );
+                        if let Err(e) = swap_storage.mark_terminal(row).await {
+                            error!(
+                                "Orchestra receive {quote_id}: failed to mark unfunded row \
+                                 terminal: {e:?}"
+                            );
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                let Some(((row, data, order_id), status)) = Self::ensure_receive_order_handle(
+                    swap_storage,
+                    client,
+                    row,
+                    data,
+                    probe_clock,
+                    invoice_paid,
+                    &mut submits_throttled,
+                )
+                .await
+                else {
+                    continue;
+                };
+                (row, data, order_id, status)
             };
             if let Err(e) = Self::poll_receive_order_status(
                 storage,
                 swap_storage,
                 client,
+                quoter,
                 spark_wallet,
                 fiat_service,
                 event_emitter,
@@ -683,6 +793,50 @@ impl OrchestraService {
         Ok(())
     }
 
+    /// What to do with an unfunded row due a check. A Lightning order is only
+    /// linked to its row on delivery, so one that took the payment and then
+    /// failed or was refunded, or whose delivery has not synced yet, still
+    /// looks unpaid. It is looked up in the explorer, which needs no read
+    /// token. An order that took the payment is recorded paid, and one that
+    /// hasn't is kept until a late payment can no longer settle.
+    async fn recheck_unfunded_row(
+        quoter: &OrchestraQuoter,
+        swap_storage: &OrchestraStorageAdapter,
+        mut data: OrchestraSwapData,
+        now: u64,
+    ) -> UnfundedRow {
+        let quote_id = data.quote_id.clone();
+        if !is_lightning_funded(&data) {
+            return UnfundedRow::Close;
+        }
+        let order = match quoter.find_order(&quote_id, None).await {
+            Ok(Some(order)) if took_lightning_payment(order.status) => order,
+            Ok(_) if is_unfunded_recheck_due(&data, now) => return UnfundedRow::Close,
+            Ok(_) => return UnfundedRow::Keep,
+            Err(e) => {
+                warn!("Orchestra receive {quote_id}: order lookup failed, keeping the row: {e:?}");
+                return UnfundedRow::Keep;
+            }
+        };
+        info!(
+            "Orchestra receive {quote_id}: Lightning order {:?} took the payment, recording it \
+             paid",
+            order.status
+        );
+        data.paid = true;
+        if let Err(e) = swap_storage.upsert(&data).await {
+            error!("Orchestra receive {quote_id}: failed to record payment: {e:?}");
+            return UnfundedRow::Keep;
+        }
+        UnfundedRow::Paid(Box::new((
+            data,
+            StatusResponse {
+                order,
+                stages: Vec::new(),
+            },
+        )))
+    }
+
     /// Resolves a row to the `(row, data, order_id)` triple `/status` needs,
     /// with the status the lookup fetched when it found the order. A row
     /// without an order handle is looked up by quote id when it holds the
@@ -690,7 +844,8 @@ impl OrchestraService {
     /// means there is nothing to poll this tick.
     ///
     /// `invoice_paid` marks a row whose invoice an inbound payment just
-    /// fulfilled. It is checked even when the probe clock would hold it off.
+    /// fulfilled. It is checked even when the probe clock would hold it off,
+    /// or before a Lightning-funded row is recorded as paid.
     /// `submits_throttled` is set once `/submit` answers 429, and holds off
     /// further submits for the rest of the pass.
     async fn ensure_receive_order_handle(
@@ -702,10 +857,13 @@ impl OrchestraService {
         invoice_paid: bool,
         submits_throttled: &mut bool,
     ) -> Option<(ReceiveOrderHandle, Option<StatusResponse>)> {
+        let quote_id = data.quote_id.clone();
         if let Some(order_id) = data.order_id.clone() {
+            if is_awaiting_lightning_payment(&data, invoice_paid) {
+                return None;
+            }
             return Some(((row, data, order_id), None));
         }
-        let quote_id = data.quote_id.clone();
         // A live quote is checked every tick. Past expiry it drops to the
         // slower clock.
         if is_past_quote_expiry(&data) && !is_probe_due(probe_clock, &quote_id) && !invoice_paid {
@@ -885,13 +1043,14 @@ impl OrchestraService {
     /// Polls `/status` for an in-flight order, or reads `prefetched` when the
     /// lookup that found the order already fetched it. On `Completed`
     /// attaches metadata to the inbound Spark Payment (caching it if the row
-    /// is not visible yet). On `Failed` / `Refunded` closes the row with no
-    /// metadata.
-    #[allow(clippy::too_many_arguments)]
+    /// is not visible yet). On `Failed` / `Refunded` records a failed payment
+    /// and closes the row with the outcome.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn poll_receive_order_status(
         storage: &Arc<dyn Storage>,
         swap_storage: &OrchestraStorageAdapter,
         client: &Arc<OrchestraClient>,
+        quoter: &OrchestraQuoter,
         spark_wallet: &Arc<SparkWallet>,
         fiat_service: &dyn FiatService,
         event_emitter: &EventEmitter,
@@ -917,21 +1076,35 @@ impl OrchestraService {
                 // one against the same order, so the next tick can poll again.
                 // On the probe clock, so a token the provider keeps rejecting
                 // costs one submit per window rather than one per tick.
-                if is_invalid_read_token(&e) && is_probe_due(probe_clock, &quote_id) {
-                    info!(
-                        "Orchestra receive {quote_id}: read token rejected, re-acquiring via submit"
-                    );
-                    Self::submit_probe_unless_throttled(
-                        swap_storage,
-                        client,
-                        row,
-                        data,
-                        probe_clock,
-                        submits_throttled,
-                    )
-                    .await;
+                if !is_invalid_read_token(&e) || !is_probe_due(probe_clock, &quote_id) {
+                    return Ok(());
                 }
-                return Ok(());
+                info!("Orchestra receive {quote_id}: read token rejected, re-acquiring via submit");
+                let renewed = Self::submit_probe_unless_throttled(
+                    swap_storage,
+                    client,
+                    row.clone(),
+                    data.clone(),
+                    probe_clock,
+                    submits_throttled,
+                )
+                .await;
+                // A Lightning order can outlive its quote's `/submit`. The
+                // explorer reads it with no token.
+                if renewed.is_some() || *submits_throttled || !is_lightning_funded(&data) {
+                    return Ok(());
+                }
+                match quoter.find_order(&quote_id, None).await {
+                    Ok(Some(order)) => StatusResponse {
+                        order,
+                        stages: Vec::new(),
+                    },
+                    Ok(None) => return Ok(()),
+                    Err(e) => {
+                        warn!("Orchestra receive {quote_id}: explorer lookup failed: {e:?}");
+                        return Ok(());
+                    }
+                }
             }
         };
         let order = resp.order;
@@ -973,11 +1146,24 @@ impl OrchestraService {
                 }
             }
             OrderStatus::Failed | OrderStatus::Refunded => {
+                Box::pin(Self::close_failed_receive(
+                    storage,
+                    swap_storage,
+                    spark_wallet,
+                    event_emitter,
+                    row,
+                    data,
+                    &order,
+                ))
+                .await?;
+            }
+            status if is_abandoned_lightning_order(&data, status, now_secs()) => {
                 info!(
-                    "Orchestra receive {quote_id} → {:?}, closing row without metadata",
+                    "Orchestra receive {quote_id}: Lightning order {:?} {RECEIVE_GRACE_SECS}s \
+                     past expiry, closing row",
                     order.status
                 );
-                swap_storage.mark_terminal(row).await?;
+                close_unpaid_lightning_row(swap_storage, row, data).await?;
             }
             // Non-terminal status.
             _ => {}
@@ -985,11 +1171,182 @@ impl OrchestraService {
         Ok(())
     }
 
-    /// `/quote` with the current affiliate ids and the order tag in place of
-    /// `request`'s.
-    async fn quote(&self, request: &QuoteRequest) -> Result<QuoteResponse, FlashnetError> {
+    /// Records a receive whose order failed or was refunded as a failed
+    /// payment, and closes its row with the outcome so synced devices record
+    /// it too. A receive into a token whose metadata can't be read stays open
+    /// for the next tick, until a token still unknown past the grace window
+    /// closes it without a payment.
+    async fn close_failed_receive(
+        storage: &Arc<dyn Storage>,
+        swap_storage: &OrchestraStorageAdapter,
+        spark_wallet: &SparkWallet,
+        event_emitter: &EventEmitter,
+        row: crate::StoredCrossChainSwap,
+        data: OrchestraSwapData,
+        order: &Order,
+    ) -> Result<(), SdkError> {
+        let quote_id = data.quote_id.clone();
+        info!(
+            "Orchestra receive {quote_id} → {:?}{}, recording a failed payment",
+            order.status,
+            order_error(order)
+        );
+        let token_metadata = match data.token_identifier.as_deref() {
+            None => None,
+            Some(token_identifier) => {
+                let metadata = get_tokens_metadata_cached_or_query(
+                    spark_wallet,
+                    &ObjectCacheRepository::new(Arc::clone(storage)),
+                    &[token_identifier],
+                )
+                .await
+                .map(|metadata| metadata.into_iter().next());
+                match metadata {
+                    Ok(Some(metadata)) => Some(metadata.into()),
+                    Ok(None) => {
+                        return close_receive_into_unknown_token(
+                            swap_storage,
+                            row,
+                            &data,
+                            token_identifier,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        warn!("Orchestra receive {quote_id}: token metadata lookup failed: {e}");
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let failure = receive_failure(order, token_metadata);
+        let data = OrchestraSwapData {
+            order_id: Some(order.id.clone()),
+            ..data
+        };
+        record_and_close_failed_receive(storage, swap_storage, event_emitter, row, data, failure)
+            .await
+    }
+
+    /// Creates an onramp order for a Lightning payment of `amount_sats` that
+    /// Orchestra delivers to this wallet as Bitcoin over Spark. The order's
+    /// `deposit_address` is the BOLT11 invoice the payer pays. If the order
+    /// fails before delivery, Orchestra refunds the payment to
+    /// `refund_address`, a Lightning address. Nothing is tracked until the
+    /// order is passed to [`Self::track_lightning_receive`].
+    pub(crate) async fn create_lightning_receive(
+        &self,
+        amount_sats: u64,
+        refund_address: Option<&str>,
+    ) -> Result<LightningReceiveOrder, SdkError> {
+        let recipient_address = self
+            .spark_wallet
+            .get_spark_address()?
+            .to_address_string()
+            .map_err(|e| {
+                SdkError::Generic(format!("Failed to convert Spark address to string: {e}"))
+            })?;
+        // Same tie as a Spark-delivered `prepare_receive`: Orchestra fulfils
+        // this invoice on delivery, which links the inbound payment to the row.
+        let spark_invoice = self
+            .spark_wallet
+            .create_spark_invoice(None, None, None, None, None)
+            .await?;
+        let request = lightning_receive_request(
+            amount_sats,
+            spark_invoice.clone(),
+            refund_address,
+            self.quoter.attribution.tag(),
+        );
+        debug!(
+            "Orchestra: creating onramp order: amount={}",
+            request.amount
+        );
+        let order = match self
+            .client
+            .onramp(request, uuid::Uuid::new_v4().to_string())
+            .await?
+        {
+            OnrampOutcome::Created(order) => order,
+            OnrampOutcome::HeldForReview { order_id, status } => {
+                info!("Orchestra: onramp order {order_id} held for review ({status})");
+                return Err(SdkError::Generic(
+                    "The provider is reviewing this purchase and has no invoice to pay yet"
+                        .to_string(),
+                ));
+            }
+        };
+        debug!("Orchestra: onramp order response: {order:?}");
+        if !order.ignored_fields.is_empty() {
+            warn!(
+                "Orchestra: onramp order {} ignored fields {:?}",
+                order.order_id, order.ignored_fields
+            );
+        }
+        let fee_bps = order.quote.fee_bps;
+        let (data, info) =
+            lightning_receive_from_order(*order, amount_sats, recipient_address, spark_invoice)?;
+        Ok(LightningReceiveOrder {
+            data,
+            info,
+            fee_bps,
+        })
+    }
+
+    /// Like [`Self::create_lightning_receive`], but sized so the order
+    /// delivers at least `receive_sats`, the payer paying the fee on top.
+    ///
+    /// Orchestra has no exact-out onramp to Spark, and `/estimate` does not
+    /// price onramps, so an order for `receive_sats` itself prices the fee
+    /// and the next order is sized from it. Orders that come up short are
+    /// left unpaid to expire.
+    pub(crate) async fn create_lightning_receive_delivering(
+        &self,
+        receive_sats: u64,
+        refund_address: Option<&str>,
+    ) -> Result<LightningReceiveOrder, SdkError> {
+        resize_lightning_receive(receive_sats, |amount_sats| {
+            self.create_lightning_receive(amount_sats, refund_address)
+        })
+        .await
+    }
+
+    /// Persists an order from [`Self::create_lightning_receive`] so the
+    /// monitor ties the delivery to its payment, and returns its details.
+    pub(crate) async fn track_lightning_receive(
+        &self,
+        order: LightningReceiveOrder,
+    ) -> Result<CrossChainReceiveInfo, SdkError> {
+        OrchestraStorageAdapter::new(Arc::clone(&self.storage))
+            .upsert(&order.data)
+            .await?;
+        self.has_active_receives.store(true, Ordering::Relaxed);
+        self.trigger_monitor();
+        Ok(order.info)
+    }
+}
+
+impl OrchestraQuoter {
+    /// `/quote` with the plan's affiliate ids and the order tag in place of
+    /// `request`'s. A route that takes no fee plan gets no affiliate ids.
+    pub(crate) async fn quote(
+        &self,
+        request: &QuoteRequest,
+        plan: AffiliatePlan,
+    ) -> Result<QuoteResponse, FlashnetError> {
+        if !takes_fee_plan(&request.source_asset, &request.destination_asset) {
+            return self
+                .client
+                .quote(QuoteRequest {
+                    affiliate_ids: Vec::new(),
+                    affiliate_error_mode: None,
+                    tag: self.attribution.tag(),
+                    ..request.clone()
+                })
+                .await;
+        }
         self.attribution
-            .run(|affiliate_ids| {
+            .run(plan, |affiliate_ids| {
                 self.client.quote(QuoteRequest {
                     affiliate_ids,
                     affiliate_error_mode: Some(AffiliateErrorMode::Specific),
@@ -1000,10 +1357,25 @@ impl OrchestraService {
             .await
     }
 
-    /// `/estimate` with the current affiliate ids in place of `request`'s.
-    async fn estimate(&self, request: &EstimateRequest) -> Result<EstimateResponse, FlashnetError> {
+    /// `/estimate` with the plan's affiliate ids in place of `request`'s. A
+    /// route that takes no fee plan gets no affiliate ids.
+    pub(crate) async fn estimate(
+        &self,
+        request: &EstimateRequest,
+        plan: AffiliatePlan,
+    ) -> Result<EstimateResponse, FlashnetError> {
+        if !takes_fee_plan(&request.source_asset, &request.destination_asset) {
+            return self
+                .client
+                .estimate(EstimateRequest {
+                    affiliate_ids: Vec::new(),
+                    affiliate_error_mode: None,
+                    ..request.clone()
+                })
+                .await;
+        }
         self.attribution
-            .run(|affiliate_ids| {
+            .run(plan, |affiliate_ids| {
                 self.client.estimate(EstimateRequest {
                     affiliate_ids,
                     affiliate_error_mode: Some(AffiliateErrorMode::Specific),
@@ -1067,19 +1439,15 @@ impl OrchestraService {
     /// decimals at par.
     async fn compute_target_source_amount(
         &self,
-        destination: &SparkAsset,
-        destination_decimals: u32,
+        destination: &DepositDestination,
         route: &CrossChainRoutePair,
         target: u128,
     ) -> Result<u128, SdkError> {
-        match destination {
-            SparkAsset::Bitcoin => {
-                let btc_usd = super::fetch_btc_usd_rate(self.fiat_service.as_ref()).await?;
-                super::convert_sats_to_destination_amount(target, btc_usd, route.decimals.into())
-            }
-            SparkAsset::Token { .. } => {
-                super::rescale_decimals(target, destination_decimals, route.decimals.into())
-            }
+        if destination.asset.eq_ignore_ascii_case("BTC") {
+            let btc_usd = super::fetch_btc_usd_rate(self.fiat_service.as_ref()).await?;
+            super::convert_sats_to_destination_amount(target, btc_usd, route.decimals.into())
+        } else {
+            super::rescale_decimals(target, destination.decimals, route.decimals.into())
         }
     }
 
@@ -1122,7 +1490,7 @@ impl OrchestraService {
             request.destination_asset,
             request.amount
         );
-        let estimate: EstimateResponse = self.estimate(&request).await?;
+        let estimate: EstimateResponse = self.estimate(&request, AffiliatePlan::Sdk).await?;
         debug!("Orchestra: estimate response: {:?}", estimate);
         let delivered = parse_amount(&estimate.estimated_out, "estimatedOut")?;
         let effective_delivered = if apply_rounding_margin {
@@ -1154,48 +1522,287 @@ impl OrchestraService {
             target: destination_amount,
             probe_in: source_amount,
             probe_out: effective_delivered,
+            fee_bps: estimate.fee_bps,
         })
     }
 
-    /// Quotes once more when `quote` delivers too little to pass its drift
-    /// check, growing the deposit by the shortfall at the probe's rate.
-    /// `/estimate` leaves out costs a firm quote takes from its output (the
-    /// source network's gas on a receive from Ethereum, for one), and those
-    /// are close to fixed per quote, so the top-up covers them.
+    /// The deposit that delivers `target` of a USD stablecoin, where `amount`
+    /// is `target`'s value in source units.
+    ///
+    /// Moves from a probe of `amount` to the target at the rate of `amount` to
+    /// `target` less the probe's fee, or scales the probe by what it delivers
+    /// when that costs less. A route with a fixed delivery cost and a minimum
+    /// delivery (USDT on Tron) can reject that probe though a larger deposit
+    /// delivers `target`. The deposit is then moved from a larger probe the
+    /// route accepts.
+    async fn estimate_stable_send(
+        &self,
+        source_chain: &str,
+        source_asset: &str,
+        route: &CrossChainRoutePair,
+        amount: u128,
+        target: u128,
+    ) -> Result<SizedDeposit, SdkError> {
+        let probe = |source_amount| {
+            self.estimate_required_source_amount(
+                source_chain,
+                source_asset,
+                &route.chain,
+                &route.asset,
+                source_amount,
+                target,
+                false,
+                None,
+            )
+        };
+        // Aimed a cent over the target: delivery is rounded down to the cent.
+        let aim = target.saturating_add(one_cent(route.decimals));
+        let target_less_fee = |sized: &SizedDeposit| {
+            mul_div(
+                target,
+                u128::from(10_000u32.saturating_sub(sized.fee_bps)),
+                10_000,
+                false,
+            )
+            .ok_or_else(|| SdkError::Generic("Cross-chain: fee scaling overflow".to_string()))
+        };
+        let rejection = match probe(amount).await {
+            Ok(sized) => {
+                // Scaling by the delivery scales a fixed delivery cost up too.
+                let moved = deposit_at_rate(aim, &sized, amount, target_less_fee(&sized)?)?;
+                let required_in = sized.required_in.min(moved).max(amount);
+                return Ok(SizedDeposit {
+                    required_in,
+                    ..sized
+                });
+            }
+            Err(
+                e @ SdkError::CrossChainAmountOutOfRange {
+                    too_small: true, ..
+                },
+            ) => e,
+            Err(e) => return Err(e),
+        };
+
+        let mut probe_in = amount;
+        let mut accepted = None;
+        for _ in 0..MAX_STABLE_PROBE_DOUBLINGS {
+            probe_in = probe_in.saturating_mul(2);
+            match probe(probe_in).await {
+                Ok(sized) => {
+                    accepted = Some(sized);
+                    break;
+                }
+                Err(SdkError::CrossChainAmountOutOfRange {
+                    too_small: true, ..
+                }) => {}
+                // A doubling past the route's maximum: `amount` is still too small.
+                Err(SdkError::CrossChainAmountOutOfRange { .. }) => return Err(rejection),
+                Err(e) => return Err(e),
+            }
+        }
+        let Some(accepted) = accepted else {
+            return Err(rejection);
+        };
+
+        let deposit = deposit_at_rate(aim, &accepted, amount, target_less_fee(&accepted)?)?;
+        debug!(
+            "Orchestra: probe of {amount} rejected as too small, sized {deposit} to deliver \
+             {target} from a probe of {} delivering {}",
+            accepted.probe_in, accepted.probe_out
+        );
+        probe(deposit).await
+    }
+
+    /// Sizes a payment of `amount` source units with the provider's fees
+    /// added on top, for a destination the SDK has no price for. An exact-in
+    /// estimate gives what it delivers and the fee. The `target` is what
+    /// `amount` buys before fees.
+    async fn estimate_fees_on_top(
+        &self,
+        source_chain: &str,
+        source_asset: &ResolvedSparkAsset,
+        route: &CrossChainRoutePair,
+        amount: u128,
+    ) -> Result<SizedDeposit, SdkError> {
+        let moves_one_asset = source_asset.asset.eq_ignore_ascii_case(&route.asset);
+        let mut request = EstimateRequest {
+            source_chain: source_chain.to_string(),
+            source_asset: source_asset.asset.clone(),
+            destination_chain: route.chain.clone(),
+            destination_asset: route.asset.clone(),
+            amount: amount.to_string(),
+            amount_mode: Some(AmountMode::ExactIn),
+            affiliate_ids: Vec::new(),
+            affiliate_error_mode: None,
+        };
+        let mut probe_in = amount;
+        let estimate = match self.estimate(&request, AffiliatePlan::Sdk).await {
+            // An on-chain Bitcoin exit has a minimum that must arrive after
+            // its fee, which `amount` alone can miss. Twice the amount clears
+            // it whenever `amount` does, and the fee there sizes the payment,
+            // which is then estimated for its own fee.
+            Err(FlashnetError::AmountOutOfRange {
+                too_small: true, ..
+            }) if moves_one_asset => {
+                let doubled = amount.saturating_mul(2);
+                request.amount = doubled.to_string();
+                let estimate = self.estimate(&request, AffiliatePlan::Sdk).await?;
+                let delivered = parse_amount(&estimate.estimated_out, "estimatedOut")?;
+                probe_in = amount.saturating_add(doubled.saturating_sub(delivered));
+                request.amount = probe_in.to_string();
+                self.estimate(&request, AffiliatePlan::Sdk).await?
+            }
+            result => result?,
+        };
+        debug!("Orchestra: estimate response: {:?}", estimate);
+        let delivered = parse_amount(&estimate.estimated_out, "estimatedOut")?;
+        let provider_fee = self.fee_in_source_units(&estimate, source_asset).await?;
+        let fee = if moves_one_asset {
+            // What goes missing beyond the provider's fee, such as the reserve
+            // for an on-chain Bitcoin exit, is fixed, so the payment must get
+            // `amount` plus it past the provider's fee.
+            let fixed = probe_in
+                .saturating_sub(delivered)
+                .saturating_sub(provider_fee);
+            deposit_covering_fee(
+                amount.saturating_add(fixed),
+                probe_in,
+                probe_in.saturating_sub(provider_fee),
+                estimate.fee_bps,
+            )
+            .saturating_sub(amount)
+        } else {
+            provider_fee
+        };
+        if delivered == 0 || fee >= amount {
+            return Err(SdkError::cross_chain_amount_out_of_range(
+                "The amount doesn't cover the provider's fees".to_string(),
+                true,
+                None,
+                None,
+            ));
+        }
+        let target = if moves_one_asset {
+            amount
+        } else {
+            mul_div(delivered, amount, amount.saturating_sub(fee), false)
+                .ok_or_else(|| SdkError::Generic("Cross-chain: fee scaling overflow".to_string()))?
+        };
+        debug!(
+            "Orchestra: fees on top: amount={amount} probe_in={probe_in} delivered={delivered} \
+             fee={fee} → required_in={} target={target}",
+            amount.saturating_add(fee)
+        );
+        Ok(SizedDeposit {
+            required_in: amount.saturating_add(fee),
+            target,
+            probe_in,
+            probe_out: delivered,
+            fee_bps: estimate.fee_bps,
+        })
+    }
+
+    /// The estimate's `totalFeeAmount` in `source_asset` base units. A fee in
+    /// a USD stablecoin on a BTC source is converted at the BTC/USD rate,
+    /// rounded up.
+    async fn fee_in_source_units(
+        &self,
+        estimate: &EstimateResponse,
+        source_asset: &ResolvedSparkAsset,
+    ) -> Result<u128, SdkError> {
+        let total = parse_amount(&estimate.total_fee_amount, "totalFeeAmount")?;
+        let fee_decimals = estimate.fee_asset_details.as_ref().map(|d| d.decimals);
+        if estimate.fee_asset.eq_ignore_ascii_case(&source_asset.asset) {
+            return match fee_decimals {
+                Some(decimals) => {
+                    super::rescale_decimals(total, decimals, source_asset.decimals.into())
+                }
+                None => Ok(total),
+            };
+        }
+        if source_asset.asset.eq_ignore_ascii_case("BTC")
+            && super::is_usd_stable_asset(&estimate.fee_asset)
+        {
+            let decimals = fee_decimals.ok_or_else(|| {
+                SdkError::Generic(format!(
+                    "Orchestra reported a {} fee without its decimals",
+                    estimate.fee_asset
+                ))
+            })?;
+            let btc_usd = super::fetch_btc_usd_rate(self.fiat_service.as_ref()).await?;
+            let sats = super::convert_destination_amount_to_sats(total, btc_usd, decimals)?;
+            return Ok(sats.saturating_add(1));
+        }
+        Err(SdkError::Generic(format!(
+            "Cross-chain: can't add a {} fee to a {} payment",
+            estimate.fee_asset, source_asset.asset
+        )))
+    }
+
+    /// Quotes once more, for [`requote_amount`], when `quote`, asked for
+    /// `requested_in`, delivers too little to pass its drift check. Returns the
+    /// quote to use, and the amount it was asked for when it is a new one.
     async fn requote_if_short(
         &self,
         request: QuoteRequest,
         quote: QuoteResponse,
+        requested_in: u128,
         sized: &SizedDeposit,
         drift_target: u128,
         max_slippage_bps: u32,
-    ) -> Result<QuoteResponse, SdkError> {
-        let delivered = parse_amount(&quote.estimated_out, "estimatedOut")?;
-        if delivered >= min_acceptable_out(drift_target, max_slippage_bps) {
-            return Ok(quote);
-        }
-        let quoted_in = parse_amount(&quote.amount_in, "amountIn")?;
-        let top_up = top_up_for_shortfall(
-            sized.target.saturating_sub(delivered),
-            sized.probe_in,
-            sized.probe_out,
-        )?;
-        let retry_in = quoted_in.saturating_add(top_up);
-        debug!(
-            "Orchestra: quote delivers {delivered} of {}, quoting again with {top_up} more \
-             in (amount={retry_in})",
-            sized.target
-        );
+    ) -> Result<(QuoteResponse, Option<u128>), SdkError> {
+        let Some(retry_in) =
+            requote_amount(&quote, requested_in, sized, drift_target, max_slippage_bps)?
+        else {
+            return Ok((quote, None));
+        };
         let retry = self
-            .quote(&QuoteRequest {
-                amount: retry_in.to_string(),
-                ..request
-            })
+            .quote(
+                &QuoteRequest {
+                    amount: retry_in.to_string(),
+                    ..request
+                },
+                AffiliatePlan::Sdk,
+            )
             .await?;
         debug!("Orchestra: re-quote response: {:?}", retry);
         verify_quote_amount_in(retry_in, parse_amount(&retry.amount_in, "amountIn")?)?;
-        Ok(retry)
+        Ok((retry, Some(retry_in)))
     }
+}
+
+/// The deposit to quote again with when `quote`, asked for `requested_in`,
+/// delivers less than its drift check allows: `requested_in` grown by the
+/// shortfall at the probe's rate. `None` when `quote` passes.
+///
+/// `/estimate` leaves out costs a firm quote takes from its output, such as
+/// the source network's gas on a receive from Ethereum or a new Tron
+/// account's activation, and those are close to fixed per quote.
+fn requote_amount(
+    quote: &QuoteResponse,
+    requested_in: u128,
+    sized: &SizedDeposit,
+    drift_target: u128,
+    max_slippage_bps: u32,
+) -> Result<Option<u128>, SdkError> {
+    let delivered = parse_amount(&quote.estimated_out, "estimatedOut")?;
+    if delivered >= min_acceptable_out(drift_target, max_slippage_bps) {
+        return Ok(None);
+    }
+    // Grows `requested_in`, not the quote's unverified `amountIn` echo.
+    let top_up = top_up_for_shortfall(
+        sized.target.saturating_sub(delivered),
+        sized.probe_in,
+        sized.probe_out,
+    )?;
+    let retry_in = requested_in.saturating_add(top_up);
+    debug!(
+        "Orchestra: quote delivers {delivered} of {}, quoting again with {top_up} more in \
+         (amount={retry_in})",
+        sized.target
+    );
+    Ok(Some(retry_in))
 }
 
 /// A deposit sized from an `/estimate` probe, with the probe's delivery rate
@@ -1206,6 +1813,8 @@ struct SizedDeposit {
     target: u128,
     probe_in: u128,
     probe_out: u128,
+    /// The probe's fee, in bps of the amount it moves.
+    fee_bps: u32,
 }
 
 /// Source chains Orchestra only accepts a receive from with a refund address
@@ -1222,6 +1831,13 @@ fn parse_amount(value: &str, field: &str) -> Result<u128, SdkError> {
     value
         .parse::<u128>()
         .map_err(|e| SdkError::Generic(format!("Orchestra returned invalid {field}: {e}")))
+}
+
+/// Whether Orchestra takes an affiliate fee plan on a route from
+/// `source_asset` to `destination_asset`. It rejects one on a route that only
+/// moves BTC (`unsupported_fee_plan`).
+fn takes_fee_plan(source_asset: &str, destination_asset: &str) -> bool {
+    !(source_asset.eq_ignore_ascii_case("BTC") && destination_asset.eq_ignore_ascii_case("BTC"))
 }
 
 /// Ticker and decimals of the asset a quote's fees are denominated in.
@@ -1319,11 +1935,106 @@ fn proportional_inflation(
             "Cross-chain: ExactIn estimate returned zero delivered amount".to_string(),
         ));
     }
-    let inflated = source_amount
-        .checked_mul(destination_amount)
-        .and_then(|p| p.checked_div(estimated_delivered))
-        .ok_or_else(|| SdkError::Generic("Cross-chain: inflation scaling overflow".to_string()))?;
+    let inflated = mul_div(
+        source_amount,
+        destination_amount,
+        estimated_delivered,
+        false,
+    )
+    .ok_or_else(|| SdkError::Generic("Cross-chain: inflation scaling overflow".to_string()))?;
     Ok(inflated.max(source_amount))
+}
+
+/// The wait before the monitor's next pass: the idle interval when the last
+/// pass found no pending send and no open receive, the regular one otherwise.
+/// `pending_sends` is unset when the send poll failed.
+fn monitor_interval(pending_sends: Option<usize>, no_open_receives: bool) -> Duration {
+    if pending_sends == Some(0) && no_open_receives {
+        IDLE_MONITOR_INTERVAL
+    } else {
+        super::MONITOR_INTERVAL
+    }
+}
+
+/// Creates orders through `create` until one delivers at least
+/// `receive_sats`. The first resize is sized from the first order's fee, any
+/// later one from the rate of the last order. Gives up after
+/// [`MAX_LIGHTNING_RECEIVE_RESIZES`] resizes.
+async fn resize_lightning_receive<F, Fut>(
+    receive_sats: u64,
+    mut create: F,
+) -> Result<LightningReceiveOrder, SdkError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<LightningReceiveOrder, SdkError>>,
+{
+    let target = u128::from(receive_sats);
+    let mut order = create(receive_sats).await?;
+    for resize in 0..MAX_LIGHTNING_RECEIVE_RESIZES {
+        if order.info.expected_received_amount >= target {
+            return Ok(order);
+        }
+        let amount_in = if resize == 0 {
+            deposit_covering_fee(
+                target,
+                order.info.deposit_amount,
+                order.info.expected_received_amount,
+                order.fee_bps,
+            )
+        } else {
+            deposit_delivering(
+                target,
+                order.info.deposit_amount,
+                order.info.expected_received_amount,
+            )?
+        };
+        debug!(
+            "Orchestra: onramp order for {} sats delivers {}, resizing to {amount_in} sats \
+             to deliver {receive_sats}",
+            order.info.deposit_amount, order.info.expected_received_amount
+        );
+        let amount_in = u64::try_from(amount_in).map_err(|_| {
+            SdkError::InvalidInput(format!("Amount of {amount_in} sats is too large"))
+        })?;
+        order = create(amount_in).await?;
+    }
+    if order.info.expected_received_amount < target {
+        return Err(SdkError::Generic(format!(
+            "The provider's order for {} sats delivers {} of the requested {receive_sats} sats",
+            order.info.deposit_amount, order.info.expected_received_amount
+        )));
+    }
+    Ok(order)
+}
+
+/// The deposit that delivers `target` when the fee is the larger of a minimum
+/// and `fee_bps` of the deposit, from an order for `target` that turned
+/// `probe_in` into `probe_out`. Below the minimum's threshold the fee stays
+/// the probe's, above it the deposit is `target` grossed up by `fee_bps`.
+fn deposit_covering_fee(target: u128, probe_in: u128, probe_out: u128, fee_bps: u32) -> u128 {
+    let flat = target.saturating_add(probe_in.saturating_sub(probe_out));
+    let proportional = 10_000u32
+        .checked_sub(fee_bps)
+        .filter(|&net_bps| net_bps > 0)
+        .map_or(0, |net_bps| {
+            target.saturating_mul(10_000).div_ceil(u128::from(net_bps))
+        });
+    flat.max(proportional)
+}
+
+/// The deposit that delivers `target` at the rate of an order that turned
+/// `probe_in` into `probe_out`, rounded up. Errors on a zero `probe_out` or
+/// overflow.
+fn deposit_delivering(target: u128, probe_in: u128, probe_out: u128) -> Result<u128, SdkError> {
+    if probe_out == 0 {
+        return Err(SdkError::Generic(
+            "Cross-chain: the provider's order delivers nothing".to_string(),
+        ));
+    }
+    target
+        .checked_mul(probe_in)
+        .map(|scaled| scaled.div_ceil(probe_out))
+        .ok_or_else(|| SdkError::Generic("Cross-chain: deposit scaling overflow".to_string()))
 }
 
 /// Source units that add `shortfall` to delivery at the probe's rate, rounded
@@ -1338,10 +2049,64 @@ fn top_up_for_shortfall(
             "Cross-chain: ExactIn estimate returned zero delivered amount".to_string(),
         ));
     }
-    shortfall
-        .checked_mul(probe_in)
-        .map(|scaled| scaled.div_ceil(probe_out))
+    mul_div(shortfall, probe_in, probe_out, true)
         .ok_or_else(|| SdkError::Generic("Cross-chain: top-up scaling overflow".to_string()))
+}
+
+/// The deposit that delivers `target`, moved from `probe`'s at `rate_in`
+/// source units per `rate_out` destination units, with
+/// [`PRICE_GAP_MARGIN_BPS`] of the move toward the larger deposit. Rounded
+/// up. Errors on a zero `rate_out` or overflow.
+fn deposit_at_rate(
+    target: u128,
+    probe: &SizedDeposit,
+    rate_in: u128,
+    rate_out: u128,
+) -> Result<u128, SdkError> {
+    let overflow = || SdkError::Generic("Cross-chain: deposit scaling overflow".to_string());
+    let margin = |moved: u128| moved.saturating_mul(PRICE_GAP_MARGIN_BPS).div_ceil(10_000);
+    if probe.probe_out >= target {
+        let excess = probe.probe_out.saturating_sub(target);
+        let excess_in = mul_div(excess, rate_in, rate_out, false).ok_or_else(overflow)?;
+        let removed = excess_in.saturating_sub(margin(excess_in));
+        Ok(probe.probe_in.saturating_sub(removed))
+    } else {
+        let shortfall = target.saturating_sub(probe.probe_out);
+        let shortfall_in = mul_div(shortfall, rate_in, rate_out, true).ok_or_else(overflow)?;
+        probe
+            .probe_in
+            .checked_add(shortfall_in)
+            .and_then(|deposit| deposit.checked_add(margin(shortfall_in)))
+            .ok_or_else(overflow)
+    }
+}
+
+/// One US cent in the base units of a USD stablecoin with `decimals`.
+fn one_cent(decimals: u8) -> u128 {
+    10u128.saturating_pow(u32::from(decimals.saturating_sub(2)))
+}
+
+/// `a * b / c`, rounded up when `round_up`. Where `a * b` overflows, as two
+/// 18-decimal amounts can, `b` and `c` drop low digits together, which keeps
+/// their ratio to about one part in 10^9.
+fn mul_div(a: u128, mut b: u128, mut c: u128, round_up: bool) -> Option<u128> {
+    if c == 0 {
+        return None;
+    }
+    loop {
+        if let Some(product) = a.checked_mul(b) {
+            return if round_up {
+                Some(product.div_ceil(c))
+            } else {
+                product.checked_div(c)
+            };
+        }
+        if b < 10_000_000_000 || c < 10_000_000_000 {
+            return None;
+        }
+        b /= 10;
+        c /= 10;
+    }
 }
 
 /// `estimate.fee_amount` in `source_decimals` units, or 0 when the fee is not
@@ -1395,6 +2160,20 @@ async fn fetch_receive_status(
     match (&data.read_token, &data.quote_read_token) {
         (None, Some(quote_token)) => client.status_by_quote_id(&data.quote_id, quote_token).await,
         (order_token, _) => client.status_by_id(order_id, order_token.as_deref()).await,
+    }
+}
+
+/// Whether a failed quote submit is transient: a transport failure, an
+/// aborted request (408), a server error, a submit Orchestra is still running
+/// under the same key, or a route the provider expects back shortly.
+fn is_retryable_submit_error(err: &FlashnetError) -> bool {
+    match err {
+        FlashnetError::Network { code: None, .. } | FlashnetError::RequestInProgress { .. } => true,
+        FlashnetError::Network {
+            code: Some(code), ..
+        } => *code == 408 || *code >= 500,
+        FlashnetError::RouteUnavailable { temporary, .. } => *temporary,
+        _ => false,
     }
 }
 
@@ -1484,6 +2263,167 @@ fn receive_poll_priority(
     )
 }
 
+/// The `/onramp` request for a Lightning payment of `amount_sats` delivered to
+/// `spark_invoice`, refunded to `refund_address` if the order fails before
+/// delivery. Carries the partner tag but no affiliate ids, which Orchestra
+/// refuses on this route since it cannot settle fees on it.
+fn lightning_receive_request(
+    amount_sats: u64,
+    spark_invoice: String,
+    refund_address: Option<&str>,
+    tag: Option<String>,
+) -> OnrampRequest {
+    OnrampRequest {
+        destination_chain: SOURCE_CHAIN_SPARK.to_string(),
+        destination_asset: BTC_ASSET.to_string(),
+        recipient_address: spark_invoice,
+        amount: amount_sats.to_string(),
+        amount_mode: Some(AmountMode::ExactIn),
+        refund_address: refund_address.map(str::to_string),
+        tag,
+        affiliate_ids: Vec::new(),
+    }
+}
+
+/// The receive row to persist and the details to report for an onramp order.
+/// The row holds the order id and read token from the start. Rejects an order
+/// whose `amountIn` is not the requested `amount_sats`, a provider fault.
+fn lightning_receive_from_order(
+    order: OnrampResponse,
+    amount_sats: u64,
+    recipient_address: String,
+    spark_invoice: String,
+) -> Result<(OrchestraSwapData, CrossChainReceiveInfo), SdkError> {
+    let OnrampResponse {
+        order_id, quote, ..
+    } = order;
+    let deposit_amount = parse_amount(&quote.amount_in, "amountIn")?;
+    verify_quote_amount_in(u128::from(amount_sats), deposit_amount).map_err(|_| {
+        SdkError::Generic(format!(
+            "The provider's order is for {deposit_amount} sats, not the requested {amount_sats}"
+        ))
+    })?;
+    let expected_received_amount = parse_amount(&quote.estimated_out, "estimatedOut")?;
+    let service_fee_amount = parse_amount(&quote.total_fee_amount, "totalFeeAmount")?;
+    let (service_fee_asset, service_fee_asset_decimals) = fee_denomination(&quote);
+    let expires_at = parse_rfc3339_to_unix_seconds(&quote.expires_at)?;
+    let data = OrchestraSwapData {
+        quote_id: quote.quote_id,
+        order_id: Some(order_id),
+        read_token: quote.read_token.map(|t| t.0),
+        quote_read_token: None,
+        recipient_address,
+        spark_invoice: Some(spark_invoice),
+        paid: false,
+        source_chain: SOURCE_CHAIN_LIGHTNING.to_string(),
+        source_asset: BTC_ASSET.to_string(),
+        source_chain_id: None,
+        source_contract_address: None,
+        source_decimals: BTC_DECIMALS,
+        destination_chain: SOURCE_CHAIN_SPARK.to_string(),
+        destination_asset: BTC_ASSET.to_string(),
+        destination_decimals: BTC_DECIMALS,
+        token_identifier: None,
+        amount_in: quote.amount_in,
+        expected_amount_out: expected_received_amount.to_string(),
+        fee_amount: Some(service_fee_amount.to_string()),
+        fee_asset: Some(quote.fee_asset),
+        fee_asset_decimals: service_fee_asset_decimals,
+        expires_at,
+        failure: None,
+    };
+    let info = CrossChainReceiveInfo {
+        quote_id: data.quote_id.clone(),
+        deposit_address: quote.deposit_address,
+        deposit_amount,
+        expected_received_amount,
+        destination_asset: BTC_ASSET.to_string(),
+        token_identifier: None,
+        service_fee_amount,
+        service_fee_asset,
+        service_fee_asset_decimals,
+        expires_at,
+    };
+    Ok((data, info))
+}
+
+/// Whether a receive row is funded over Lightning. Such a row carries its
+/// order from creation, whether or not the invoice is ever paid.
+fn is_lightning_funded(data: &OrchestraSwapData) -> bool {
+    data.source_chain
+        .eq_ignore_ascii_case(SOURCE_CHAIN_LIGHTNING)
+}
+
+/// Whether a row is a Lightning-funded order nobody has paid. Until the
+/// payment comes in, which links it to the row and marks it paid, the order
+/// is only looked up on the probe clock. `invoice_paid` says the payment just
+/// came in.
+fn is_awaiting_lightning_payment(data: &OrchestraSwapData, invoice_paid: bool) -> bool {
+    is_lightning_funded(data) && !data.paid && !invoice_paid
+}
+
+/// Whether nothing has been paid into a receive row yet: a quote with no
+/// order, or a Lightning-funded order nobody has paid.
+fn is_unfunded(data: &OrchestraSwapData) -> bool {
+    data.order_id.is_none() || (is_lightning_funded(data) && !data.paid)
+}
+
+/// Whether an unfunded row is due its last check. A quote with no order waits
+/// a grace window past expiry for a late deposit. A Lightning order can't be
+/// paid after its expiry, so it waits only as long as a payment made before
+/// then can take to settle.
+fn is_unfunded_recheck_due(data: &OrchestraSwapData, now: u64) -> bool {
+    let wait = if is_lightning_funded(data) {
+        LIGHTNING_RECHECK_SECS
+    } else {
+        RECEIVE_GRACE_SECS
+    };
+    now >= data.expires_at.saturating_add(wait)
+}
+
+/// What the monitor does with a row still unfunded once its recheck is due.
+enum UnfundedRow {
+    Close,
+    /// Keep it open, and look again on a later pass.
+    Keep,
+    /// A Lightning order that took the payment, recorded paid, and its status.
+    Paid(Box<(OrchestraSwapData, StatusResponse)>),
+}
+
+/// Whether a Lightning-funded order's status shows it took the payment.
+/// Before that it is processing, and an order never paid expires or closes
+/// unfulfilled.
+fn took_lightning_payment(status: OrderStatus) -> bool {
+    !matches!(
+        status,
+        OrderStatus::Processing | OrderStatus::Expired | OrderStatus::Unfulfilled
+    )
+}
+
+/// Whether a paid Lightning-funded order is still processing, has expired or
+/// closed unfulfilled, a grace window after its expiry. A payment made before
+/// expiry settles well within the window, so such an order will not complete.
+fn is_abandoned_lightning_order(data: &OrchestraSwapData, status: OrderStatus, now: u64) -> bool {
+    is_lightning_funded(data)
+        && !took_lightning_payment(status)
+        && now >= data.expires_at.saturating_add(RECEIVE_GRACE_SECS)
+}
+
+/// Closes an abandoned Lightning row. Its order never took the payment, so a
+/// row recorded paid in error is put back to unpaid. The closed row stays in
+/// storage and syncs, so it must not record a payment that never happened.
+async fn close_unpaid_lightning_row(
+    swap_storage: &OrchestraStorageAdapter,
+    row: crate::StoredCrossChainSwap,
+    data: OrchestraSwapData,
+) -> Result<(), SdkError> {
+    let data = OrchestraSwapData {
+        paid: false,
+        ..data
+    };
+    swap_storage.close_with(row, &data).await
+}
+
 /// Errors if `quoted_amount_in` differs from `requested_source_amount` by
 /// more than [`QUOTE_AMOUNT_IN_TOLERANCE_BPS`].
 fn verify_quote_amount_in(
@@ -1547,13 +2487,18 @@ fn attach_route_limits(
     route: &CrossChainRoutePair,
     asset: &SparkAsset,
 ) -> SdkError {
+    attach_limits(error, route.limits_for(asset))
+}
+
+/// Fill in the bounds on an amount rejection from `limits`. Leaves every other
+/// error untouched.
+fn attach_limits(error: SdkError, limits: Option<&CrossChainRouteLimits>) -> SdkError {
     let SdkError::CrossChainAmountOutOfRange {
         reason, too_small, ..
     } = error
     else {
         return error;
     };
-    let limits = route.limits_for(asset);
     let (bound_amount, bound_usd_cents) = match (limits, too_small) {
         (Some(l), true) => (l.min_amount, l.min_usd_cents),
         (Some(l), false) => (l.max_amount, l.max_usd_cents),
@@ -1568,7 +2513,7 @@ fn attach_route_limits(
 /// USD cents, and publishes whichever it can compute; an unparseable value is
 /// dropped rather than failing route discovery. Returns `None` when nothing
 /// usable survives.
-fn to_route_limits(limits: &RouteLimits) -> Option<CrossChainRouteLimits> {
+pub(crate) fn to_route_limits(limits: &RouteLimits) -> Option<CrossChainRouteLimits> {
     let request_amount = limits
         .exact_in
         .as_ref()
@@ -1691,7 +2636,7 @@ fn find_destination_asset_symbol<'a>(
 
 #[macros::async_trait]
 #[allow(clippy::too_many_lines)]
-impl CrossChainService for OrchestraService {
+impl CrossChainService for OrchestraQuoter {
     async fn get_routes(
         &self,
         filter: &CrossChainRouteFilter,
@@ -1747,62 +2692,119 @@ impl CrossChainService for OrchestraService {
         max_slippage_bps: u32,
         fee_mode: CrossChainFeeMode,
     ) -> Result<CrossChainSendPrepared, SdkError> {
-        // Default to the Spark wallet source. Resolve the real Orchestra source
-        // asset for the chain: `spark` matches BTC or the token; `lightning`/
-        // `bitcoin` match the externally funded BTC route. The lookup also
-        // validates the route exists.
-        let delivery_method = delivery_method.unwrap_or(DeliveryMethod::Spark);
-        super::ensure_route_delivers_over(route, delivery_method)?;
-        let source_chain = delivery_method_to_wire(delivery_method);
-        let source_asset = self
-            .resolve_source_asset(route, source_chain, source_token_identifier.as_deref())
-            .await?;
-        // The route's published bounds for the asset being moved, used to
-        // enrich an amount rejection with the number Orchestra leaves out.
-        let moved_asset = match &source_token_identifier {
-            Some(token_identifier) => SparkAsset::Token {
-                token_identifier: token_identifier.clone(),
-            },
-            None => SparkAsset::Bitcoin,
-        };
-        let with_limits = |e| attach_route_limits(e, route, &moved_asset);
+        self.quote_send(
+            recipient_address,
+            route,
+            amount,
+            delivery_method.unwrap_or(DeliveryMethod::Spark),
+            source_token_identifier,
+            max_slippage_bps,
+            fee_mode,
+            None,
+        )
+        .await
+    }
 
-        // FeesExcluded inflates the source to deliver the cross-chain
-        // conversion of `amount`; FeesIncluded passes `amount` through (send
-        // all, recipient gets `amount − fees`).
-        let (source_amount, destination_amount) = match fee_mode {
-            CrossChainFeeMode::FeesIncluded => (amount, None),
-            CrossChainFeeMode::FeesExcluded => {
-                let destination_amount = self
-                    .compute_target_destination_amount(&source_asset, route, amount)
-                    .await?;
-                let required_in = self
-                    .estimate_required_source_amount(
-                        source_chain,
-                        &source_asset.asset,
-                        &route.chain,
-                        &route.asset,
-                        amount,
-                        destination_amount,
-                        false,
-                        None,
-                    )
-                    .await
-                    .map_err(with_limits)?
-                    .required_in;
-                (required_in, Some(destination_amount))
-            }
-        };
+    async fn prepare_receive(
+        &self,
+        route: &CrossChainRoutePair,
+        recipient_address: &str,
+        amount: u128,
+        max_slippage_bps: u32,
+        destination: &SparkAsset,
+        fee_mode: CrossChainFeeMode,
+        target_overpay_bps: u32,
+        delivery_method: DeliveryMethod,
+        refund_address: Option<&str>,
+    ) -> Result<CrossChainReceivePrepared, SdkError> {
+        self.quote_receive(
+            route,
+            recipient_address,
+            amount,
+            max_slippage_bps,
+            destination,
+            fee_mode,
+            target_overpay_bps,
+            delivery_method,
+            refund_address,
+        )
+        .await
+        .map(|quote| quote.prepared)
+    }
+
+    async fn send(
+        &self,
+        _prepared: &CrossChainSendPrepared,
+        _idempotency_key: Option<String>,
+    ) -> Result<crate::Payment, SdkError> {
+        Err(SdkError::Generic(
+            "Sending a cross-chain payment requires a connected wallet".to_string(),
+        ))
+    }
+}
+
+/// What a send moves: its source, and the amount the payer pays for it.
+struct SendAmounts {
+    source_chain: &'static str,
+    source_asset: ResolvedSparkAsset,
+    /// The asset whose published bounds enrich an amount rejection.
+    moved_asset: SparkAsset,
+    source_amount: u128,
+    /// The estimate `source_amount` is sized from, when fees are excluded.
+    /// Its `target` is the delivery `source_amount` pays for.
+    sized: Option<SizedDeposit>,
+}
+
+impl SendAmounts {
+    /// Fills in the route's bounds on an amount rejection, which Orchestra
+    /// leaves out.
+    fn with_limits(&self, error: SdkError, route: &CrossChainRoutePair) -> SdkError {
+        attach_route_limits(error, route, &self.moved_asset)
+    }
+}
+
+/// An `/onramp` order prepared as a send. Its `quote_read_token` is the
+/// order's read token, which reads the order by `order_id`.
+pub(crate) struct OnrampSendPrepared {
+    pub(crate) order_id: String,
+    pub(crate) prepared: CrossChainSendPrepared,
+}
+
+impl OrchestraQuoter {
+    /// Quotes a send to `recipient_address` funded over `delivery_method`. A
+    /// payer funding over Lightning is refunded to `refund_address` if the
+    /// order fails before the swap.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn quote_send(
+        &self,
+        recipient_address: &str,
+        route: &CrossChainRoutePair,
+        amount: u128,
+        delivery_method: DeliveryMethod,
+        source_token_identifier: Option<String>,
+        max_slippage_bps: u32,
+        fee_mode: CrossChainFeeMode,
+        refund_address: Option<&str>,
+    ) -> Result<CrossChainSendPrepared, SdkError> {
+        let mut amounts = self
+            .send_amounts(
+                route,
+                amount,
+                delivery_method,
+                source_token_identifier.as_deref(),
+                fee_mode,
+            )
+            .await?;
 
         let request = QuoteRequest {
-            source_chain: source_chain.to_string(),
-            source_asset: source_asset.asset.clone(),
+            source_chain: amounts.source_chain.to_string(),
+            source_asset: amounts.source_asset.asset.clone(),
             destination_chain: route.chain.clone(),
             destination_asset: route.asset.clone(),
-            amount: source_amount.to_string(),
+            amount: amounts.source_amount.to_string(),
             recipient_address: recipient_address.to_string(),
             amount_mode: Some(AmountMode::ExactIn),
-            refund_address: None,
+            refund_address: refund_address.map(str::to_string),
             slippage_bps: Some(max_slippage_bps),
             zeroconf_enabled: None,
             app_fees: Vec::new(),
@@ -1820,29 +2822,151 @@ impl CrossChainService for OrchestraService {
             request.amount
         );
         let quote: QuoteResponse = self
-            .quote(&request)
+            .quote(&request, AffiliatePlan::Sdk)
             .await
-            .map_err(|e| with_limits(SdkError::from(e)))?;
+            .map_err(|e| amounts.with_limits(SdkError::from(e), route))?;
         debug!("Orchestra: quote response: {:?}", quote);
+        let quote = match &amounts.sized {
+            Some(sized) => {
+                let (quote, requoted_in) = self
+                    .requote_if_short(
+                        request,
+                        quote,
+                        amounts.source_amount,
+                        sized,
+                        sized.target,
+                        max_slippage_bps,
+                    )
+                    .await
+                    .map_err(|e| amounts.with_limits(e, route))?;
+                if let Some(requoted_in) = requoted_in {
+                    amounts.source_amount = requoted_in;
+                }
+                quote
+            }
+            None => quote,
+        };
 
+        self.send_prepared(
+            quote,
+            route,
+            &amounts,
+            max_slippage_bps,
+            fee_mode,
+            recipient_address,
+            source_token_identifier,
+        )
+        .await
+    }
+
+    /// Works out what the payer pays to send `amount` over `route` from
+    /// `delivery_method`, checking that Orchestra offers the route. Fees
+    /// included, the payer pays `amount`. Fees excluded, `amount` is converted
+    /// to the destination asset and the payer pays what delivers it.
+    async fn send_amounts(
+        &self,
+        route: &CrossChainRoutePair,
+        amount: u128,
+        delivery_method: DeliveryMethod,
+        source_token_identifier: Option<&str>,
+        fee_mode: CrossChainFeeMode,
+    ) -> Result<SendAmounts, SdkError> {
+        // `spark` matches BTC or the token; `lightning`/`bitcoin` match the
+        // externally funded BTC route.
+        super::ensure_route_delivers_over(route, delivery_method)?;
+        let source_chain = delivery_method_to_wire(delivery_method);
+        let source_asset = self
+            .resolve_source_asset(route, source_chain, source_token_identifier)
+            .await?;
+        let moved_asset = match source_token_identifier {
+            Some(token_identifier) => SparkAsset::Token {
+                token_identifier: token_identifier.to_string(),
+            },
+            None => SparkAsset::Bitcoin,
+        };
+        let mut amounts = SendAmounts {
+            source_chain,
+            source_asset,
+            moved_asset,
+            source_amount: amount,
+            sized: None,
+        };
+        if fee_mode == CrossChainFeeMode::FeesExcluded {
+            let sized = if super::is_usd_stable_asset(&route.asset) {
+                let destination_amount = self
+                    .compute_target_destination_amount(&amounts.source_asset, route, amount)
+                    .await?;
+                self.estimate_stable_send(
+                    source_chain,
+                    &amounts.source_asset.asset,
+                    route,
+                    amount,
+                    destination_amount,
+                )
+                .await
+            } else {
+                self.estimate_fees_on_top(source_chain, &amounts.source_asset, route, amount)
+                    .await
+            }
+            .map_err(|e| amounts.with_limits(e, route))?;
+            amounts.source_amount = sized.required_in;
+            amounts.sized = Some(sized);
+        }
+        Ok(amounts)
+    }
+
+    /// The send `quote` prices for `amounts`. Errors if the quote charges a
+    /// different amount, or delivers less than `max_slippage_bps` allows.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_prepared(
+        &self,
+        quote: QuoteResponse,
+        route: &CrossChainRoutePair,
+        amounts: &SendAmounts,
+        max_slippage_bps: u32,
+        fee_mode: CrossChainFeeMode,
+        recipient_address: &str,
+        source_token_identifier: Option<String>,
+    ) -> Result<CrossChainSendPrepared, SdkError> {
         let amount_in = parse_amount(&quote.amount_in, "amountIn")?;
         let estimated_out = parse_amount(&quote.estimated_out, "estimatedOut")?;
-        let service_fee_amount =
+        let mut service_fee_amount =
             service_fee_from_quote(&quote, &route.asset, u32::from(route.decimals))?;
         let (service_fee_asset, service_fee_asset_decimals) = fee_denomination(&quote);
+        if service_fee_asset.is_none()
+            && amounts
+                .source_asset
+                .asset
+                .eq_ignore_ascii_case(&route.asset)
+        {
+            // A fee in sats on a route that only moves BTC. `totalFeeAmount`
+            // leaves out costs taken from the delivery, such as the reserve
+            // for an on-chain Bitcoin exit.
+            service_fee_amount = service_fee_amount.max(amount_in.saturating_sub(estimated_out));
+        }
 
-        verify_quote_amount_in(source_amount, amount_in)?;
-        if let Some(target) = destination_amount {
-            verify_quote_not_drifted(target, estimated_out, max_slippage_bps)?;
+        verify_quote_amount_in(amounts.source_amount, amount_in)?;
+        if let Some(sized) = &amounts.sized {
+            verify_quote_not_drifted(sized.target, estimated_out, max_slippage_bps)?;
         }
 
         // `amount_in` expressed in destination-asset units, via the same
         // path as `target_dest`. `fee_amount` is the gap to `estimated_out`.
-        let asset_amount_in = self
-            .compute_target_destination_amount(&source_asset, route, amount_in)
-            .await?;
-        let fee_amount = asset_amount_in.saturating_sub(estimated_out);
+        // The SDK has no price for any other destination, so there
+        // `asset_amount_in` is the delivery and `fee_amount` is 0.
+        let (asset_amount_in, fee_amount) = if super::is_usd_stable_asset(&route.asset) {
+            let asset_amount_in = self
+                .compute_target_destination_amount(&amounts.source_asset, route, amount_in)
+                .await?;
+            (
+                asset_amount_in,
+                asset_amount_in.saturating_sub(estimated_out),
+            )
+        } else {
+            (estimated_out, 0)
+        };
 
+        let quote_read_token = quote.read_token.map(|t| t.0);
         let provider_context = CrossChainProviderContext::Orchestra {
             quote_id: quote.quote_id,
             deposit_address: quote.deposit_address,
@@ -1865,10 +2989,162 @@ impl CrossChainService for OrchestraService {
             recipient_address: recipient_address.to_string(),
             token_identifier: source_token_identifier,
             provider_context,
+            quote_read_token,
         })
     }
 
-    async fn prepare_receive(
+    /// Prepares a payment to `recipient_address` that the payer funds over
+    /// Lightning, as an `/onramp` order.
+    ///
+    /// Orchestra applies 1000 bps of slippage to onramp orders whatever is
+    /// asked, so `max_slippage_bps` only bounds how far the order's estimate
+    /// may fall short of the target, which only fees excluded sets. A failure
+    /// before the swap is refunded to `refund_address`, a Lightning address.
+    pub(crate) async fn prepare_onramp_send(
+        &self,
+        recipient_address: &str,
+        route: &CrossChainRoutePair,
+        amount: u128,
+        max_slippage_bps: u32,
+        fee_mode: CrossChainFeeMode,
+        refund_address: Option<&str>,
+    ) -> Result<OnrampSendPrepared, SdkError> {
+        let mut amounts = self
+            .send_amounts(route, amount, DeliveryMethod::Lightning, None, fee_mode)
+            .await?;
+        // No `slippageBps`: Orchestra applies 1000 bps to onramp orders
+        // whatever is asked.
+        let request = OnrampRequest {
+            destination_chain: route.chain.clone(),
+            destination_asset: route.asset.clone(),
+            recipient_address: recipient_address.to_string(),
+            amount: amounts.source_amount.to_string(),
+            amount_mode: Some(AmountMode::ExactIn),
+            refund_address: refund_address.map(str::to_string),
+            tag: self.attribution.tag(),
+            affiliate_ids: Vec::new(),
+        };
+        let mut order = self.create_onramp_order(&request, route, &amounts).await?;
+        if let Some(sized) = &amounts.sized
+            && let Some(retry_in) = requote_amount(
+                &order.quote,
+                amounts.source_amount,
+                sized,
+                sized.target,
+                max_slippage_bps,
+            )?
+        {
+            // The short order expires unpaid.
+            info!(
+                "Orchestra: replacing onramp order {} short of its target",
+                order.order_id
+            );
+            let retry = OnrampRequest {
+                amount: retry_in.to_string(),
+                ..request
+            };
+            order = self.create_onramp_order(&retry, route, &amounts).await?;
+            amounts.source_amount = retry_in;
+        }
+        let prepared = self
+            .send_prepared(
+                order.quote,
+                route,
+                &amounts,
+                max_slippage_bps,
+                fee_mode,
+                recipient_address,
+                None,
+            )
+            .await?;
+        Ok(OnrampSendPrepared {
+            order_id: order.order_id,
+            prepared,
+        })
+    }
+
+    /// Creates the onramp order `request` asks for. Errors if Orchestra holds
+    /// it for review or drops its refund address.
+    async fn create_onramp_order(
+        &self,
+        request: &OnrampRequest,
+        route: &CrossChainRoutePair,
+        amounts: &SendAmounts,
+    ) -> Result<OnrampResponse, SdkError> {
+        debug!(
+            "Orchestra: creating onramp order: lightning/BTC -> {}/{} amount={}",
+            request.destination_chain, request.destination_asset, request.amount
+        );
+        // A retry changes the body, so it needs its own idempotency key.
+        let outcome = if takes_fee_plan("BTC", &route.asset) {
+            self.attribution
+                .run(AffiliatePlan::Sdk, |affiliate_ids| {
+                    self.client.onramp(
+                        OnrampRequest {
+                            affiliate_ids,
+                            ..request.clone()
+                        },
+                        uuid::Uuid::new_v4().to_string(),
+                    )
+                })
+                .await
+        } else {
+            self.client
+                .onramp(request.clone(), uuid::Uuid::new_v4().to_string())
+                .await
+        }
+        .map_err(|e| amounts.with_limits(SdkError::from(e), route))?;
+        let order = match outcome {
+            OnrampOutcome::Created(order) => *order,
+            OnrampOutcome::HeldForReview { order_id, status } => {
+                info!("Orchestra: onramp order {order_id} held for review ({status})");
+                return Err(SdkError::Generic(
+                    "The provider is reviewing this payment and has no invoice to pay yet"
+                        .to_string(),
+                ));
+            }
+        };
+        debug!("Orchestra: onramp order response: {order:?}");
+        if !order.ignored_fields.is_empty() {
+            warn!(
+                "Orchestra: onramp order {} ignored fields {:?}",
+                order.order_id, order.ignored_fields
+            );
+        }
+        // The order exists and expires unpaid.
+        if order.ignored_fields.iter().any(|f| f == "refundAddress") {
+            return Err(SdkError::InvalidInput(
+                "The provider can't refund to this refund address".to_string(),
+            ));
+        }
+        Ok(order)
+    }
+}
+
+/// A receive quote plus the raw quote fields a tracked receive persists.
+pub(crate) struct OrchestraReceiveQuote {
+    pub(crate) prepared: CrossChainReceivePrepared,
+    amount_in: String,
+    fee_asset: String,
+    destination_chain: String,
+    destination_decimals: u32,
+}
+
+/// What a deposit quote delivers, in Orchestra's wire terms.
+pub(crate) struct DepositDestination {
+    pub(crate) chain: String,
+    pub(crate) asset: String,
+    pub(crate) decimals: u32,
+    /// The Spark token delivered, when the destination is one.
+    pub(crate) token_identifier: Option<String>,
+}
+
+impl OrchestraQuoter {
+    /// Quotes a receive that delivers to `recipient_address` as given, with
+    /// nothing created or persisted. See
+    /// [`CrossChainService::prepare_receive`] for the arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn quote_receive(
         &self,
         route: &CrossChainRoutePair,
         recipient_address: &str,
@@ -1879,10 +3155,10 @@ impl CrossChainService for OrchestraService {
         target_overpay_bps: u32,
         delivery_method: DeliveryMethod,
         refund_address: Option<&str>,
-    ) -> Result<CrossChainReceivePrepared, SdkError> {
-        let is_lightning = match delivery_method {
-            DeliveryMethod::Spark => false,
-            DeliveryMethod::Lightning if matches!(destination, SparkAsset::Bitcoin) => true,
+    ) -> Result<OrchestraReceiveQuote, SdkError> {
+        match delivery_method {
+            DeliveryMethod::Spark => {}
+            DeliveryMethod::Lightning if matches!(destination, SparkAsset::Bitcoin) => {}
             DeliveryMethod::Lightning => {
                 return Err(SdkError::InvalidInput(
                     "A cross-chain receive over Lightning can only deliver Bitcoin".to_string(),
@@ -1893,7 +3169,7 @@ impl CrossChainService for OrchestraService {
                     "Cross-chain receive does not support on-chain Bitcoin delivery".to_string(),
                 ));
             }
-        };
+        }
         let destination_chain = delivery_method_to_wire(delivery_method);
 
         // Resolve the destination's Spark-side wire symbol (e.g. "BTC",
@@ -1939,13 +3215,49 @@ impl CrossChainService for OrchestraService {
                  or Bitcoin destinations. Requested destination asset: {destination_asset_symbol}."
             )));
         }
+        self.quote_deposit(
+            route,
+            &DepositDestination {
+                chain: destination_chain.to_string(),
+                asset: destination_asset_symbol,
+                decimals: destination_decimals,
+                token_identifier: destination_token_identifier,
+            },
+            route.limits_for(destination),
+            recipient_address,
+            amount,
+            max_slippage_bps,
+            fee_mode,
+            target_overpay_bps,
+            refund_address,
+        )
+        .await
+    }
+
+    /// Quotes a deposit on `route`'s chain that delivers `destination` to
+    /// `recipient_address`. `amount` is the deposit on `FeesIncluded`, and the
+    /// amount to deliver, in destination units, on `FeesExcluded`. `limits`
+    /// fill in the bound an amount rejection leaves out.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) async fn quote_deposit(
+        &self,
+        route: &CrossChainRoutePair,
+        destination: &DepositDestination,
+        limits: Option<&CrossChainRouteLimits>,
+        recipient_address: &str,
+        amount: u128,
+        max_slippage_bps: u32,
+        fee_mode: CrossChainFeeMode,
+        target_overpay_bps: u32,
+        refund_address: Option<&str>,
+    ) -> Result<OrchestraReceiveQuote, SdkError> {
         // USDB delivery rounds below Orchestra's quoted `estimated_out` at
         // the cent boundary; apply the rounding margin so the receiver gets
         // at least the quoted amount.
-        let apply_rounding_margin = destination_asset_symbol.eq_ignore_ascii_case("USDB");
+        let apply_rounding_margin = destination.asset.eq_ignore_ascii_case("USDB");
 
         // FeesExcluded inflates the deposit so Orchestra delivers `amount`
-        // on the Spark side. FeesIncluded passes `amount` through as the
+        // at the destination. FeesIncluded passes `amount` through as the
         // deposit.
         let (source_amount, sized) = match fee_mode {
             CrossChainFeeMode::FeesIncluded => (amount, None),
@@ -1961,69 +3273,40 @@ impl CrossChainService for OrchestraService {
                 // inside the probe is well-defined.
                 let inflated_target = super::inflate_target_amount(amount, target_overpay_bps);
                 let probe_source = self
-                    .compute_target_source_amount(
-                        destination,
-                        destination_decimals,
-                        route,
-                        inflated_target,
-                    )
+                    .compute_target_source_amount(destination, route, inflated_target)
                     .await?;
                 debug!(
                     "Orchestra receive probe: destination_target={amount} \
                      inflated_target={inflated_target} → probe_source={probe_source} \
-                     (destination_decimals={destination_decimals}, source_decimals={})",
-                    route.decimals,
+                     (destination_decimals={}, source_decimals={})",
+                    destination.decimals, route.decimals,
                 );
                 let sized = self
                     .estimate_required_source_amount(
                         &route.chain,
                         &route.asset,
-                        destination_chain,
-                        &destination_asset_symbol,
+                        &destination.chain,
+                        &destination.asset,
                         probe_source,
                         inflated_target,
                         apply_rounding_margin,
                         Some(u32::from(route.decimals)),
                     )
                     .await
-                    .map_err(|e| attach_route_limits(e, route, destination))?;
+                    .map_err(|e| attach_limits(e, limits))?;
                 (sized.required_in, Some(sized))
             }
         };
 
-        // Orchestra fulfils a Spark invoice on delivery, so quoting against
-        // one created here tags the inbound payment with it and ties it to
-        // this row the moment it is seen. Amountless, since the delivered
-        // amount is only known once the order settles, and without expiry,
-        // since Orchestra accepts late deposits. Over Lightning, Orchestra
-        // pays `recipient_address` itself and there is nothing to tie.
-        let spark_invoice = if is_lightning {
-            None
-        } else {
-            Some(
-                self.spark_wallet
-                    .create_spark_invoice(
-                        None,
-                        destination_token_identifier.clone(),
-                        None,
-                        None,
-                        None,
-                    )
-                    .await?,
-            )
-        };
-
         let request = QuoteRequest {
             // On receive the `route` describes the external side, so it maps
-            // to SOURCE on the wire and the local rail is the DESTINATION.
+            // to SOURCE on the wire.
             source_chain: route.chain.clone(),
             source_asset: route.asset.clone(),
-            destination_chain: destination_chain.to_string(),
-            destination_asset: destination_asset_symbol.clone(),
+            destination_chain: destination.chain.clone(),
+            destination_asset: destination.asset.clone(),
             amount: source_amount.to_string(),
-            recipient_address: spark_invoice
-                .clone()
-                .unwrap_or_else(|| recipient_address.to_string()),
+            recipient_address: recipient_address.to_string(),
             // ExactIn: the deposit is fixed (caller-picked on FeesIncluded,
             // SDK-computed on FeesExcluded); Orchestra forward-computes what
             // the receiver gets net of fees.
@@ -2046,24 +3329,33 @@ impl CrossChainService for OrchestraService {
             request.amount
         );
         let quote: QuoteResponse = self
-            .quote(&request)
+            .quote(&request, AffiliatePlan::Sdk)
             .await
-            .map_err(|e| attach_route_limits(SdkError::from(e), route, destination))?;
+            .map_err(|e| attach_limits(SdkError::from(e), limits))?;
         debug!("Orchestra: receive quote response: {:?}", quote);
         // Verify the quote's amountIn matches what we requested.
         verify_quote_amount_in(source_amount, parse_amount(&quote.amount_in, "amountIn")?)?;
         let quote = match &sized {
-            Some(sized) => self
-                .requote_if_short(request, quote, sized, amount, max_slippage_bps)
+            Some(sized) => {
+                self.requote_if_short(
+                    request,
+                    quote,
+                    source_amount,
+                    sized,
+                    amount,
+                    max_slippage_bps,
+                )
                 .await
-                .map_err(|e| attach_route_limits(e, route, destination))?,
+                .map_err(|e| attach_limits(e, limits))?
+                .0
+            }
             None => quote,
         };
 
         let deposit_amount = parse_amount(&quote.amount_in, "amountIn")?;
         let quote_estimated_out = parse_amount(&quote.estimated_out, "estimatedOut")?;
         let service_fee_amount =
-            service_fee_from_quote(&quote, &destination_asset_symbol, destination_decimals)?;
+            service_fee_from_quote(&quote, &destination.asset, destination.decimals)?;
         let (service_fee_asset, service_fee_asset_decimals) = fee_denomination(&quote);
         let expires_at_secs = parse_rfc3339_to_unix_seconds(&quote.expires_at)?;
 
@@ -2089,53 +3381,415 @@ impl CrossChainService for OrchestraService {
             deposit_amount,
         )?;
 
+        Ok(OrchestraReceiveQuote {
+            prepared: CrossChainReceivePrepared {
+                payment_request,
+                info: CrossChainReceiveInfo {
+                    quote_id: quote.quote_id,
+                    deposit_address: quote.deposit_address,
+                    deposit_amount,
+                    expected_received_amount,
+                    destination_asset: destination.asset.clone(),
+                    token_identifier: destination.token_identifier.clone(),
+                    service_fee_amount,
+                    service_fee_asset,
+                    service_fee_asset_decimals,
+                    expires_at: expires_at_secs,
+                },
+                quote_read_token: quote.read_token.map(|t| t.0),
+            },
+            amount_in: quote.amount_in,
+            fee_asset: quote.fee_asset,
+            destination_chain: destination.chain.clone(),
+            destination_decimals: destination.decimals,
+        })
+    }
+
+    /// The routes Orchestra serves out of `chain` when `is_send`, into it
+    /// otherwise.
+    pub(crate) async fn route_listing(
+        &self,
+        chain: &str,
+        is_send: bool,
+    ) -> Result<Vec<RouteWithLimits>, SdkError> {
+        Ok(self.client.filter_routes(chain, is_send).await?)
+    }
+
+    /// Submits `quote_id` with no funding reference. A Lightning quote's
+    /// invoice is then watched for its payment. A transient failure is retried
+    /// under the same idempotency key, so a submit that reached Orchestra
+    /// replays its order. Fails as a network error once `timeout` passes,
+    /// retries included.
+    pub(crate) async fn submit_quote(
+        &self,
+        quote_id: &str,
+        timeout: Duration,
+    ) -> Result<SubmitResponse, FlashnetError> {
+        let idempotency_key = flashnet::orchestra::derive_idempotency_key("submit-quote", quote_id);
+        let attempts = async {
+            let mut retry_delays = SUBMIT_RETRY_DELAYS.iter();
+            loop {
+                let request = flashnet::orchestra::SubmitRequest {
+                    quote_id: quote_id.to_string(),
+                    spark_tx_hash: None,
+                    source_spark_address: None,
+                };
+                match self.client.submit(request, idempotency_key.clone()).await {
+                    Err(e) if is_retryable_submit_error(&e) => {
+                        let Some(delay) = retry_delays.next() else {
+                            return Err(e);
+                        };
+                        debug!("Orchestra quote {quote_id}: retrying submit: {e}");
+                        tokio::time::sleep(*delay).await;
+                    }
+                    result => return result,
+                }
+            }
+        };
+        tokio::time::timeout(timeout, attempts)
+            .await
+            .unwrap_or_else(|_| {
+                Err(FlashnetError::Network {
+                    reason: format!("Submitting quote {quote_id} timed out"),
+                    code: None,
+                })
+            })
+    }
+
+    /// Submits the Spark deposit `spark_tx_hash` against `quote_id`, once:
+    /// Orchestra detects deposits without it, so a failure only costs the
+    /// read token. `source_spark_address` lets Orchestra verify a BTC
+    /// deposit's sender.
+    pub(crate) async fn submit_spark_deposit(
+        &self,
+        quote_id: &str,
+        spark_tx_hash: &str,
+        source_spark_address: Option<String>,
+        idempotency_scope: &str,
+    ) -> Result<SubmitResponse, FlashnetError> {
+        let idempotency_key =
+            flashnet::orchestra::derive_idempotency_key(idempotency_scope, quote_id);
+        self.client
+            .submit(
+                flashnet::orchestra::SubmitRequest {
+                    quote_id: quote_id.to_string(),
+                    spark_tx_hash: Some(spark_tx_hash.to_string()),
+                    source_spark_address,
+                },
+                idempotency_key,
+            )
+            .await
+    }
+
+    /// The order behind `quote_id`, or `None` before one exists. Reads with the
+    /// `/quote` read token while it lasts, otherwise from the public explorer,
+    /// which needs no key or token.
+    pub(crate) async fn find_order(
+        &self,
+        quote_id: &str,
+        read_token: Option<&str>,
+    ) -> Result<Option<Order>, SdkError> {
+        if let Some(token) = read_token {
+            match self.client.status_by_quote_id(quote_id, token).await {
+                Ok(resp) if resp.order.quote_id.as_deref().is_none_or(|q| q == quote_id) => {
+                    return Ok(Some(self.follow_recovery(resp.order).await));
+                }
+                Ok(_) => debug!("Orchestra quote {quote_id}: read token names another order"),
+                Err(e) if is_quote_not_ordered_error(&e) => return Ok(None),
+                Err(e) if is_invalid_read_token(&e) || is_unauthorized(&e) => {
+                    debug!(
+                        "Orchestra quote {quote_id}: status read refused, reading the explorer: {e}"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // A replaced deposit or a second payment leaves several orders under
+        // the quote: take the oldest that nothing superseded.
+        let order = self
+            .explorer_orders(quote_id)
+            .await?
+            .into_iter()
+            .filter(|order| order.quote_id.as_deref().is_none_or(|q| q == quote_id))
+            .min_by_key(|order| {
+                (
+                    order.superseded_by_operation_id.is_some(),
+                    parse_rfc3339_to_unix_seconds(&order.created_at).unwrap_or(u64::MAX),
+                )
+            });
+        match order {
+            Some(order) => Ok(Some(self.follow_recovery(order).await)),
+            None => Ok(None),
+        }
+    }
+
+    /// Re-reads a completed Lightning delivery that has no payment hash, as
+    /// the explorer returns it, since only the token-gated status carries it.
+    /// `/submit` is idempotent, and reissues a token for the quote's order. A
+    /// failure, or a token for another order, keeps `order`.
+    pub(crate) async fn reread_lightning_delivery(&self, quote_id: &str, order: Order) -> Order {
+        let to_lightning = order
+            .destination_chain
+            .as_deref()
+            .and_then(delivery_method_from_wire)
+            == Some(DeliveryMethod::Lightning);
+        if order.status != OrderStatus::Completed
+            || !to_lightning
+            || order.lightning_payment_hash.is_some()
+        {
+            return order;
+        }
+        let request = flashnet::orchestra::SubmitRequest {
+            quote_id: quote_id.to_string(),
+            spark_tx_hash: None,
+            source_spark_address: None,
+        };
+        let token = match self
+            .client
+            .submit(request, uuid::Uuid::new_v4().to_string())
+            .await
+        {
+            Ok(resp) if resp.order_id == order.id => resp.read_token,
+            Ok(resp) => {
+                debug!(
+                    "Orchestra quote {quote_id}: submit names order {}, not {}",
+                    resp.order_id, order.id
+                );
+                None
+            }
+            Err(e) => {
+                warn!("Orchestra quote {quote_id}: submit to re-read the delivery failed: {e}");
+                None
+            }
+        };
+        let Some(token) = token else {
+            return order;
+        };
+        match self.client.status_by_id(&order.id, Some(&token.0)).await {
+            Ok(resp) if resp.order.id == order.id => resp.order,
+            Ok(_) => order,
+            Err(e) => {
+                warn!(
+                    "Orchestra order {}: re-reading the delivery failed: {e}",
+                    order.id
+                );
+                order
+            }
+        }
+    }
+
+    /// The order `order_id`, or `None` if Orchestra has none. Reads with the
+    /// order's read token while it lasts, otherwise from the public explorer.
+    pub(crate) async fn find_order_by_id(
+        &self,
+        order_id: &str,
+        read_token: Option<&str>,
+    ) -> Result<Option<Order>, SdkError> {
+        if let Some(token) = read_token {
+            match self.client.status_by_id(order_id, Some(token)).await {
+                Ok(resp) if resp.order.id == order_id => {
+                    return Ok(Some(self.follow_recovery(resp.order).await));
+                }
+                Ok(_) => debug!("Orchestra order {order_id}: read token names another order"),
+                Err(e) if is_invalid_read_token(&e) || is_unauthorized(&e) => {
+                    debug!(
+                        "Orchestra order {order_id}: status read refused, reading the explorer: {e}"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let order = self
+            .explorer_orders(order_id)
+            .await?
+            .into_iter()
+            .find(|order| order.id == order_id);
+        match order {
+            Some(order) => Ok(Some(self.follow_recovery(order).await)),
+            None => Ok(None),
+        }
+    }
+
+    /// The order a deposit transaction funded, read from the public explorer.
+    /// `None` when Orchestra has not seen the deposit.
+    pub(crate) async fn find_order_by_deposit(
+        &self,
+        tx_id: &str,
+    ) -> Result<Option<Order>, SdkError> {
+        let order = self
+            .explorer_orders(tx_id)
+            .await?
+            .into_iter()
+            .filter(|order| order.source_tx_hash.as_deref().is_none_or(|h| h == tx_id))
+            .min_by_key(|order| {
+                (
+                    order.superseded_by_operation_id.is_some(),
+                    parse_rfc3339_to_unix_seconds(&order.created_at).unwrap_or(u64::MAX),
+                )
+            });
+        match order {
+            Some(order) => Ok(Some(self.follow_recovery(order).await)),
+            None => Ok(None),
+        }
+    }
+
+    /// The explorer's orders for an order, quote or transaction id. Empty when
+    /// it has none.
+    async fn explorer_orders(&self, id: &str) -> Result<Vec<Order>, SdkError> {
+        match self.client.explorer_operations(id).await {
+            Ok(resp) => Ok(resp.operations.into_iter().map(|op| op.operation).collect()),
+            Err(e) if is_explorer_not_found(&e) => Ok(Vec::new()),
+            Err(e) if is_explorer_invalid_query(&e) => {
+                Err(SdkError::InvalidInput(format!("Not a valid id: {id}")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Follows `order` to the order that recovered its replaced deposit, which
+    /// carries the delivered result. A failed lookup keeps the last order read.
+    async fn follow_recovery(&self, mut order: Order) -> Order {
+        for _ in 0..MAX_RECOVERY_HOPS {
+            let Some(successor_id) = order.superseded_by_operation_id.clone() else {
+                break;
+            };
+            let successor = match self.explorer_orders(&successor_id).await {
+                Ok(orders) => orders.into_iter().find(|o| o.id == successor_id),
+                Err(e) => {
+                    warn!(
+                        "Orchestra order {}: reading its successor {successor_id} failed: {e}",
+                        order.id
+                    );
+                    None
+                }
+            };
+            match successor {
+                Some(successor) => order = successor,
+                None => break,
+            }
+        }
+        order
+    }
+}
+
+#[macros::async_trait]
+#[allow(clippy::too_many_lines)]
+impl CrossChainService for OrchestraService {
+    async fn get_routes(
+        &self,
+        filter: &CrossChainRouteFilter,
+    ) -> Result<Vec<CrossChainRoutePair>, SdkError> {
+        self.quoter.get_routes(filter).await
+    }
+
+    async fn prepare_send(
+        &self,
+        recipient_address: &str,
+        route: &CrossChainRoutePair,
+        amount: u128,
+        delivery_method: Option<DeliveryMethod>,
+        source_token_identifier: Option<String>,
+        max_slippage_bps: u32,
+        fee_mode: CrossChainFeeMode,
+    ) -> Result<CrossChainSendPrepared, SdkError> {
+        self.quoter
+            .prepare_send(
+                recipient_address,
+                route,
+                amount,
+                delivery_method,
+                source_token_identifier,
+                max_slippage_bps,
+                fee_mode,
+            )
+            .await
+    }
+
+    async fn prepare_receive(
+        &self,
+        route: &CrossChainRoutePair,
+        recipient_address: &str,
+        amount: u128,
+        max_slippage_bps: u32,
+        destination: &SparkAsset,
+        fee_mode: CrossChainFeeMode,
+        target_overpay_bps: u32,
+        delivery_method: DeliveryMethod,
+        refund_address: Option<&str>,
+    ) -> Result<CrossChainReceivePrepared, SdkError> {
+        // Orchestra fulfils a Spark invoice on delivery, so quoting against
+        // one created here tags the inbound payment with it and ties it to
+        // this row the moment it is seen. Amountless, since the delivered
+        // amount is only known once the order settles, and without expiry,
+        // since Orchestra accepts late deposits. Over Lightning, Orchestra
+        // pays `recipient_address` itself and there is nothing to tie.
+        let spark_invoice = if matches!(delivery_method, DeliveryMethod::Spark) {
+            let token_identifier = match destination {
+                SparkAsset::Bitcoin => None,
+                SparkAsset::Token { token_identifier } => Some(token_identifier.clone()),
+            };
+            Some(
+                self.spark_wallet
+                    .create_spark_invoice(None, token_identifier, None, None, None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let quote = self
+            .quoter
+            .quote_receive(
+                route,
+                spark_invoice.as_deref().unwrap_or(recipient_address),
+                amount,
+                max_slippage_bps,
+                destination,
+                fee_mode,
+                target_overpay_bps,
+                delivery_method,
+                refund_address,
+            )
+            .await?;
+        let prepared = quote.prepared;
+
         // Persisted only once the request the caller gets back is in hand: a
         // row written for a request that failed to build is polled for the
         // whole grace window against a quote nobody is paying. Over Lightning
         // no funds reach this wallet, so there is no order to track.
-        if !is_lightning {
+        if spark_invoice.is_some() {
             let data = OrchestraSwapData {
-                quote_id: quote.quote_id.clone(),
+                quote_id: prepared.info.quote_id.clone(),
                 order_id: None,
                 read_token: None,
-                quote_read_token: quote.read_token.as_ref().map(|t| t.0.clone()),
+                quote_read_token: prepared.quote_read_token.clone(),
                 recipient_address: recipient_address.to_string(),
                 spark_invoice,
+                paid: false,
                 source_chain: route.chain.clone(),
                 source_asset: route.asset.clone(),
                 source_chain_id: route.chain_id.clone(),
                 source_contract_address: route.contract_address.clone(),
                 source_decimals: u32::from(route.decimals),
-                destination_chain: destination_chain.to_string(),
-                destination_asset: destination_asset_symbol.clone(),
-                destination_decimals,
-                token_identifier: destination_token_identifier.clone(),
-                amount_in: quote.amount_in.clone(),
-                expected_amount_out: expected_received_amount.to_string(),
-                fee_amount: Some(service_fee_amount.to_string()),
-                fee_asset: Some(quote.fee_asset.clone()),
-                fee_asset_decimals: service_fee_asset_decimals,
-                expires_at: expires_at_secs,
+                destination_chain: quote.destination_chain,
+                destination_asset: prepared.info.destination_asset.clone(),
+                destination_decimals: quote.destination_decimals,
+                token_identifier: prepared.info.token_identifier.clone(),
+                amount_in: quote.amount_in,
+                expected_amount_out: prepared.info.expected_received_amount.to_string(),
+                fee_amount: Some(prepared.info.service_fee_amount.to_string()),
+                fee_asset: Some(quote.fee_asset),
+                fee_asset_decimals: prepared.info.service_fee_asset_decimals,
+                expires_at: prepared.info.expires_at,
+                failure: None,
             };
             let adapter = OrchestraStorageAdapter::new(Arc::clone(&self.storage));
             adapter.upsert(&data).await?;
             self.has_active_receives.store(true, Ordering::Relaxed);
+            self.trigger_monitor();
         }
 
-        Ok(CrossChainReceivePrepared {
-            payment_request,
-            info: CrossChainReceiveInfo {
-                deposit_address: quote.deposit_address,
-                deposit_amount,
-                expected_received_amount,
-                destination_asset: destination_asset_symbol,
-                token_identifier: destination_token_identifier,
-                service_fee_amount,
-                service_fee_asset,
-                service_fee_asset_decimals,
-                expires_at: expires_at_secs,
-            },
-        })
+        Ok(prepared)
     }
 
     async fn send(
@@ -2165,15 +3819,14 @@ impl CrossChainService for OrchestraService {
         )?);
 
         // Step 1: Spark transfer to the Orchestra deposit address.
-        let asset_transfer = self
-            .client
-            .transfer_to_deposit(
-                deposit_address,
-                deposit_amount,
-                prepared.token_identifier.as_deref(),
-                transfer_id,
-            )
-            .await?;
+        let asset_transfer = flashnet::orchestra::transfer_to_deposit(
+            &self.spark_wallet,
+            deposit_address,
+            deposit_amount,
+            prepared.token_identifier.as_deref(),
+            transfer_id,
+        )
+        .await?;
         let spark_tx_hash = asset_transfer.id();
         debug!("Orchestra: deposit transfer {spark_tx_hash} sent for quote {quote_id}");
 
@@ -2232,6 +3885,7 @@ impl CrossChainService for OrchestraService {
             estimated_out: prepared.estimated_out,
             delivered_amount: None,
             external_tx_hash: None,
+            refund_tx_hash: None,
             status,
             fee_amount: Some(prepared.fee_amount),
             service_fee_amount: Some(prepared.service_fee_amount),
@@ -2263,12 +3917,10 @@ impl CrossChainService for OrchestraService {
             spark_tx_hash.clone()
         });
 
-        self.trigger_monitor();
-
         match &submit_res {
             Ok(r) => debug!("Orchestra: submit accepted, response: {r:?}"),
             Err(e) => warn!(
-                "Orchestra: submit failed for payment {payment_id} (deposit {spark_tx_hash}), leaving the order to the monitor: {e}"
+                "Orchestra: submit failed for payment {payment_id} (deposit {spark_tx_hash}, quote {quote_id}), leaving the order to the monitor: {e}"
             ),
         }
 
@@ -2327,6 +3979,9 @@ impl CrossChainService for OrchestraService {
                 payment.id
             );
         }
+        // The monitor finds sends by their payment row, so it is woken once
+        // the row is written.
+        self.trigger_monitor();
 
         Ok(payment)
     }
@@ -2348,8 +4003,8 @@ fn non_spark_side(r: &Route, is_send: bool) -> &RouteAsset {
 /// rail (e.g. `spark` USDB to `lightning`), which are not cross-chain either.
 ///
 /// Both address-family and contract filters operate on the non-Spark side:
-/// - `family_filter` restricts to routes whose chain/contract matches the
-///   address family (e.g. EVM, Solana).
+/// - `family_filter` restricts to routes on a chain of the address family
+///   (e.g. EVM, Solana).
 /// - `contract_filter` restricts to routes whose contract address equals
 ///   the supplied value.
 ///
@@ -2368,7 +4023,14 @@ fn route_passes_filters(
         return false;
     }
     let contract = side.contract_address.as_deref();
-    let family_ok = family_filter.is_none_or(|f| f.matches_chain(&side.chain, contract));
+    // A native coin is matched by its chain's name alone.
+    let family_ok = family_filter.is_none_or(|f| match contract {
+        Some(_) => {
+            CrossChainAddressFamily::of_route(&side.chain, side.chain_id.as_deref(), contract)
+                == Some(f)
+        }
+        None => f.matches_chain(&side.chain, None),
+    });
     let contract_ok = contract_filter.is_none_or(|wanted| contract == Some(wanted));
     family_ok && contract_ok
 }
@@ -2397,6 +4059,37 @@ fn is_invalid_read_token(err: &FlashnetError) -> bool {
         err,
         FlashnetError::Network {
             code: Some(403),
+            ..
+        }
+    )
+}
+
+/// Whether the explorer answered its 404 "Operation not found": it has no
+/// order for the id. Any other 404 is a misrouted request.
+fn is_explorer_not_found(err: &FlashnetError) -> bool {
+    matches!(
+        err,
+        FlashnetError::Network { code: Some(404), reason }
+            if reason.to_ascii_lowercase().contains("operation not found")
+    )
+}
+
+/// Whether the explorer refused the id as one it can't look up.
+fn is_explorer_invalid_query(err: &FlashnetError) -> bool {
+    matches!(
+        err,
+        FlashnetError::Network {
+            code: Some(400),
+            ..
+        } | FlashnetError::InvalidRequest { code: 400, .. }
+    )
+}
+
+fn is_unauthorized(err: &FlashnetError) -> bool {
+    matches!(
+        err,
+        FlashnetError::Network {
+            code: Some(401),
             ..
         }
     )
@@ -2459,6 +4152,77 @@ fn with_submitted_order(
     Some(updated)
 }
 
+/// Statuses where the order is held or off the expected path to delivery, or
+/// that this SDK doesn't recognise.
+fn is_blocking_order_status(status: OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::AwaitingApproval
+            | OrderStatus::FallbackDelivered
+            | OrderStatus::Expired
+            | OrderStatus::Unfulfilled
+            | OrderStatus::Unknown
+    )
+}
+
+/// Records the order's status for the payment, returning whether it differs
+/// from the one recorded on the previous pass.
+fn record_order_status(
+    seen: &mut HashMap<String, OrderStatus>,
+    payment_id: &str,
+    status: OrderStatus,
+) -> bool {
+    seen.insert(payment_id.to_string(), status) != Some(status)
+}
+
+/// Drops recorded statuses for payments no longer pending, however their
+/// order finished. A terminal status whose update failed to persist stays
+/// pending, so it is not logged again on the next pass.
+fn retain_pending_orders<'a>(
+    seen: &mut HashMap<String, OrderStatus>,
+    pending_ids: impl IntoIterator<Item = &'a str>,
+) {
+    let pending: HashSet<&str> = pending_ids.into_iter().collect();
+    seen.retain(|id, _| pending.contains(id.as_str()));
+}
+
+/// The order's error code and message as a log suffix, empty when it has
+/// neither.
+fn order_error(order: &Order) -> String {
+    match (&order.error_code, &order.error_message) {
+        (None, None) => String::new(),
+        (code, message) => format!(
+            ", error {}: {}",
+            code.as_deref().unwrap_or("-"),
+            message.as_deref().unwrap_or("-")
+        ),
+    }
+}
+
+/// Logs the order's status when it changed since the last pass: WARN for a
+/// blocking status, INFO otherwise.
+fn log_order_status_change(
+    seen: &mut HashMap<String, OrderStatus>,
+    payment_id: &str,
+    order: &Order,
+) {
+    if !record_order_status(seen, payment_id, order.status) {
+        return;
+    }
+    let error = order_error(order);
+    if is_blocking_order_status(order.status) {
+        warn!(
+            "Orchestra: order {} for payment {payment_id} is {:?}{error}",
+            order.id, order.status
+        );
+    } else {
+        info!(
+            "Orchestra: order {} for payment {payment_id} is {:?}{error}",
+            order.id, order.status
+        );
+    }
+}
+
 /// Returns the updated [`PaymentMetadata`] for an Orchestra order that has
 /// reached terminal state, or `None` if it hasn't. `Completed` → Completed,
 /// `Refunded` → Refunded, anything else terminal → Failed. `delivered_amount`
@@ -2490,13 +4254,23 @@ fn apply_terminal_status(
     };
 
     let order_status = status_response.order.status;
-    if !order_status.is_terminal() {
-        return None;
-    }
+    // `FallbackDelivered` is final too, but only follows a quote into an
+    // address-named token, which the SDK doesn't request.
     let new_status = match order_status {
         OrderStatus::Completed => ConversionStatus::Completed,
         OrderStatus::Refunded => ConversionStatus::Refunded,
-        _ => ConversionStatus::Failed,
+        OrderStatus::Failed => ConversionStatus::Failed,
+        OrderStatus::Processing
+        | OrderStatus::Confirming
+        | OrderStatus::Bridging
+        | OrderStatus::Swapping
+        | OrderStatus::AwaitingApproval
+        | OrderStatus::Refunding
+        | OrderStatus::Delivering
+        | OrderStatus::FallbackDelivered
+        | OrderStatus::Expired
+        | OrderStatus::Unfulfilled
+        | OrderStatus::Unknown => return None,
     };
 
     let delivered_amount = status_response
@@ -2524,6 +4298,7 @@ fn apply_terminal_status(
             estimated_out: *estimated_out,
             delivered_amount,
             external_tx_hash: status_response.order.destination_tx_hash.clone(),
+            refund_tx_hash: status_response.order.refund_tx_hash.clone(),
             status: new_status,
             fee_amount: updated_fee_amount,
             service_fee_amount: *service_fee_amount,
@@ -2624,22 +4399,30 @@ async fn attach_receive_metadata(
     Ok(ReceiveMetadataOutcome::Pending)
 }
 
-/// Conversion info for an inbound payment that fulfilled the invoice of an
-/// open receive row, or `None` when no open row carries that invoice.
-/// Pending, with quote-time amounts: the monitor fills in the delivered
-/// amount and deposit hash once Orchestra confirms the order.
-pub(crate) async fn receive_conversion_info_for_invoice(
+/// Links an inbound payment to the open receive row whose invoice it
+/// fulfilled, returning the row's conversion info, or `None` when no open
+/// row carries that invoice. Pending, with quote-time amounts: the monitor
+/// fills in the delivered amount and deposit hash once Orchestra confirms
+/// the order. A Lightning-funded row is recorded as paid, which starts the
+/// monitor polling its order.
+pub(crate) async fn link_receive_for_invoice(
     storage: &Arc<dyn Storage>,
     invoice: &str,
 ) -> Result<Option<ConversionInfo>, SdkError> {
-    let rows = OrchestraStorageAdapter::new(Arc::clone(storage))
+    let adapter = OrchestraStorageAdapter::new(Arc::clone(storage));
+    let Some((_, mut data)) = adapter
         .list_active()
-        .await?;
-    let matched = rows
+        .await?
         .into_iter()
         .find(|(_, data)| data.spark_invoice.as_deref() == Some(invoice))
-        .map(|(_, data)| quote_time_receive_conversion_info(&data));
-    Ok(matched)
+    else {
+        return Ok(None);
+    };
+    if is_lightning_funded(&data) && !data.paid {
+        data.paid = true;
+        adapter.upsert(&data).await?;
+    }
+    Ok(Some(quote_time_receive_conversion_info(&data)))
 }
 
 /// The service fee a receive row recorded at quote time, in the shape
@@ -2667,6 +4450,12 @@ fn quote_fee(data: &OrchestraSwapData) -> QuoteFee {
     };
     let asset_decimals = data.fee_asset_decimals;
     let in_source_units = match (amount, data.fee_asset.as_deref()) {
+        (Some(fee), Some(asset))
+            if asset.eq_ignore_ascii_case(BTC_ASSET)
+                && data.source_asset.eq_ignore_ascii_case(BTC_ASSET) =>
+        {
+            Some(fee)
+        }
         (Some(fee), Some(asset)) if super::is_usd_stable_asset(asset) => asset_decimals
             .and_then(|decimals| super::rescale_decimals(fee, decimals, data.source_decimals).ok()),
         _ => None,
@@ -2693,6 +4482,7 @@ fn quote_time_receive_conversion_info(data: &OrchestraSwapData) -> ConversionInf
         estimated_out: data.expected_amount_out.parse::<u128>().unwrap_or(0),
         delivered_amount: None,
         external_tx_hash: None,
+        refund_tx_hash: None,
         status: ConversionStatus::Pending,
         fee_amount: fee.in_source_units,
         service_fee_amount: fee.amount,
@@ -2749,6 +4539,7 @@ async fn build_orchestra_receive_conversion_info(
         estimated_out,
         delivered_amount,
         external_tx_hash: order.source_tx_hash.clone(),
+        refund_tx_hash: None,
         status: ConversionStatus::Completed,
         // Realized total fee in source-asset units.
         fee_amount,
@@ -2760,8 +4551,195 @@ async fn build_orchestra_receive_conversion_info(
     }
 }
 
-/// Whether a pre-order receive row is past the grace window past
-/// `expires_at`, at which point the poller stops checking it for a deposit.
+/// The outcome a `Failed` or `Refunded` receive order records on its row.
+fn receive_failure(order: &Order, token_metadata: Option<PaymentTokenMetadata>) -> ReceiveFailure {
+    let status = if order.status == OrderStatus::Refunded {
+        ConversionStatus::Refunded
+    } else {
+        ConversionStatus::Failed
+    };
+    ReceiveFailure {
+        status,
+        deposit_amount: order.amount_in.clone(),
+        deposit_tx_hash: order.source_tx_hash.clone(),
+        refund_tx_hash: order.refund_tx_hash.clone(),
+        created_at: parse_rfc3339_to_unix_seconds(&order.created_at).unwrap_or_else(|_| now_secs()),
+        token_metadata,
+    }
+}
+
+/// The conversion of a receive whose order failed or was refunded: the
+/// quote-time view with the deposit and refund the order reported. The fee
+/// stays the quote estimate, since the order converted nothing.
+fn failed_receive_conversion_info(
+    data: &OrchestraSwapData,
+    failure: &ReceiveFailure,
+) -> ConversionInfo {
+    let mut info = quote_time_receive_conversion_info(data);
+    if let ConversionInfo::Orchestra {
+        status,
+        asset_amount_in,
+        external_tx_hash,
+        refund_tx_hash,
+        ..
+    } = &mut info
+    {
+        status.clone_from(&failure.status);
+        if let Some(deposit) = failure
+            .deposit_amount
+            .as_deref()
+            .and_then(|s| s.parse::<u128>().ok())
+        {
+            *asset_amount_in = Some(deposit);
+        }
+        external_tx_hash.clone_from(&failure.deposit_tx_hash);
+        refund_tx_hash.clone_from(&failure.refund_tx_hash);
+    }
+    info
+}
+
+/// The payment recording a receive whose order failed or was refunded. Its
+/// id is the quote id: nothing arrived over Spark, so there is no transfer to
+/// name it after. The amount is what the quote said would be received.
+fn failed_receive_payment(
+    data: &OrchestraSwapData,
+    failure: &ReceiveFailure,
+    conversion_info: ConversionInfo,
+) -> Payment {
+    let (method, details) = match &failure.token_metadata {
+        Some(metadata) => (
+            PaymentMethod::Token,
+            PaymentDetails::Token {
+                metadata: metadata.clone(),
+                tx_hash: String::new(),
+                tx_type: TokenTransactionType::Transfer,
+                invoice_details: None,
+                conversion_info: Some(conversion_info),
+            },
+        ),
+        None => (
+            PaymentMethod::Spark,
+            PaymentDetails::Spark {
+                invoice_details: None,
+                htlc_details: None,
+                conversion_info: Some(conversion_info),
+            },
+        ),
+    };
+    Payment {
+        id: data.quote_id.clone(),
+        payment_type: PaymentType::Receive,
+        status: PaymentStatus::Failed,
+        amount: data.expected_amount_out.parse::<u128>().unwrap_or(0),
+        fees: 0,
+        timestamp: failure.created_at,
+        method,
+        details: Some(details),
+        conversion_details: None,
+    }
+}
+
+/// Records `failure` as a failed payment, closes the row with it, and
+/// announces the payment when it is newly stored.
+async fn record_and_close_failed_receive(
+    storage: &Arc<dyn Storage>,
+    swap_storage: &OrchestraStorageAdapter,
+    event_emitter: &EventEmitter,
+    row: crate::StoredCrossChainSwap,
+    mut data: OrchestraSwapData,
+    failure: ReceiveFailure,
+) -> Result<(), SdkError> {
+    let (recorded, closed) = {
+        let _serialized = super::RECEIVE_CONVERSION_WRITES.lock().await;
+        let recorded = record_failed_receive(storage, &data, &failure).await?;
+        data.failure = Some(failure);
+        (recorded, swap_storage.close_with(row, &data).await)
+    };
+    // Announced even when the close failed: the retry finds the payment
+    // already stored and has nothing to announce.
+    if let Some(payment) = recorded {
+        get_payment_and_emit_event(storage, event_emitter, payment).await;
+    }
+    closed
+}
+
+/// Stores the failed payment for a receive row carrying `failure`, returning
+/// it when it was not stored yet. A failed or refunded order delivered
+/// nothing over Spark, so no other payment represents the receive.
+async fn record_failed_receive(
+    storage: &Arc<dyn Storage>,
+    data: &OrchestraSwapData,
+    failure: &ReceiveFailure,
+) -> Result<Option<Payment>, SdkError> {
+    let conversion_info = failed_receive_conversion_info(data, failure);
+    let payment = failed_receive_payment(data, failure, conversion_info.clone());
+    // Storage keeps conversion info apart from the payment row.
+    storage
+        .insert_payment_metadata(
+            payment.id.clone(),
+            crate::PaymentMetadata {
+                conversion_info: Some(conversion_info),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let stored = storage.apply_payment_update(payment.clone()).await?;
+    Ok(stored.then_some(payment))
+}
+
+/// Leaves a failed receive into a token with no known metadata for the next
+/// tick, and closes its row without a payment once the grace window is over.
+/// A token payment can't be recorded without the token's details.
+async fn close_receive_into_unknown_token(
+    swap_storage: &OrchestraStorageAdapter,
+    row: crate::StoredCrossChainSwap,
+    data: &OrchestraSwapData,
+    token_identifier: &str,
+) -> Result<(), SdkError> {
+    let quote_id = &data.quote_id;
+    if !is_past_receive_grace(data) {
+        warn!("Orchestra receive {quote_id}: no metadata for {token_identifier}");
+        return Ok(());
+    }
+    warn!(
+        "Orchestra receive {quote_id}: no metadata for {token_identifier} within the grace \
+         window, closing row without a payment"
+    );
+    swap_storage.mark_terminal(row).await
+}
+
+/// Records the failed payment a closed receive row carries in its `failure`.
+/// `emit` announces it when it is newly stored.
+pub(crate) async fn record_synced_failed_receive(
+    storage: &Arc<dyn Storage>,
+    event_emitter: &EventEmitter,
+    row: &crate::StoredCrossChainSwap,
+    emit: bool,
+) -> Result<(), SdkError> {
+    if !row.is_terminal {
+        return Ok(());
+    }
+    let data = match serde_json::from_str::<OrchestraSwapData>(&row.data) {
+        Ok(data) => data,
+        Err(e) => {
+            warn!(
+                "Skipping synced Orchestra row '{}': failed to parse data: {e}",
+                row.id
+            );
+            return Ok(());
+        }
+    };
+    let Some(failure) = &data.failure else {
+        return Ok(());
+    };
+    let recorded = record_failed_receive(storage, &data, failure).await?;
+    if emit && let Some(payment) = recorded {
+        get_payment_and_emit_event(storage, event_emitter, payment).await;
+    }
+    Ok(())
+}
+
+/// Whether a receive row is a grace window past `expires_at`.
 fn is_past_receive_grace(data: &OrchestraSwapData) -> bool {
     now_secs() >= data.expires_at.saturating_add(RECEIVE_GRACE_SECS)
 }
@@ -2808,7 +4786,12 @@ async fn compute_receive_fee(
 ) -> Option<u128> {
     let amount_in = asset_amount_in?;
     let amount_out = delivered_amount?;
-    let delivered_in_source = if data.token_identifier.is_some() {
+    let delivered_in_source = if data.source_asset.eq_ignore_ascii_case(BTC_ASSET)
+        && data.token_identifier.is_none()
+    {
+        // Bitcoin in and out (a Lightning receive): both sides are sats.
+        amount_out
+    } else if data.token_identifier.is_some() {
         // Token destination (USDB): source and destination are both USD-stable.
         // Rescale destination units to source-asset decimals and subtract.
         super::rescale_decimals(amount_out, data.destination_decimals, data.source_decimals).ok()?
@@ -2941,2406 +4924,9 @@ fn side_to_route_pair(side: &RouteAsset, exact_out_eligible: bool) -> CrossChain
         exact_out_eligible,
         accepted_assets: Vec::new(),
         delivery_methods: Vec::new(),
+        requested_amount: None,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use breez_sdk_common::error::ServiceConnectivityError;
-    use breez_sdk_common::fiat::{FiatCurrency, Rate};
-
-    use flashnet::orchestra::{ModeLimits, RequestAmountLimits, UsdBounds};
-
-    use super::*;
-    use macros::{async_test_all, test_all};
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    #[test_all]
-    fn delivery_method_wire_round_trips_case_insensitively() {
-        for chain in [
-            DeliveryMethod::Spark,
-            DeliveryMethod::Lightning,
-            DeliveryMethod::Bitcoin,
-        ] {
-            assert_eq!(
-                delivery_method_from_wire(delivery_method_to_wire(chain)),
-                Some(chain)
-            );
-        }
-        assert_eq!(
-            delivery_method_from_wire("Lightning"),
-            Some(DeliveryMethod::Lightning)
-        );
-        // A receive route's external source chain is not a delivery method.
-        assert_eq!(delivery_method_from_wire("base"), None);
-    }
-
-    /// A `FiatService` that fails every call. The receive-fee builder uses
-    /// it to exercise the quote-time fallback path.
-    struct FailingFiat;
-
-    #[macros::async_trait]
-    impl FiatService for FailingFiat {
-        async fn fetch_fiat_currencies(
-            &self,
-        ) -> Result<Vec<FiatCurrency>, ServiceConnectivityError> {
-            Err(ServiceConnectivityError::Other("not used".to_string()))
-        }
-        async fn fetch_fiat_rates(&self) -> Result<Vec<Rate>, ServiceConnectivityError> {
-            Err(ServiceConnectivityError::Other("upstream down".to_string()))
-        }
-    }
-
-    #[async_test_all]
-    async fn build_receive_conversion_info_pulls_quote_time_and_live_fields() {
-        let data = OrchestraSwapData {
-            quote_id: "q_xyz".to_string(),
-            order_id: Some("ord_xyz".to_string()),
-            read_token: Some("rt_xyz".to_string()),
-            quote_read_token: None,
-            recipient_address: "sp1rcv".to_string(),
-            spark_invoice: None,
-            source_chain: "ethereum".to_string(),
-            source_asset: "USDC".to_string(),
-            source_chain_id: Some("1".to_string()),
-            source_contract_address: Some("0xUSDC".to_string()),
-            source_decimals: 6,
-            destination_chain: "spark".to_string(),
-            destination_asset: "BTC".to_string(),
-            destination_decimals: 8,
-            token_identifier: None,
-            amount_in: "100".to_string(),             // quote-time
-            expected_amount_out: "50000".to_string(), // quote-time
-            fee_amount: Some("250".to_string()),      // quote-time
-            fee_asset: Some("USDC".to_string()),
-            fee_asset_decimals: Some(6),
-            expires_at: 1_700_000_120,
-        };
-        let order = Order {
-            id: "ord_xyz".to_string(),
-            status: OrderStatus::Completed,
-            kind: Some("order".to_string()),
-            quote_id: Some("q_xyz".to_string()),
-            source_chain: None,
-            source_asset: None,
-            source_address: None,
-            source_tx_hash: Some("0xeth-tx".to_string()),
-            source_tx_vout: None,
-            sweep_tx_hash: None,
-            destination_chain: None,
-            destination_asset: None,
-            destination_address: None,
-            destination_tx_hash: None,
-            deposit_address: None,
-            recipient_address: None,
-            amount_in: None,
-            amount_out: Some("49500".to_string()), // live
-            amount_fiat_usd: None,
-            amount_fiat_currency: None,
-            spot_usd_per_btc: None,
-            fee_bps: None,
-            fee_amount: None,
-            fee_asset: None,
-            rounding_fee_amount: None,
-            slippage_bps: None,
-            flashnet_request_id: None,
-            spark_tx_hash: Some("spark-tx-hash".to_string()),
-            refund_asset: None,
-            refund_amount: None,
-            refund_tx_hash: None,
-            error_code: None,
-            error_message: None,
-            total_fee_bps: None,
-            total_fee_amount: None,
-            created_at: "now".to_string(),
-            updated_at: "now".to_string(),
-            completed_at: None,
-        };
-        let info = build_orchestra_receive_conversion_info(&data, &order, &FailingFiat).await;
-        match info {
-            ConversionInfo::Orchestra {
-                order_id,
-                quote_id,
-                chain,
-                asset,
-                recipient_address,
-                asset_amount_in,
-                estimated_out,
-                delivered_amount,
-                external_tx_hash,
-                status,
-                fee_amount,
-                service_fee_asset,
-                service_fee_asset_decimals,
-                ..
-            } => {
-                assert_eq!(order_id, "ord_xyz");
-                assert_eq!(quote_id, "q_xyz");
-                // chain/asset describe the NON-Spark side (source on receive).
-                assert_eq!(chain, "ethereum");
-                assert_eq!(asset, "USDC");
-                assert_eq!(recipient_address, "sp1rcv");
-                assert_eq!(asset_amount_in, Some(100));
-                assert_eq!(estimated_out, 50_000);
-                assert_eq!(delivered_amount, Some(49_500));
-                // Receive: the external side is the source.
-                assert_eq!(external_tx_hash.as_deref(), Some("0xeth-tx"));
-                assert_eq!(status, ConversionStatus::Completed);
-                // The fiat lookup fails, so the fee falls back to the quote's,
-                // rescaled from the fee asset (6dp) to the source (6dp).
-                assert_eq!(fee_amount, Some(250));
-                assert_eq!(service_fee_asset.as_deref(), Some("USDC"));
-                assert_eq!(service_fee_asset_decimals, Some(6));
-            }
-            _ => panic!("expected Orchestra variant"),
-        }
-    }
-
-    /// USDB destination: `compute_receive_fee` takes the rescale-and-subtract
-    /// branch (no fiat lookup needed since source and destination are both
-    /// USD-stable). Realized fee = `amount_in − rescale(amount_out, dst, src)`.
-    #[async_test_all]
-    async fn build_receive_conversion_info_token_destination_realizes_fee_via_rescale() {
-        let data = OrchestraSwapData {
-            quote_id: "q_usdb".to_string(),
-            order_id: Some("ord_usdb".to_string()),
-            read_token: Some("rt_usdb".to_string()),
-            quote_read_token: None,
-            recipient_address: "sp1rcv".to_string(),
-            spark_invoice: None,
-            source_chain: "arbitrum".to_string(),
-            source_asset: "USDC".to_string(),
-            source_chain_id: Some("42161".to_string()),
-            source_contract_address: Some("0xUSDC".to_string()),
-            source_decimals: 6,
-            destination_chain: "spark".to_string(),
-            destination_asset: "USDB".to_string(),
-            destination_decimals: 6,
-            token_identifier: Some(
-                "btkn1xgrvjwey5ngcagvap2dzzvsy4uk8ua9x69k82dwvt5e7ef9drm9qztux87".to_string(),
-            ),
-            amount_in: "1050000".to_string(),
-            expected_amount_out: "1000000".to_string(),
-            fee_amount: Some("20000".to_string()), // quote-time estimate, superseded on Completed
-            fee_asset: Some("USDC".to_string()),
-            fee_asset_decimals: Some(6),
-            expires_at: 1_700_000_120,
-        };
-        let mut order = Order {
-            id: "ord_usdb".to_string(),
-            status: OrderStatus::Completed,
-            kind: Some("order".to_string()),
-            quote_id: Some("q_usdb".to_string()),
-            source_chain: None,
-            source_asset: None,
-            source_address: None,
-            source_tx_hash: None,
-            source_tx_vout: None,
-            sweep_tx_hash: None,
-            destination_chain: None,
-            destination_asset: None,
-            destination_address: None,
-            destination_tx_hash: None,
-            deposit_address: None,
-            recipient_address: None,
-            amount_in: Some("1050000".to_string()),
-            amount_out: Some("1000000".to_string()),
-            amount_fiat_usd: None,
-            amount_fiat_currency: None,
-            spot_usd_per_btc: None,
-            fee_bps: None,
-            fee_amount: None,
-            fee_asset: None,
-            rounding_fee_amount: None,
-            slippage_bps: None,
-            flashnet_request_id: None,
-            spark_tx_hash: Some("spark-tx-hash".to_string()),
-            refund_asset: None,
-            refund_amount: None,
-            refund_tx_hash: None,
-            error_code: None,
-            error_message: None,
-            total_fee_bps: None,
-            total_fee_amount: None,
-            created_at: "now".to_string(),
-            updated_at: "now".to_string(),
-            completed_at: None,
-        };
-        let info = build_orchestra_receive_conversion_info(&data, &order, &FailingFiat).await;
-        match info {
-            ConversionInfo::Orchestra {
-                fee_amount,
-                service_fee_amount,
-                ..
-            } => {
-                // Realized fee = 1_050_000 - rescale(1_000_000, dst=6, src=6) = 50_000.
-                assert_eq!(fee_amount, Some(50_000));
-                // Quote-time service_fee is preserved separately.
-                assert_eq!(service_fee_amount, Some(20_000));
-            }
-            _ => panic!("expected Orchestra variant"),
-        }
-
-        // If delivered > deposit (shouldn't happen, but guards against
-        // silent negative fees), compute_receive_fee falls back to the
-        // quote-time estimate rather than producing an underflow.
-        order.amount_out = Some("2000000".to_string());
-        let info = build_orchestra_receive_conversion_info(&data, &order, &FailingFiat).await;
-        match info {
-            ConversionInfo::Orchestra { fee_amount, .. } => {
-                assert_eq!(fee_amount, Some(20_000));
-            }
-            _ => panic!("expected Orchestra variant"),
-        }
-    }
-
-    /// Fixed future timestamp pins the conversion so a TZ regression
-    /// surfaces here, not as a UI bug downstream.
-    #[test_all]
-    fn parse_rfc3339_to_unix_seconds_accepts_future_timestamps() {
-        let ts = parse_rfc3339_to_unix_seconds("2099-01-01T00:00:00Z").unwrap();
-        assert_eq!(ts, 4_070_908_800);
-    }
-
-    /// Malformed input surfaces as a descriptive error, not a panic or a
-    /// silent zero.
-    #[test_all]
-    fn parse_rfc3339_to_unix_seconds_rejects_malformed_input() {
-        let err =
-            parse_rfc3339_to_unix_seconds("not-a-date").expect_err("malformed input must fail");
-        match err {
-            SdkError::Generic(msg) => assert!(msg.contains("invalid expires_at"), "{msg}"),
-            other => panic!("expected Generic, got {other:?}"),
-        }
-    }
-
-    fn test_route_asset(chain: &str, chain_id: Option<&str>) -> RouteAsset {
-        RouteAsset {
-            chain: chain.to_string(),
-            asset: "USDC".to_string(),
-            contract_address: Some("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".to_string()),
-            decimals: 6,
-            chain_id: chain_id.map(str::to_string),
-        }
-    }
-
-    #[test_all]
-    fn side_to_pair_passes_through_chain_id() {
-        let side = test_route_asset("base", Some("8453"));
-        let pair = side_to_route_pair(&side, true);
-
-        assert_eq!(pair.provider, CrossChainProvider::Orchestra);
-        assert_eq!(pair.chain, "base");
-        assert_eq!(
-            pair.chain_id,
-            Some("8453".to_string()),
-            "chain_id on the route asset should propagate to the pair"
-        );
-        assert_eq!(pair.asset, "USDC");
-        assert_eq!(
-            pair.contract_address.as_deref(),
-            Some("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48")
-        );
-        assert_eq!(pair.decimals, 6);
-        assert!(pair.exact_out_eligible);
-    }
-
-    #[test_all]
-    fn side_to_pair_preserves_missing_chain_id() {
-        let side = test_route_asset("solana", None);
-        let pair = side_to_route_pair(&side, false);
-
-        assert_eq!(
-            pair.chain_id, None,
-            "chain_id stays None when the route asset doesn't expose one"
-        );
-        assert!(!pair.exact_out_eligible);
-    }
-
-    // ---- dedupe_routes ----
-
-    fn ra(chain: &str, asset: &str, contract: Option<&str>) -> RouteAsset {
-        RouteAsset {
-            chain: chain.to_string(),
-            asset: asset.to_string(),
-            contract_address: contract.map(str::to_string),
-            decimals: 6,
-            chain_id: None,
-        }
-    }
-
-    fn route(source: RouteAsset, destination: RouteAsset) -> Route {
-        Route {
-            source_chain: source.chain.clone(),
-            source_asset: source.asset.clone(),
-            destination_chain: destination.chain.clone(),
-            destination_asset: destination.asset.clone(),
-            exact_out_eligible: false,
-            source,
-            destination,
-        }
-    }
-
-    fn no_limits() -> RouteLimits {
-        RouteLimits {
-            order_notional_usd: None,
-            exact_in: None,
-        }
-    }
-
-    /// Attach empty bounds to routes whose test is about route shape alone.
-    fn unlimited(routes: Vec<Route>) -> Vec<RouteWithLimits> {
-        routes
-            .into_iter()
-            .map(|route| RouteWithLimits {
-                route,
-                limits: no_limits(),
-            })
-            .collect()
-    }
-
-    // ---- to_route_limits / per-asset bounds ----
-
-    /// Shaped after a live `/limits` entry: Orchestra publishes the USD band on
-    /// both the route and the `exactIn` leg, and a base-unit floor only on the
-    /// legs that have one.
-    fn limits(min_amount: Option<&str>, min_usd: &str, max_usd: &str) -> RouteLimits {
-        RouteLimits {
-            order_notional_usd: Some(UsdBounds {
-                min_cents: Some(min_usd.to_string()),
-                max_cents: Some(max_usd.to_string()),
-            }),
-            exact_in: Some(ModeLimits {
-                supported: true,
-                request_amount: Some(RequestAmountLimits {
-                    min_amount_smallest: min_amount.map(str::to_string),
-                    max_amount_smallest: None,
-                    min_usd_cents: Some(min_usd.to_string()),
-                    max_usd_cents: Some(max_usd.to_string()),
-                }),
-            }),
-        }
-    }
-
-    #[test_all]
-    fn to_route_limits_reads_both_denominations() {
-        let parsed = to_route_limits(&limits(Some("1200"), "80", "8980000"))
-            .expect("published bounds should survive");
-        assert_eq!(parsed.min_amount, Some(1200));
-        assert_eq!(parsed.max_amount, None);
-        assert_eq!(parsed.min_usd_cents, Some(80));
-        assert_eq!(parsed.max_usd_cents, Some(8_980_000));
-    }
-
-    #[test_all]
-    fn to_route_limits_falls_back_to_the_route_level_usd_band() {
-        // No `exactIn` leg: the route-level notional band still applies.
-        let mut raw = limits(None, "500", "1200000000");
-        raw.exact_in = None;
-        let parsed = to_route_limits(&raw).expect("route-level band should survive");
-        assert_eq!(parsed.min_usd_cents, Some(500));
-        assert_eq!(parsed.max_usd_cents, Some(1_200_000_000));
-        assert_eq!(parsed.min_amount, None);
-    }
-
-    #[test_all]
-    fn to_route_limits_is_none_when_nothing_is_published() {
-        assert!(to_route_limits(&no_limits()).is_none());
-    }
-
-    #[test_all]
-    fn to_route_limits_drops_unparseable_values() {
-        let mut raw = limits(Some("not-a-number"), "80", "8980000");
-        raw.order_notional_usd = None;
-        let parsed = to_route_limits(&raw).expect("the USD band should still survive");
-        assert_eq!(parsed.min_amount, None, "garbage must not fail discovery");
-        assert_eq!(parsed.min_usd_cents, Some(80));
-    }
-
-    #[test_all]
-    fn dedupe_routes_keeps_bounds_per_spark_asset() {
-        // Live shape: the same external endpoint carries a sats dust floor when
-        // moved as BTC and none when moved as a token.
-        let usdb = "btkn1usdb_contract";
-        let routes = vec![
-            RouteWithLimits {
-                route: route(
-                    ra("spark", "BTC", None),
-                    ra("tron", "USDT", Some("TXYZtronUsdt")),
-                ),
-                limits: limits(Some("1200"), "80", "8980000"),
-            },
-            RouteWithLimits {
-                route: route(
-                    ra("spark", "USDB", Some(usdb)),
-                    ra("tron", "USDT", Some("TXYZtronUsdt")),
-                ),
-                limits: limits(None, "80", "8980000"),
-            },
-        ];
-
-        let pairs = dedupe_routes(&routes, true, None, None);
-
-        assert_eq!(pairs.len(), 1);
-        let pair = &pairs[0];
-        let btc = pair
-            .limits_for(&SparkAsset::Bitcoin)
-            .expect("BTC publishes bounds");
-        assert_eq!(btc.min_amount, Some(1200), "sats dust floor");
-        let token = pair
-            .limits_for(&SparkAsset::Token {
-                token_identifier: usdb.to_string(),
-            })
-            .expect("token publishes bounds");
-        assert_eq!(token.min_amount, None, "token has no dust floor");
-        assert_eq!(token.min_usd_cents, Some(80));
-    }
-
-    #[test_all]
-    fn attach_route_limits_fills_in_the_published_bound() {
-        let pairs = dedupe_routes(
-            &[RouteWithLimits {
-                route: route(
-                    ra("spark", "BTC", None),
-                    ra("tron", "USDT", Some("TXYZtronUsdt")),
-                ),
-                limits: limits(Some("1200"), "80", "8980000"),
-            }],
-            true,
-            None,
-            None,
-        );
-
-        let enriched = attach_route_limits(
-            SdkError::cross_chain_amount_out_of_range(
-                "Amount too small".to_string(),
-                true,
-                None,
-                None,
-            ),
-            &pairs[0],
-            &SparkAsset::Bitcoin,
-        );
-
-        let SdkError::CrossChainAmountOutOfRange {
-            bound_amount,
-            bound_usd_cents,
-            ..
-        } = enriched
-        else {
-            panic!("variant must be preserved");
-        };
-        assert_eq!(bound_amount, Some(1200));
-        assert_eq!(bound_usd_cents, Some(80));
-    }
-
-    #[test_all]
-    fn attach_route_limits_leaves_other_errors_alone() {
-        let pairs = dedupe_routes(
-            &unlimited(vec![route(
-                ra("spark", "BTC", None),
-                ra("tron", "USDT", Some("TXYZtronUsdt")),
-            )]),
-            true,
-            None,
-            None,
-        );
-        let untouched = attach_route_limits(
-            SdkError::NetworkError("boom".to_string()),
-            &pairs[0],
-            &SparkAsset::Bitcoin,
-        );
-        assert!(matches!(untouched, SdkError::NetworkError(_)));
-    }
-
-    #[test_all]
-    fn dedupe_routes_keeps_bounds_on_the_receive_side_too() {
-        // On receive the Spark side is the destination, so the bounds land on
-        // the Spark-side asset even though Orchestra quotes them against the
-        // external source leg.
-        let routes = vec![RouteWithLimits {
-            route: route(
-                ra("arbitrum", "USDC", Some("0xUSDC")),
-                ra("spark", "USDB", Some("btkn1usdb")),
-            ),
-            limits: limits(None, "80", "8980000"),
-        }];
-
-        let pairs = dedupe_routes(&routes, false, None, None);
-
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(
-            pairs[0].chain, "arbitrum",
-            "the pair names the external side"
-        );
-        let bounds = pairs[0]
-            .limits_for(&SparkAsset::Token {
-                token_identifier: "btkn1usdb".to_string(),
-            })
-            .expect("bounds keyed by the Spark-side asset");
-        assert_eq!(bounds.min_usd_cents, Some(80));
-    }
-
-    #[test_all]
-    fn dedupe_routes_accumulates_source_variants() {
-        // Same external endpoint (tron/USDT) fronted by two Spark sources
-        // (BTC and a USDB token). Caller should see one pair with both
-        // variants in `accepted_assets`.
-        let usdb_contract = "btkn1usdb_contract";
-        let routes = vec![
-            route(
-                ra("spark", "BTC", None),
-                ra("tron", "USDT", Some("TXYZtronUsdt")),
-            ),
-            route(
-                ra("spark", "USDB", Some(usdb_contract)),
-                ra("tron", "USDT", Some("TXYZtronUsdt")),
-            ),
-        ];
-
-        let pairs = dedupe_routes(&unlimited(routes), true, None, None);
-
-        assert_eq!(
-            pairs.len(),
-            1,
-            "same external endpoint must dedup to one pair"
-        );
-        let p = &pairs[0];
-        assert_eq!(p.chain, "tron");
-        assert_eq!(p.asset, "USDT");
-        assert!(p.accepts_asset(&SparkAsset::Bitcoin));
-        assert!(p.accepts_asset(&SparkAsset::Token {
-            token_identifier: usdb_contract.to_string(),
-        }));
-        // A Spark-sourced send reports Spark as the delivery method.
-        assert_eq!(p.delivery_methods, vec![DeliveryMethod::Spark]);
-    }
-
-    #[test_all]
-    fn dedupe_routes_accumulates_buy_source_chains() {
-        // One buy destination (base/USDC) reachable from both a Lightning and a
-        // Bitcoin source dedups to a single pair listing both delivery methods.
-        let routes = vec![
-            route(
-                ra("lightning", "BTC", None),
-                ra("base", "USDC", Some("0xUSDC")),
-            ),
-            route(
-                ra("bitcoin", "BTC", None),
-                ra("base", "USDC", Some("0xUSDC")),
-            ),
-        ];
-
-        let pairs = dedupe_routes(&unlimited(routes), true, None, None);
-
-        assert_eq!(pairs.len(), 1);
-        let p = &pairs[0];
-        assert!(p.delivery_methods.contains(&DeliveryMethod::Lightning));
-        assert!(p.delivery_methods.contains(&DeliveryMethod::Bitcoin));
-        assert_eq!(p.delivery_methods.len(), 2);
-    }
-
-    #[test_all]
-    fn dedupe_routes_receive_delivery_method_is_spark() {
-        // Receiving into Spark reports Spark as the delivery method, not the
-        // external source chain.
-        let routes = vec![route(
-            ra("base", "USDC", Some("0xUSDC")),
-            ra("spark", "BTC", None),
-        )];
-
-        let pairs = dedupe_routes(&unlimited(routes), false, None, None);
-
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].delivery_methods, vec![DeliveryMethod::Spark]);
-    }
-
-    #[test_all]
-    fn dedupe_routes_receive_delivery_method_is_lightning() {
-        let routes = vec![route(
-            ra("solana", "USDT", Some("Es9vMFrz")),
-            ra("lightning", "BTC", None),
-        )];
-
-        let pairs = dedupe_routes(&unlimited(routes), false, None, None);
-
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].delivery_methods, vec![DeliveryMethod::Lightning]);
-        assert!(pairs[0].accepts_asset(&SparkAsset::Bitcoin));
-    }
-
-    #[test_all]
-    fn dedupe_routes_drops_local_rail_external_side() {
-        let routes = vec![
-            route(
-                ra("spark", "USDB", Some("btkn1usdb")),
-                ra("lightning", "BTC", None),
-            ),
-            route(ra("bitcoin", "BTC", None), ra("lightning", "BTC", None)),
-            route(
-                ra("base", "USDC", Some("0xUSDC")),
-                ra("lightning", "BTC", None),
-            ),
-        ];
-
-        let pairs = dedupe_routes(&unlimited(routes), false, None, None);
-
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].chain, "base");
-    }
-
-    #[test_all]
-    fn dedupe_routes_separates_different_endpoints() {
-        let routes = vec![
-            route(ra("spark", "BTC", None), ra("tron", "USDT", Some("TXYZ1"))),
-            route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xABC"))),
-        ];
-
-        let pairs = dedupe_routes(&unlimited(routes), true, None, None);
-
-        assert_eq!(pairs.len(), 2);
-        // Insertion order preserved.
-        assert_eq!(pairs[0].chain, "tron");
-        assert_eq!(pairs[0].asset, "USDT");
-        assert_eq!(pairs[1].chain, "base");
-        assert_eq!(pairs[1].asset, "USDC");
-    }
-
-    #[test_all]
-    fn dedupe_routes_applies_contract_filter() {
-        let routes = vec![
-            route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xAAA"))),
-            route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xBBB"))),
-        ];
-
-        let pairs = dedupe_routes(&unlimited(routes), true, None, Some("0xBBB"));
-
-        assert_eq!(pairs.len(), 1, "contract filter narrows the result set");
-        assert_eq!(pairs[0].contract_address.as_deref(), Some("0xBBB"));
-    }
-
-    #[test_all]
-    fn dedupe_routes_receive_swaps_spark_side() {
-        // For receives, the non-Spark side is the *source* and the Spark
-        // side is the *destination*. The same dedup logic should group
-        // by the source side.
-        let routes = vec![
-            route(ra("base", "USDC", Some("0xABC")), ra("spark", "BTC", None)),
-            route(
-                ra("base", "USDC", Some("0xABC")),
-                ra("spark", "USDB", Some("btkn1usdb")),
-            ),
-        ];
-
-        let pairs = dedupe_routes(&unlimited(routes), false, None, None);
-
-        assert_eq!(pairs.len(), 1, "receive dedup groups by source side");
-        assert_eq!(pairs[0].chain, "base");
-        assert!(pairs[0].accepts_asset(&SparkAsset::Bitcoin));
-        assert!(pairs[0].accepts_asset(&SparkAsset::Token {
-            token_identifier: "btkn1usdb".to_string(),
-        }));
-    }
-
-    // ---- route_passes_filters ----
-
-    #[test_all]
-    fn route_passes_filters_accepts_when_both_filters_none() {
-        let r = route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xAAA")));
-        assert!(route_passes_filters(&r, true, None, None));
-    }
-
-    #[test_all]
-    fn route_passes_filters_contract_filter_rejects_mismatch() {
-        let r = route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xAAA")));
-        assert!(!route_passes_filters(&r, true, None, Some("0xBBB")));
-        assert!(route_passes_filters(&r, true, None, Some("0xAAA")));
-    }
-
-    #[test_all]
-    fn route_passes_filters_family_filter_evm_matches_via_contract_address() {
-        // EVM family matches when the contract_address parses as EVM hex.
-        let r = route(
-            ra("spark", "BTC", None),
-            ra(
-                "arbitrum",
-                "USDT",
-                Some("0x1234567890123456789012345678901234567890"),
-            ),
-        );
-        assert!(route_passes_filters(
-            &r,
-            true,
-            Some(CrossChainAddressFamily::Evm),
-            None
-        ));
-    }
-
-    #[test_all]
-    fn route_passes_filters_family_filter_rejects_wrong_family() {
-        // Tron chain shouldn't match Solana family.
-        let r = route(
-            ra("spark", "BTC", None),
-            ra("tron", "USDT", Some("TXYZtronUsdt")),
-        );
-        assert!(!route_passes_filters(
-            &r,
-            true,
-            Some(CrossChainAddressFamily::Solana),
-            None
-        ));
-    }
-
-    #[test_all]
-    fn route_passes_filters_rejects_same_chain_route() {
-        // Orchestra advertises on-Spark AMM swaps (spark→spark) alongside
-        // cross-chain bridges; those must not appear in the receive list.
-        let r = route(
-            ra(
-                "spark",
-                "USDB",
-                Some("btkn1xgrvjwey5ngcagvap2dzzvsy4uk8ua9x69k82dwvt5e7ef9drm9qztux87"),
-            ),
-            ra("spark", "BTC", None),
-        );
-        assert!(!route_passes_filters(&r, false, None, None));
-        assert!(!route_passes_filters(&r, true, None, None));
-    }
-
-    #[test_all]
-    fn route_passes_filters_both_filters_must_match() {
-        let r = route(
-            ra("spark", "BTC", None),
-            ra(
-                "arbitrum",
-                "USDT",
-                Some("0x1234567890123456789012345678901234567890"),
-            ),
-        );
-        // Family matches but contract doesn't → reject.
-        assert!(!route_passes_filters(
-            &r,
-            true,
-            Some(CrossChainAddressFamily::Evm),
-            Some("0xdeadbeef")
-        ));
-        // Both match → accept.
-        assert!(route_passes_filters(
-            &r,
-            true,
-            Some(CrossChainAddressFamily::Evm),
-            Some("0x1234567890123456789012345678901234567890")
-        ));
-    }
-
-    // ---- with_orchestra_info ----
-
-    fn dummy_payment(method: crate::PaymentMethod, details: PaymentDetails) -> crate::Payment {
-        crate::Payment {
-            id: "p1".to_string(),
-            payment_type: crate::PaymentType::Send,
-            status: crate::PaymentStatus::Completed,
-            amount: 1_000,
-            fees: 0,
-            timestamp: 100,
-            method,
-            details: Some(details),
-            conversion_details: None,
-        }
-    }
-
-    #[test_all]
-    fn with_orchestra_info_injects_into_spark_details_and_preserves_status() {
-        let original_details = PaymentDetails::Spark {
-            invoice_details: None,
-            htlc_details: None,
-            conversion_info: None,
-        };
-        let payment = dummy_payment(crate::PaymentMethod::Spark, original_details);
-        let info = orchestra_info("ord1", "q1");
-
-        let out = payment_with_conversion_info(payment, Some(info));
-
-        // Status reflects the local Spark transfer (already settled by the
-        // time we reach the fallback); cross-chain pending lives in
-        // conversion_info.status.
-        assert_eq!(out.status, crate::PaymentStatus::Completed);
-        assert!(matches!(
-            out.details,
-            Some(PaymentDetails::Spark {
-                conversion_info: Some(ConversionInfo::Orchestra { .. }),
-                ..
-            })
-        ));
-    }
-
-    #[test_all]
-    fn with_orchestra_info_preserves_spark_invoice_and_htlc_details() {
-        // Defensive: invoice_details / htlc_details on Spark payments must
-        // not be wiped by the override.
-        let original_details = PaymentDetails::Spark {
-            invoice_details: Some(crate::SparkInvoicePaymentDetails {
-                description: Some("preserved".to_string()),
-                invoice: "inv".to_string(),
-            }),
-            htlc_details: None,
-            conversion_info: None,
-        };
-        let payment = dummy_payment(crate::PaymentMethod::Spark, original_details);
-
-        let out = payment_with_conversion_info(payment, None);
-
-        if let Some(PaymentDetails::Spark {
-            invoice_details, ..
-        }) = out.details
-        {
-            assert_eq!(
-                invoice_details.and_then(|d| d.description).as_deref(),
-                Some("preserved")
-            );
-        } else {
-            panic!("expected Spark details");
-        }
-    }
-
-    #[test_all]
-    fn with_orchestra_info_injects_into_token_details_and_preserves_metadata() {
-        let original_details = PaymentDetails::Token {
-            metadata: crate::TokenMetadata {
-                identifier: "btkn1usdb".to_string(),
-                issuer_public_key: "issuer".to_string(),
-                name: "Bitcoin USD".to_string(),
-                ticker: "USDB".to_string(),
-                decimals: 6,
-                max_supply: 0,
-                is_freezable: true,
-            },
-            tx_hash: "hash".to_string(),
-            tx_type: crate::TokenTransactionType::Transfer,
-            invoice_details: None,
-            conversion_info: None,
-        };
-        let payment = dummy_payment(crate::PaymentMethod::Token, original_details);
-        let info = orchestra_info("ord1", "q1");
-
-        let out = payment_with_conversion_info(payment, Some(info));
-
-        // Top-level status reflects the local Token transfer.
-        assert_eq!(out.status, crate::PaymentStatus::Completed);
-        if let Some(PaymentDetails::Token {
-            metadata,
-            conversion_info,
-            ..
-        }) = out.details
-        {
-            // Real metadata fetched via the shared helper is preserved.
-            assert_eq!(metadata.ticker, "USDB");
-            assert_eq!(metadata.decimals, 6);
-            assert!(matches!(
-                conversion_info,
-                Some(ConversionInfo::Orchestra { .. })
-            ));
-        } else {
-            panic!("expected Token details");
-        }
-    }
-
-    // ---- apply_terminal_status ----
-
-    #[test_all]
-    fn a_spark_deposit_is_named_by_the_payment_id() {
-        let payment = dummy_payment(
-            crate::PaymentMethod::Spark,
-            PaymentDetails::Spark {
-                invoice_details: None,
-                htlc_details: None,
-                conversion_info: None,
-            },
-        );
-        assert_eq!(
-            deposit_submit_identity(&payment),
-            Some(("p1".to_string(), true))
-        );
-    }
-
-    #[test_all]
-    fn a_token_deposit_is_named_by_its_transaction_hash() {
-        // Not the payment id, which carries the output index: the server keyed
-        // the deposit on the hash alone.
-        let mut payment = dummy_payment(
-            crate::PaymentMethod::Token,
-            PaymentDetails::Token {
-                metadata: crate::TokenMetadata {
-                    identifier: "token123".to_string(),
-                    issuer_public_key: "02abcdef".to_string(),
-                    name: "Test Token".to_string(),
-                    ticker: "TTK".to_string(),
-                    decimals: 6,
-                    max_supply: 0,
-                    is_freezable: false,
-                },
-                tx_hash: "abc123".to_string(),
-                tx_type: crate::TokenTransactionType::Transfer,
-                invoice_details: None,
-                conversion_info: None,
-            },
-        );
-        payment.id = "abc123:0".to_string();
-        assert_eq!(
-            deposit_submit_identity(&payment),
-            Some(("abc123".to_string(), false))
-        );
-    }
-
-    #[test_all]
-    fn a_recovered_order_replaces_the_empty_one() {
-        let info = orchestra_info("", "q1");
-        let updated =
-            with_submitted_order(&info, "ord9".to_string(), Some("rt_new".to_string())).unwrap();
-        let ConversionInfo::Orchestra {
-            order_id,
-            read_token,
-            quote_id,
-            estimated_out,
-            status,
-            ..
-        } = updated
-        else {
-            panic!("not an Orchestra conversion");
-        };
-        assert_eq!(order_id, "ord9");
-        assert_eq!(read_token.as_deref(), Some("rt_new"));
-        // Everything else is carried, not rebuilt.
-        assert_eq!(quote_id, "q1");
-        assert_eq!(estimated_out, 1_000_000);
-        assert_eq!(status, ConversionStatus::Pending);
-    }
-
-    #[test_all]
-    fn a_recovered_order_survives_the_terminal_update() {
-        // The terminal update rebuilds the conversion from what it is handed,
-        // so handing it the pre-submit one writes the empty order id back over
-        // the recovered one.
-        let info = orchestra_info("", "q1");
-        let recovered =
-            with_submitted_order(&info, "ord9".to_string(), Some("rt".to_string())).unwrap();
-        let resp = status_response(OrderStatus::Completed, Some("969311"));
-
-        let metadata = apply_terminal_status(&recovered, &resp).expect("terminal");
-        let Some(ConversionInfo::Orchestra {
-            order_id,
-            read_token,
-            delivered_amount,
-            status,
-            ..
-        }) = metadata.conversion_info
-        else {
-            panic!("not an Orchestra conversion");
-        };
-        assert_eq!(order_id, "ord9");
-        assert_eq!(read_token.as_deref(), Some("rt"));
-        assert_eq!(delivered_amount, Some(969_311));
-        assert_eq!(status, ConversionStatus::Completed);
-    }
-
-    #[test_all]
-    fn a_stale_credential_is_dropped_but_the_order_kept() {
-        // Only the token lapses across an expiry, and a fresh one is minted
-        // against the same order.
-        let mut info = orchestra_info("ord9", "q1");
-        if let ConversionInfo::Orchestra { read_token, .. } = &mut info {
-            *read_token = Some("expired".to_string());
-        }
-
-        let updated = without_read_token(&info).unwrap();
-        let ConversionInfo::Orchestra {
-            order_id,
-            read_token,
-            ..
-        } = updated
-        else {
-            panic!("not an Orchestra conversion");
-        };
-        assert_eq!(order_id, "ord9");
-        assert!(read_token.is_none());
-    }
-
-    #[test_all]
-    fn only_a_rejected_token_drops_the_token() {
-        // A transport failure or a 5xx says nothing about the token, and
-        // discarding it there would resubmit on every unrelated blip.
-        assert!(is_invalid_read_token(&FlashnetError::Network {
-            reason: "Read-token is malformed, expired, or not bound to this order and key."
-                .to_string(),
-            code: Some(403),
-        }));
-        for code in [400, 401, 404, 429, 500, 503] {
-            assert!(
-                !is_invalid_read_token(&FlashnetError::Network {
-                    reason: "no".to_string(),
-                    code: Some(code),
-                }),
-                "{code} should not drop the token"
-            );
-        }
-        assert!(!is_invalid_read_token(&FlashnetError::Generic(
-            "boom".to_string()
-        )));
-    }
-
-    /// `/v1/orchestration/quote` for a $50 spark/USDB send to external USDC,
-    /// with the fee fields the SDK reads.
-    fn usdb_send_quote(
-        rounding: &str,
-        total: &str,
-        fee_asset_details: Option<serde_json::Value>,
-    ) -> QuoteResponse {
-        let mut json = serde_json::json!({
-            "quoteId": "q_1", "depositAddress": "spark1dep", "amountIn": "50000000",
-            "estimatedOut": "49850000", "feeAmount": "50000", "appFeeAmount": "49950",
-            "roundingFeeAmount": rounding, "totalFeeAmount": total, "feeAsset": "USDC",
-            "feeBps": 10, "route": ["USDB", "USDC"], "expiresAt": "2026-09-23T07:08:28.560Z",
-        });
-        if let Some(details) = fee_asset_details {
-            json["feeAssetDetails"] = details;
-        }
-        serde_json::from_value(json).unwrap()
-    }
-
-    fn solana_usdc_details() -> serde_json::Value {
-        serde_json::json!({
-            "chain": "solana", "asset": "USDC", "decimals": 6,
-            "contractAddress": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-            "chainId": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-        })
-    }
-
-    #[test_all]
-    fn fee_denomination_maps_btc_to_sats() {
-        let mut quote = usdb_send_quote("0", "57", None);
-        quote.fee_asset = "BTC".to_string();
-        assert_eq!(fee_denomination(&quote), (None, None));
-    }
-
-    #[test_all]
-    fn fee_denomination_reads_decimals_from_fee_asset_details() {
-        let quote = usdb_send_quote("5930", "105880", Some(solana_usdc_details()));
-        assert_eq!(
-            fee_denomination(&quote),
-            (Some("USDC".to_string()), Some(6))
-        );
-        let quote = usdb_send_quote("5930", "105880", None);
-        assert_eq!(fee_denomination(&quote), (Some("USDC".to_string()), None));
-    }
-
-    #[test_all]
-    fn service_fee_rescales_rounding_reported_in_bsc_units() {
-        // Live BSC quote: 50000 + 5119000000000000 + 49950. The rounding fee is
-        // 0.005119 USDC at the destination's 18dp.
-        let quote = usdb_send_quote(
-            "5119000000000000",
-            "5119000000099950",
-            Some(solana_usdc_details()),
-        );
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 18).unwrap(), 105_069);
-    }
-
-    #[test_all]
-    fn service_fee_rescales_rounding_reported_in_hypercore_units() {
-        // Live HyperCore quote: 50000 + 882300 + 49950, rounding at 8dp.
-        let quote = usdb_send_quote("882300", "982250", Some(solana_usdc_details()));
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 8).unwrap(), 108_773);
-    }
-
-    #[test_all]
-    fn service_fee_keeps_total_when_rounding_is_already_in_fee_units() {
-        // A 6dp destination, and a BSC quote once the rounding fee is in
-        // `feeAsset` units: both already sum correctly.
-        let details = Some(solana_usdc_details());
-        let quote = usdb_send_quote("5930", "316577", details.clone());
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 6).unwrap(), 316_577);
-        let quote = usdb_send_quote("5034", "104984", details);
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 18).unwrap(), 104_984);
-    }
-
-    #[test_all]
-    fn service_fee_keeps_a_corrected_total_with_raw_rounding() {
-        // Upstream fixes `totalFeeAmount` but keeps `roundingFeeAmount` in
-        // destination units: the total no longer contains the raw value.
-        let details = Some(solana_usdc_details());
-        let quote = usdb_send_quote("882300", "108773", details.clone());
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 8).unwrap(), 108_773);
-        let quote = usdb_send_quote("5119000000000000", "105069", details);
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 18).unwrap(), 105_069);
-    }
-
-    #[test_all]
-    fn service_fee_rescales_rounding_alongside_other_components() {
-        let mut quote = usdb_send_quote(
-            "5119000000000000",
-            "5119000000360597",
-            Some(solana_usdc_details()),
-        );
-        quote.network_cost_amount = Some("260647".to_string());
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 18).unwrap(), 365_716);
-    }
-
-    #[test_all]
-    fn service_fee_keeps_total_with_an_unknown_component() {
-        // The components don't add up to the total, so the raw rounding may
-        // not be in it.
-        let quote = usdb_send_quote(
-            "5119000000000000",
-            "5119000000360597",
-            Some(solana_usdc_details()),
-        );
-        assert_eq!(
-            service_fee_from_quote(&quote, "USDC", 18).unwrap(),
-            5_119_000_000_360_597
-        );
-    }
-
-    #[test_all]
-    fn service_fee_keeps_total_for_a_btc_destination() {
-        // Sats are not cents, so a BTC destination's rounding isn't rescaled
-        // at par even when it looks like the bug.
-        let quote = usdb_send_quote("882300", "982250", Some(solana_usdc_details()));
-        assert_eq!(service_fee_from_quote(&quote, "BTC", 8).unwrap(), 982_250);
-    }
-
-    #[test_all]
-    fn service_fee_keeps_total_on_an_unparseable_component() {
-        let details = Some(solana_usdc_details());
-        let quote = usdb_send_quote("0.0", "982250", details.clone());
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 8).unwrap(), 982_250);
-        let mut quote = usdb_send_quote("882300", "982250", details);
-        quote.network_cost_amount = Some(String::new());
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 8).unwrap(), 982_250);
-    }
-
-    #[test_all]
-    fn service_fee_keeps_total_without_fee_decimals_or_for_sats() {
-        let quote = usdb_send_quote("5119000000000000", "5119000000099950", None);
-        assert_eq!(
-            service_fee_from_quote(&quote, "USDC", 18).unwrap(),
-            5_119_000_000_099_950
-        );
-
-        let mut quote = usdb_send_quote("0", "57", Some(solana_usdc_details()));
-        quote.fee_asset = "BTC".to_string();
-        assert_eq!(service_fee_from_quote(&quote, "USDC", 18).unwrap(), 57);
-    }
-
-    fn receive_estimate(fee_asset_details: Option<serde_json::Value>) -> EstimateResponse {
-        let mut json = serde_json::json!({
-            "estimatedOut": "57525", "feeAmount": "49855", "feeBps": 10,
-            "totalFeeAmount": "49855", "feeAsset": "USDC", "route": ["USDC", "USDB", "BTC"],
-        });
-        if let Some(details) = fee_asset_details {
-            json["feeAssetDetails"] = details;
-        }
-        serde_json::from_value(json).unwrap()
-    }
-
-    #[test_all]
-    fn base_fee_pad_rescales_to_source_decimals() {
-        // bsc/USDC deposits are 18dp, the fee is USDC on Solana at 6dp.
-        let estimate = receive_estimate(Some(solana_usdc_details()));
-        assert_eq!(
-            base_fee_pad(&estimate, "USDC", 18).unwrap(),
-            49_855_000_000_000_000
-        );
-        assert_eq!(base_fee_pad(&estimate, "USDC", 6).unwrap(), 49_855);
-    }
-
-    #[test_all]
-    fn base_fee_pad_without_details_or_in_another_asset() {
-        let estimate = receive_estimate(None);
-        assert_eq!(base_fee_pad(&estimate, "USDC", 18).unwrap(), 49_855);
-        assert_eq!(base_fee_pad(&estimate, "USDT", 18).unwrap(), 0);
-    }
-
-    fn completed_receive_order() -> Order {
-        serde_json::from_value(serde_json::json!({
-            "id": "ord_bsc", "status": "completed", "sparkTxHash": "spark-tx-hash",
-            "createdAt": "now", "updatedAt": "now",
-        }))
-        .unwrap()
-    }
-
-    fn bsc_receive_data() -> OrchestraSwapData {
-        OrchestraSwapData {
-            source_chain: "bsc".to_string(),
-            source_asset: "USDT".to_string(),
-            source_chain_id: Some("56".to_string()),
-            source_contract_address: Some("0x55d398326f99059ff775485246999027b3197955".to_string()),
-            source_decimals: 18,
-            amount_in: "50000000000000000000".to_string(),
-            fee_amount: Some("49855".to_string()),
-            ..receive_swap_data()
-        }
-    }
-
-    #[async_test_all]
-    async fn receive_conversion_info_labels_fee_with_the_fee_asset() {
-        // The order has no `amountOut`, so the realized fee cannot be computed
-        // and the quote fee (USDC at 6dp) is rescaled to the 18dp source.
-        let info = build_orchestra_receive_conversion_info(
-            &bsc_receive_data(),
-            &completed_receive_order(),
-            &FailingFiat,
-        )
-        .await;
-        let ConversionInfo::Orchestra {
-            asset,
-            asset_decimals,
-            fee_amount,
-            service_fee_amount,
-            service_fee_asset,
-            service_fee_asset_decimals,
-            ..
-        } = info
-        else {
-            panic!("expected Orchestra variant");
-        };
-        assert_eq!(asset, "USDT");
-        assert_eq!(asset_decimals, 18);
-        assert_eq!(fee_amount, Some(49_855_000_000_000_000));
-        assert_eq!(service_fee_amount, Some(49_855));
-        assert_eq!(service_fee_asset.as_deref(), Some("USDC"));
-        assert_eq!(service_fee_asset_decimals, Some(6));
-    }
-
-    #[async_test_all]
-    async fn receive_conversion_info_for_a_row_without_the_fee_asset() {
-        let data = OrchestraSwapData {
-            fee_asset: None,
-            fee_asset_decimals: None,
-            ..bsc_receive_data()
-        };
-        let info = build_orchestra_receive_conversion_info(
-            &data,
-            &completed_receive_order(),
-            &FailingFiat,
-        )
-        .await;
-        let ConversionInfo::Orchestra {
-            fee_amount,
-            service_fee_asset,
-            service_fee_asset_decimals,
-            ..
-        } = info
-        else {
-            panic!("expected Orchestra variant");
-        };
-        // The fee's units are unknown, so it isn't reported in source units.
-        assert_eq!(fee_amount, None);
-        assert_eq!(service_fee_asset.as_deref(), Some("USDT"));
-        assert_eq!(service_fee_asset_decimals, None);
-    }
-
-    fn receive_swap_data() -> OrchestraSwapData {
-        OrchestraSwapData {
-            quote_id: "q_xyz".to_string(),
-            order_id: None,
-            read_token: None,
-            quote_read_token: None,
-            recipient_address: "sp1rcv".to_string(),
-            spark_invoice: None,
-            source_chain: "ethereum".to_string(),
-            source_asset: "USDC".to_string(),
-            source_chain_id: Some("1".to_string()),
-            source_contract_address: Some("0xUSDC".to_string()),
-            source_decimals: 6,
-            destination_chain: "spark".to_string(),
-            destination_asset: "BTC".to_string(),
-            destination_decimals: 8,
-            token_identifier: None,
-            amount_in: "100".to_string(),
-            expected_amount_out: "50000".to_string(),
-            fee_amount: Some("250".to_string()),
-            fee_asset: Some("USDC".to_string()),
-            fee_asset_decimals: Some(6),
-            expires_at: 1_700_000_120,
-        }
-    }
-
-    fn stored_receive_row(data: &OrchestraSwapData) -> crate::StoredCrossChainSwap {
-        crate::StoredCrossChainSwap {
-            provider: super::storage_adapter::PROVIDER_TAG_ORCHESTRA.to_string(),
-            id: data.quote_id.clone(),
-            is_terminal: false,
-            updated_at: 0,
-            data: serde_json::to_string(data).unwrap(),
-            secrets: String::new(),
-        }
-    }
-
-    #[test_all]
-    fn a_rate_limit_is_not_read_as_a_missing_deposit() {
-        // The probe treats 4xx as "the deposit isn't there yet", but a 429 is
-        // the provider throttling us and deserves a louder log.
-        for code in [400, 404] {
-            assert!(
-                is_expected_no_deposit_error(&FlashnetError::Network {
-                    reason: "invalid_tx_hash".to_string(),
-                    code: Some(code),
-                }),
-                "{code} should read as no deposit yet"
-            );
-        }
-        assert!(is_expected_no_deposit_error(
-            &FlashnetError::InvalidRequest {
-                reason: "No deposit found".to_string(),
-                code: 400,
-            }
-        ));
-        // A rejected key or read token is not a quote waiting on its deposit,
-        // and must not log at debug as one.
-        for code in [401, 403, 429, 500, 503] {
-            assert!(
-                !is_expected_no_deposit_error(&FlashnetError::Network {
-                    reason: "throttled".to_string(),
-                    code: Some(code),
-                }),
-                "{code} should surface as a provider issue"
-            );
-        }
-    }
-
-    #[test_all]
-    fn an_expired_quote_is_probed_on_the_slower_clock() {
-        // A live quote never reaches the backoff: it is probed every tick.
-        let mut data = receive_swap_data();
-        data.expires_at = u64::MAX;
-        assert!(!is_past_quote_expiry(&data));
-
-        data.expires_at = 1_000;
-        assert!(is_past_quote_expiry(&data));
-
-        // A quote the clock has never seen is due at once: a restart drops the
-        // clock, and one probe per row is the price of not persisting it.
-        assert!(is_probe_due_at(None, 1_000));
-
-        // Otherwise, only once the window since the last probe has elapsed.
-        assert!(!is_probe_due_at(
-            Some(1_000),
-            1_000 + RECEIVE_EXPIRED_PROBE_SECS - 1
-        ));
-        assert!(is_probe_due_at(
-            Some(1_000),
-            1_000 + RECEIVE_EXPIRED_PROBE_SECS
-        ));
-    }
-
-    #[test_all]
-    fn a_pass_visits_live_then_least_recently_checked_rows() {
-        let now = 10_000;
-        let row = |quote_id: &str, expires_at: u64| {
-            let mut data = receive_swap_data();
-            data.quote_id = quote_id.to_string();
-            data.expires_at = expires_at;
-            data
-        };
-        let rows = [
-            row("q_checked_long_ago", 1_000),
-            row("q_checked_recently", 2_000),
-            row("q_live", now + 60),
-            row("q_unchecked_old", 3_000),
-            row("q_unchecked_new", 4_000),
-        ];
-        let mut probe_clock = HashMap::new();
-        probe_clock.insert("q_checked_long_ago".to_string(), 5_000);
-        probe_clock.insert("q_checked_recently".to_string(), 9_000);
-        probe_clock.insert("q_live".to_string(), 9_990);
-
-        let mut ordered: Vec<_> = rows.iter().collect();
-        ordered.sort_by_key(|data| receive_poll_priority(data, &probe_clock, now));
-        let ids: Vec<_> = ordered.iter().map(|d| d.quote_id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "q_live",
-                "q_unchecked_new",
-                "q_unchecked_old",
-                "q_checked_long_ago",
-                "q_checked_recently",
-            ]
-        );
-    }
-
-    #[test_all]
-    fn only_order_not_found_reads_as_a_quote_without_a_deposit() {
-        let err = |reason: &str, code| FlashnetError::Network {
-            reason: reason.to_string(),
-            code: Some(code),
-        };
-        assert!(is_quote_not_ordered_error(&err("Order not found", 404)));
-        assert!(is_quote_not_ordered_error(&FlashnetError::InvalidRequest {
-            reason: "Order not found".to_string(),
-            code: 404,
-        }));
-        // A 404 for anything else is a misrouted request, not a missing deposit.
-        assert!(!is_quote_not_ordered_error(&err("Not Found", 404)));
-        assert!(!is_quote_not_ordered_error(&err("Order not found", 400)));
-    }
-
-    #[test_all]
-    fn only_a_429_reads_as_throttling() {
-        assert!(is_rate_limited(&FlashnetError::Network {
-            reason: "Too many requests from this client".to_string(),
-            code: Some(429),
-        }));
-        for code in [400, 403, 500] {
-            assert!(!is_rate_limited(&FlashnetError::Network {
-                reason: "other".to_string(),
-                code: Some(code),
-            }));
-        }
-    }
-
-    #[test_all]
-    fn a_probe_clock_entry_dies_with_its_row() {
-        let mut probe_clock = HashMap::new();
-        record_probe(&mut probe_clock, "q_live");
-        record_probe(&mut probe_clock, "q_gone");
-
-        let mut live = receive_swap_data();
-        live.quote_id = "q_live".to_string();
-        let active = vec![(stored_receive_row(&live), live)];
-        prune_probe_clock(&mut probe_clock, &active);
-
-        assert!(!is_probe_due(&probe_clock, "q_live"));
-        // The row is gone, so its entry no longer holds off a probe.
-        assert!(is_probe_due(&probe_clock, "q_gone"));
-    }
-
-    #[test_all]
-    fn a_failed_payment_leaves_the_pending_set() {
-        // The pending filter reads the conversion's status, not the payment's,
-        // so only a terminal conversion takes the row out of the set.
-        let info = orchestra_info("", "q1");
-        let updated = with_status(&info, ConversionStatus::Failed).unwrap();
-        assert_eq!(*updated.status(), ConversionStatus::Failed);
-
-        let amm = ConversionInfo::Amm {
-            degradation: None,
-            pool_id: "pool".to_string(),
-            conversion_id: "conv".to_string(),
-            status: ConversionStatus::Pending,
-            fee: None,
-            purpose: None,
-            amount_adjustment: None,
-        };
-        assert!(with_status(&amm, ConversionStatus::Failed).is_none());
-    }
-
-    #[test_all]
-    fn a_row_marked_refundable_stops_being_so_once_recovered() {
-        // Rows stranded before this path existed are the ones it is for, and
-        // they carry RefundNeeded. Once the order is recovered they are in
-        // flight, and the deposit was never refundable by the client anyway.
-        let mut info = orchestra_info("", "q1");
-        if let ConversionInfo::Orchestra { status, .. } = &mut info {
-            *status = ConversionStatus::RefundNeeded;
-        }
-
-        let updated =
-            with_submitted_order(&info, "ord9".to_string(), Some("rt".to_string())).unwrap();
-        let ConversionInfo::Orchestra {
-            status, order_id, ..
-        } = updated
-        else {
-            panic!("not an Orchestra conversion");
-        };
-        assert_eq!(status, ConversionStatus::Pending);
-        assert_eq!(order_id, "ord9");
-    }
-
-    #[test_all]
-    fn a_submit_without_a_read_token_clears_the_stale_one() {
-        // The field is the credential for reading the order, so carrying an old
-        // value forward would authorise nothing and hide that.
-        let info = orchestra_info("", "q1");
-        let updated = with_submitted_order(&info, "ord9".to_string(), None).unwrap();
-        let ConversionInfo::Orchestra { read_token, .. } = updated else {
-            panic!("not an Orchestra conversion");
-        };
-        assert!(read_token.is_none());
-    }
-
-    #[test_all]
-    fn a_non_orchestra_conversion_is_not_given_an_order() {
-        let info = ConversionInfo::Amm {
-            degradation: None,
-            pool_id: "pool".to_string(),
-            conversion_id: "conv".to_string(),
-            status: ConversionStatus::Pending,
-            fee: None,
-            purpose: None,
-            amount_adjustment: None,
-        };
-        assert!(with_submitted_order(&info, "ord9".to_string(), None).is_none());
-    }
-
-    fn orchestra_info(order_id: &str, quote_id: &str) -> ConversionInfo {
-        ConversionInfo::Orchestra {
-            order_id: order_id.to_string(),
-            quote_id: quote_id.to_string(),
-            chain: "base".to_string(),
-            chain_id: Some("8453".to_string()),
-            asset: "USDC".to_string(),
-            recipient_address: "0xabc".to_string(),
-            asset_amount_in: Some(1_010_000),
-            estimated_out: 1_000_000,
-            delivered_amount: None,
-            external_tx_hash: None,
-            status: ConversionStatus::Pending,
-            fee_amount: Some(10_000),
-            service_fee_amount: Some(50),
-            service_fee_asset: Some("USDC".to_string()),
-            service_fee_asset_decimals: Some(6),
-            read_token: Some("rt_token".to_string()),
-            asset_decimals: 6,
-            asset_contract: Some("0xUSDC".to_string()),
-        }
-    }
-
-    const EXTERNAL_TX_HASH: &str = "0xdeadbeef";
-
-    fn status_response(status: OrderStatus, amount_out: Option<&str>) -> StatusResponse {
-        status_response_with_destination(status, amount_out, Some(EXTERNAL_TX_HASH))
-    }
-
-    fn status_response_with_destination(
-        status: OrderStatus,
-        amount_out: Option<&str>,
-        external_tx_hash: Option<&str>,
-    ) -> StatusResponse {
-        StatusResponse {
-            order: flashnet::orchestra::Order {
-                id: "ord1".to_string(),
-                status,
-                kind: Some("order".to_string()),
-                quote_id: Some("q1".to_string()),
-                source_chain: Some("spark".to_string()),
-                source_asset: Some("BTC".to_string()),
-                source_address: None,
-                source_tx_hash: Some("txh".to_string()),
-                source_tx_vout: None,
-                sweep_tx_hash: None,
-                deposit_address: Some("dep".to_string()),
-                destination_chain: Some("base".to_string()),
-                destination_asset: Some("USDC".to_string()),
-                destination_address: None,
-                destination_tx_hash: external_tx_hash.map(str::to_string),
-                recipient_address: Some("0xabc".to_string()),
-                amount_in: Some("1000".to_string()),
-                amount_out: amount_out.map(str::to_string),
-                amount_fiat_usd: None,
-                amount_fiat_currency: None,
-                spot_usd_per_btc: None,
-                fee_bps: Some(50),
-                fee_amount: Some("50".to_string()),
-                fee_asset: None,
-                rounding_fee_amount: None,
-                slippage_bps: Some(100),
-                flashnet_request_id: None,
-                spark_tx_hash: None,
-                refund_asset: None,
-                refund_amount: None,
-                refund_tx_hash: None,
-                error_code: None,
-                error_message: None,
-                total_fee_bps: None,
-                total_fee_amount: None,
-                created_at: "0".to_string(),
-                updated_at: "0".to_string(),
-                completed_at: None,
-            },
-            stages: Vec::new(),
-        }
-    }
-
-    fn assert_orchestra_status(metadata: &crate::PaymentMetadata, expected: &ConversionStatus) {
-        let info = metadata
-            .conversion_info
-            .as_ref()
-            .expect("metadata should have conversion_info");
-        match info {
-            ConversionInfo::Orchestra { status, .. } => assert_eq!(status, expected),
-            other => panic!("expected Orchestra variant, got {other:?}"),
-        }
-    }
-
-    #[test_all]
-    fn apply_terminal_status_skips_pending() {
-        let info = orchestra_info("ord1", "q1");
-        let resp = status_response(OrderStatus::Processing, Some("999000"));
-        assert!(apply_terminal_status(&info, &resp).is_none());
-    }
-
-    #[test_all]
-    fn apply_terminal_status_skips_non_orchestra_variant() {
-        let amm_info = ConversionInfo::Amm {
-            pool_id: "pool".to_string(),
-            conversion_id: "cid".to_string(),
-            status: ConversionStatus::Pending,
-            fee: None,
-            purpose: None,
-            amount_adjustment: None,
-            degradation: None,
-        };
-        let resp = status_response(OrderStatus::Completed, Some("999000"));
-        assert!(apply_terminal_status(&amm_info, &resp).is_none());
-    }
-
-    #[test_all]
-    fn apply_terminal_status_maps_completed() {
-        let info = orchestra_info("ord1", "q1");
-        let resp = status_response(OrderStatus::Completed, Some("999000"));
-        let updated = apply_terminal_status(&info, &resp).expect("terminal");
-        assert_orchestra_status(&updated, &ConversionStatus::Completed);
-        if let Some(ConversionInfo::Orchestra {
-            delivered_amount,
-            estimated_out,
-            fee_amount,
-            external_tx_hash,
-            ..
-        }) = &updated.conversion_info
-        {
-            assert_eq!(*delivered_amount, Some(999_000));
-            assert_eq!(*estimated_out, 1_000_000, "estimated_out stays frozen");
-            // Realized fee = asset_amount_in (1_010_000) − delivered_amount (999_000)
-            // = 11_000, overriding the prepare-time estimate of 10_000.
-            assert_eq!(*fee_amount, Some(11_000));
-            assert_eq!(
-                external_tx_hash.as_deref(),
-                Some(EXTERNAL_TX_HASH),
-                "settlement tx hash is carried over from the order"
-            );
-        }
-    }
-
-    #[test_all]
-    fn apply_terminal_status_without_an_external_tx_hash() {
-        let info = orchestra_info("ord1", "q1");
-        let resp = status_response_with_destination(OrderStatus::Completed, Some("999000"), None);
-        let updated = apply_terminal_status(&info, &resp).expect("terminal");
-        let Some(ConversionInfo::Orchestra {
-            external_tx_hash, ..
-        }) = &updated.conversion_info
-        else {
-            panic!("expected Orchestra variant");
-        };
-        assert_eq!(*external_tx_hash, None);
-    }
-
-    #[test_all]
-    fn apply_terminal_status_maps_refunded() {
-        let info = orchestra_info("ord1", "q1");
-        let resp = status_response(OrderStatus::Refunded, None);
-        let updated = apply_terminal_status(&info, &resp).expect("terminal");
-        assert_orchestra_status(&updated, &ConversionStatus::Refunded);
-        if let Some(ConversionInfo::Orchestra {
-            delivered_amount,
-            fee_amount,
-            ..
-        }) = &updated.conversion_info
-        {
-            assert_eq!(*delivered_amount, None, "no amount_out → None");
-            // Refunds keep the prepare-time estimate; the realized fee
-            // formula (`asset_amount_in − 0`) would be misleading.
-            assert_eq!(
-                *fee_amount,
-                Some(10_000),
-                "refund retains the prepare-time estimate"
-            );
-        }
-    }
-
-    #[test_all]
-    fn apply_terminal_status_completed_without_asset_amount_in_keeps_estimate() {
-        // Pre-upgrade row: `asset_amount_in` is None so the realized fee
-        // cannot be computed. Stored estimate stays as-is.
-        let info = match orchestra_info("ord1", "q1") {
-            ConversionInfo::Orchestra {
-                order_id,
-                quote_id,
-                chain,
-                chain_id,
-                asset,
-                recipient_address,
-                estimated_out,
-                delivered_amount,
-                external_tx_hash,
-                status,
-                service_fee_amount,
-                service_fee_asset,
-                service_fee_asset_decimals,
-                read_token,
-                asset_decimals,
-                asset_contract,
-                ..
-            } => ConversionInfo::Orchestra {
-                order_id,
-                quote_id,
-                chain,
-                chain_id,
-                asset,
-                recipient_address,
-                asset_amount_in: None,
-                estimated_out,
-                delivered_amount,
-                external_tx_hash,
-                status,
-                fee_amount: Some(10_000),
-                service_fee_amount,
-                service_fee_asset,
-                service_fee_asset_decimals,
-                read_token,
-                asset_decimals,
-                asset_contract,
-            },
-            _ => unreachable!(),
-        };
-        let resp = status_response(OrderStatus::Completed, Some("999000"));
-        let updated = apply_terminal_status(&info, &resp).expect("terminal");
-        if let Some(ConversionInfo::Orchestra { fee_amount, .. }) = &updated.conversion_info {
-            assert_eq!(
-                *fee_amount,
-                Some(10_000),
-                "missing `asset_amount_in` falls back to the stored estimate"
-            );
-        }
-    }
-
-    #[test_all]
-    fn apply_terminal_status_maps_failed() {
-        let info = orchestra_info("ord1", "q1");
-        let resp = status_response(OrderStatus::Failed, None);
-        let updated = apply_terminal_status(&info, &resp).expect("terminal");
-        assert_orchestra_status(&updated, &ConversionStatus::Failed);
-    }
-
-    #[test_all]
-    fn apply_terminal_status_ignores_unparseable_amount_out() {
-        let info = orchestra_info("ord1", "q1");
-        let resp = status_response(OrderStatus::Completed, Some("not-a-number"));
-        let updated = apply_terminal_status(&info, &resp).expect("terminal");
-        if let Some(ConversionInfo::Orchestra {
-            delivered_amount, ..
-        }) = &updated.conversion_info
-        {
-            assert_eq!(*delivered_amount, None, "unparseable amount_out → None");
-        }
-    }
-
-    // ---- find_source_asset ----
-
-    fn dest_pair(chain: &str, asset: &str, contract: Option<&str>) -> CrossChainRoutePair {
-        CrossChainRoutePair {
-            provider: CrossChainProvider::Orchestra,
-            chain: chain.to_string(),
-            chain_id: None,
-            asset: asset.to_string(),
-            contract_address: contract.map(str::to_string),
-            decimals: 6,
-            exact_out_eligible: false,
-            accepted_assets: Vec::new(),
-            delivery_methods: Vec::new(),
-        }
-    }
-
-    #[test_all]
-    fn find_source_asset_matches_btc_source_case_insensitively() {
-        // Source side asset is "btc" lowercase; lookup should still match.
-        let routes = vec![route(
-            ra("spark", "btc", None),
-            ra("base", "USDC", Some("0xUSDC")),
-        )];
-        let dest = dest_pair("base", "USDC", Some("0xUSDC"));
-        let found = find_source_asset(&routes, &dest, None).expect("route should match");
-        assert_eq!(found.asset, "btc");
-    }
-
-    #[test_all]
-    fn find_source_asset_matches_token_source_by_contract_address() {
-        let routes = vec![
-            route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xUSDC"))),
-            route(
-                ra("spark", "USDB", Some("btkn1usdb_contract")),
-                ra("base", "USDC", Some("0xUSDC")),
-            ),
-        ];
-        let dest = dest_pair("base", "USDC", Some("0xUSDC"));
-        let found = find_source_asset(&routes, &dest, Some("btkn1usdb_contract"))
-            .expect("route should match");
-        assert_eq!(found.asset, "USDB");
-    }
-
-    #[test_all]
-    fn find_source_asset_returns_none_when_destination_mismatch() {
-        let routes = vec![route(
-            ra("spark", "BTC", None),
-            ra("base", "USDC", Some("0xUSDC")),
-        )];
-        // Different destination chain.
-        let dest = dest_pair("tron", "USDC", Some("0xUSDC"));
-        assert!(find_source_asset(&routes, &dest, None).is_none());
-    }
-
-    #[test_all]
-    fn find_source_asset_returns_none_when_token_identifier_mismatch() {
-        let routes = vec![route(
-            ra("spark", "USDB", Some("btkn1usdb")),
-            ra("base", "USDC", Some("0xUSDC")),
-        )];
-        let dest = dest_pair("base", "USDC", Some("0xUSDC"));
-        assert!(find_source_asset(&routes, &dest, Some("btkn1other")).is_none());
-    }
-
-    #[test_all]
-    fn find_source_asset_distinguishes_contract_address_when_chain_repeats() {
-        // Two routes to the same chain/asset but different destination contracts.
-        let routes = vec![
-            route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xAAA"))),
-            route(ra("spark", "BTC", None), ra("base", "USDC", Some("0xBBB"))),
-        ];
-        let dest = dest_pair("base", "USDC", Some("0xBBB"));
-        // The match logic uses contract_address as part of the destination
-        // identity, so this picks the second route.
-        let found = find_source_asset(&routes, &dest, None).expect("route should match");
-        assert_eq!(found.asset, "BTC");
-    }
-
-    // ---- find_destination_asset_symbol ----
-
-    /// Build a [`CrossChainRoutePair`] describing the external (source)
-    /// side of a receive-direction route. Mirrors `dest_pair` in shape but
-    /// reads naturally from receive call sites.
-    fn external_pair(chain: &str, asset: &str, contract: Option<&str>) -> CrossChainRoutePair {
-        CrossChainRoutePair {
-            provider: CrossChainProvider::Orchestra,
-            chain: chain.to_string(),
-            chain_id: None,
-            asset: asset.to_string(),
-            contract_address: contract.map(str::to_string),
-            decimals: 6,
-            exact_out_eligible: false,
-            accepted_assets: Vec::new(),
-            delivery_methods: Vec::new(),
-        }
-    }
-
-    /// Bitcoin destination resolves to the wire symbol "BTC" from the
-    /// matching raw route's Spark side.
-    #[test_all]
-    fn find_destination_asset_symbol_resolves_bitcoin() {
-        let routes = vec![
-            // On receive routes, source = external, destination = Spark.
-            route(ra("base", "USDC", Some("0xUSDC")), ra("spark", "BTC", None)),
-            route(
-                ra("base", "USDC", Some("0xUSDC")),
-                ra("spark", "USDB", Some("btkn1usdb")),
-            ),
-        ];
-        let pair = external_pair("base", "USDC", Some("0xUSDC"));
-        let sym = find_destination_asset_symbol(&routes, &pair, &SparkAsset::Bitcoin);
-        assert_eq!(sym.as_deref(), Some("BTC"));
-    }
-
-    /// Token destination picks the raw route whose Spark-side
-    /// `contract_address` matches the requested token id, and surfaces
-    /// that route's asset symbol.
-    #[test_all]
-    fn find_destination_asset_symbol_resolves_token_by_identifier() {
-        let routes = vec![
-            route(ra("base", "USDC", Some("0xUSDC")), ra("spark", "BTC", None)),
-            route(
-                ra("base", "USDC", Some("0xUSDC")),
-                ra("spark", "USDB", Some("btkn1usdb")),
-            ),
-        ];
-        let pair = external_pair("base", "USDC", Some("0xUSDC"));
-        let sym = find_destination_asset_symbol(
-            &routes,
-            &pair,
-            &SparkAsset::Token {
-                token_identifier: "btkn1usdb".to_string(),
-            },
-        );
-        assert_eq!(sym.as_deref(), Some("USDB"));
-    }
-
-    /// A token id that no raw route exposes returns `None`.
-    #[test_all]
-    fn find_destination_asset_symbol_returns_none_for_unknown_token() {
-        let routes = vec![route(
-            ra("base", "USDC", Some("0xUSDC")),
-            ra("spark", "BTC", None),
-        )];
-        let pair = external_pair("base", "USDC", Some("0xUSDC"));
-        let sym = find_destination_asset_symbol(
-            &routes,
-            &pair,
-            &SparkAsset::Token {
-                token_identifier: "btkn1nothing".to_string(),
-            },
-        );
-        assert!(sym.is_none());
-    }
-
-    /// An external pair the route catalogue doesn't carry returns `None`.
-    #[test_all]
-    fn find_destination_asset_symbol_returns_none_when_external_pair_unknown() {
-        let routes = vec![route(
-            ra("base", "USDC", Some("0xUSDC")),
-            ra("spark", "BTC", None),
-        )];
-        let pair = external_pair("solana", "USDC", Some("USDCsol"));
-        let sym = find_destination_asset_symbol(&routes, &pair, &SparkAsset::Bitcoin);
-        assert!(sym.is_none());
-    }
-
-    // `rescale_decimals` and `is_usd_stable_asset` live in cross_chain/mod.rs;
-    // tests for them are colocated there.
-
-    #[test_all]
-    fn proportional_inflation_scales_source_to_hit_target() {
-        // 10_000 sats delivered 5_980_000 → to deliver 6_000_000 we need
-        // 10_000 * 6_000_000 / 5_980_000 = 10_033 sats.
-        let inflated = proportional_inflation(10_000, 6_000_000, 5_980_000).unwrap();
-        assert_eq!(inflated, 10_033);
-    }
-
-    #[test_all]
-    fn proportional_inflation_floors_at_source_amount() {
-        // Estimate over-delivers (probe rate temporarily favourable). The
-        // formula would suggest a smaller source, but we never inflate to less
-        // than `source_amount` — fees-on-top means sender pays at least amount.
-        let inflated = proportional_inflation(10_000, 6_000_000, 6_010_000).unwrap();
-        assert_eq!(inflated, 10_000);
-    }
-
-    #[test_all]
-    fn proportional_inflation_exact_target_returns_source() {
-        // Estimate delivers exactly the target → no inflation, just pass through.
-        let inflated = proportional_inflation(10_000, 6_000_000, 6_000_000).unwrap();
-        assert_eq!(inflated, 10_000);
-    }
-
-    #[test_all]
-    fn proportional_inflation_rejects_zero_delivered() {
-        let err = proportional_inflation(10_000, 6_000_000, 0).unwrap_err();
-        assert!(matches!(err, SdkError::Generic(ref m) if m.contains("zero delivered")));
-    }
-
-    #[test_all]
-    fn pad_required_in_passes_pad_through_when_within_scaled() {
-        // Real-world case: on a $1 receive, scaled=1_000_244 USDC, pad=10_000
-        // (Orchestra's per-order settlement fee). Pad is a small fraction of
-        // scaled, so it passes through untouched.
-        let (required_in, applied) = pad_required_in(1_000_244, 10_000);
-        assert_eq!(required_in, 1_010_244);
-        assert_eq!(applied, 10_000);
-    }
-
-    #[test_all]
-    fn pad_required_in_caps_pad_at_scaled() {
-        // Malformed or adversarial estimate returning fee_amount > scaled.
-        // Cap fires so required_in is at most 2x scaled.
-        let (required_in, applied) = pad_required_in(1000, 10_000_000);
-        assert_eq!(required_in, 2000);
-        assert_eq!(applied, 1000);
-    }
-
-    #[test_all]
-    fn pad_required_in_zero_pad_returns_scaled_unchanged() {
-        // No base fee pad (the send path) resolves to pad = 0 upstream.
-        let (required_in, applied) = pad_required_in(1_000_244, 0);
-        assert_eq!(required_in, 1_000_244);
-        assert_eq!(applied, 0);
-    }
-
-    #[test_all]
-    fn pad_required_in_exact_scaled_pad_still_within_cap() {
-        // pad == scaled sits exactly at the cap boundary; both flow through.
-        let (required_in, applied) = pad_required_in(500, 500);
-        assert_eq!(required_in, 1000);
-        assert_eq!(applied, 500);
-    }
-
-    #[test_all]
-    fn verify_quote_not_drifted_accepts_exact_target() {
-        assert!(verify_quote_not_drifted(1_000_000, 1_000_000, 100).is_ok());
-    }
-
-    #[test_all]
-    fn verify_quote_not_drifted_accepts_within_slippage() {
-        // 1% slippage on 1_000_000 = 10_000 → minimum acceptable 990_000.
-        assert!(verify_quote_not_drifted(1_000_000, 990_000, 100).is_ok());
-        assert!(verify_quote_not_drifted(1_000_000, 995_000, 100).is_ok());
-    }
-
-    #[test_all]
-    fn verify_quote_not_drifted_rejects_below_buffer() {
-        // 1% slippage tolerates down to 990_000; 989_999 must fail.
-        let err = verify_quote_not_drifted(1_000_000, 989_999, 100).unwrap_err();
-        match err {
-            SdkError::InvalidInput(ref msg) => {
-                assert!(
-                    msg.contains("rate drift") && msg.contains("1000000") && msg.contains("989999"),
-                    "unexpected message: {msg}"
-                );
-                // Error must name the slippage budget and the observed drift,
-                // and point the caller at `target_overpay_bps`.
-                assert!(
-                    msg.contains("100 bps") && msg.contains("target_overpay_bps"),
-                    "expected drift/slippage bps and overpay hint in message: {msg}"
-                );
-            }
-            other => panic!("expected InvalidInput rate-drift error, got {other:?}"),
-        }
-    }
-
-    #[test_all]
-    fn verify_quote_not_drifted_extreme_slippage_accepts_anything() {
-        // 100% slippage = no floor.
-        assert!(verify_quote_not_drifted(1_000_000, 0, 10_000).is_ok());
-    }
-
-    #[test_all]
-    fn min_acceptable_out_is_the_drift_floor() {
-        assert_eq!(min_acceptable_out(1_000_000, 100), 990_000);
-        assert!(
-            verify_quote_not_drifted(1_000_000, min_acceptable_out(1_000_000, 100), 100).is_ok()
-        );
-    }
-
-    // ---- top_up_for_shortfall ----
-
-    #[test_all]
-    fn top_up_for_shortfall_restores_a_fixed_cost_at_the_probe_rate() {
-        // A $5 USDC receive from Ethereum: the probe priced 5_007_150 units at
-        // 6_141 sats, and the firm quote came back 2_051 sats short.
-        let (probe_in, probe_out): (u128, u128) = (5_007_150, 6_141);
-        let delivered_for = |units: u128| {
-            units
-                .checked_mul(probe_out)
-                .and_then(|v| v.checked_div(probe_in))
-                .unwrap()
-        };
-        let top_up = top_up_for_shortfall(2_051, probe_in, probe_out).unwrap();
-        assert!(delivered_for(top_up) >= 2_051);
-        assert!(delivered_for(top_up.checked_sub(1).unwrap()) < 2_051);
-    }
-
-    #[test_all]
-    fn top_up_for_shortfall_rounds_up() {
-        assert_eq!(top_up_for_shortfall(1, 3, 2).unwrap(), 2);
-        assert_eq!(top_up_for_shortfall(0, 3, 2).unwrap(), 0);
-    }
-
-    #[test_all]
-    fn top_up_for_shortfall_rejects_a_zero_probe_delivery() {
-        assert!(top_up_for_shortfall(1, 3, 0).is_err());
-    }
-
-    #[test_all]
-    fn top_up_for_shortfall_rejects_overflow() {
-        assert!(top_up_for_shortfall(u128::MAX, 2, 1).is_err());
-    }
-
-    // ---- verify_quote_amount_in ----
-
-    #[test_all]
-    fn verify_quote_amount_in_accepts_exact_match() {
-        assert!(verify_quote_amount_in(1_000_000, 1_000_000).is_ok());
-    }
-
-    #[test_all]
-    fn verify_quote_amount_in_accepts_within_tolerance() {
-        // 10 bps of 1_000_000 = 1000, so 999_000..=1_001_000 is fine.
-        assert!(verify_quote_amount_in(1_000_000, 999_000).is_ok());
-        assert!(verify_quote_amount_in(1_000_000, 1_001_000).is_ok());
-    }
-
-    #[test_all]
-    fn verify_quote_amount_in_rejects_inflated_echo() {
-        // Provider returns 10x the requested deposit: refuse rather than
-        // ask the sender to deposit an inflated amount.
-        let err = verify_quote_amount_in(1_000_000, 10_000_000).unwrap_err();
-        match err {
-            SdkError::InvalidInput(msg) => {
-                assert!(
-                    msg.contains("amountIn out of range")
-                        && msg.contains("1000000")
-                        && msg.contains("10000000"),
-                    "unexpected message: {msg}"
-                );
-            }
-            other => panic!("expected InvalidInput, got {other:?}"),
-        }
-    }
-
-    #[test_all]
-    fn verify_quote_amount_in_rejects_deflated_echo() {
-        // Below tolerance floor: quote does not honor our ExactIn contract.
-        assert!(verify_quote_amount_in(1_000_000, 500_000).is_err());
-    }
-
-    // ---- validate_quote_expiry ----
-
-    #[test_all]
-    fn validate_quote_expiry_accepts_future_rfc3339() {
-        use platform_utils::time::{SystemTime, UNIX_EPOCH};
-        let future_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .saturating_add(600);
-        let dt =
-            chrono::DateTime::<chrono::Utc>::from_timestamp(future_secs.cast_signed(), 0).unwrap();
-        let s = dt.to_rfc3339();
-        assert!(validate_quote_expiry(&s).is_ok());
-    }
-
-    #[test_all]
-    fn validate_quote_expiry_rejects_past_rfc3339() {
-        // 2001-09-09 — well in the past.
-        let err = validate_quote_expiry("2001-09-09T01:46:40Z").unwrap_err();
-        assert!(matches!(err, SdkError::InvalidInput(ref m) if m.contains("expired")));
-    }
-
-    #[test_all]
-    fn validate_quote_expiry_rejects_malformed() {
-        let err = validate_quote_expiry("not-a-timestamp").unwrap_err();
-        assert!(matches!(err, SdkError::Generic(ref m) if m.contains("invalid expires_at")));
-    }
-
-    #[test_all]
-    fn dedupe_routes_skips_non_btc_spark_source_without_contract() {
-        // Defensive: a non-BTC Spark side missing `contract_address` would
-        // be silently dropped as a source variant. This shouldn't happen
-        // in practice but the path is exercised here.
-        let routes = vec![route(
-            ra("spark", "MYSTERY", None),
-            ra("base", "USDC", Some("0xABC")),
-        )];
-
-        let pairs = dedupe_routes(&unlimited(routes), true, None, None);
-
-        // The route still produces a pair (the destination still matters),
-        // but `accepted_assets` is empty.
-        assert_eq!(pairs.len(), 1);
-        assert!(pairs[0].accepted_assets.is_empty());
-    }
-
-    #[test_all]
-    fn a_receive_from_ton_needs_a_refund_address() {
-        assert!(needs_refund_address_to_receive("ton"));
-        assert!(needs_refund_address_to_receive("TON"));
-        assert!(!needs_refund_address_to_receive("base"));
-    }
-
-    fn inbound_listener(
-        active: bool,
-    ) -> (InboundPaymentListener, broadcast::Receiver<Option<String>>) {
-        let (trigger, receiver) = broadcast::channel(4);
-        let listener = InboundPaymentListener {
-            monitor_trigger: trigger,
-            has_active_receives: Arc::new(AtomicBool::new(active)),
-        };
-        (listener, receiver)
-    }
-
-    fn inbound_spark_payment() -> crate::Payment {
-        let mut payment = dummy_payment(
-            crate::PaymentMethod::Spark,
-            PaymentDetails::Spark {
-                invoice_details: None,
-                htlc_details: None,
-                conversion_info: None,
-            },
-        );
-        payment.payment_type = PaymentType::Receive;
-        payment
-    }
-
-    #[async_test_all]
-    async fn inbound_payment_wakes_the_monitor_while_a_receive_is_open() {
-        let (listener, mut receiver) = inbound_listener(true);
-
-        listener
-            .on_event(SdkEvent::PaymentSucceeded {
-                payment: inbound_spark_payment(),
-            })
-            .await;
-
-        assert!(receiver.try_recv().is_ok());
-    }
-
-    #[async_test_all]
-    async fn inbound_payment_wakes_the_monitor_for_the_invoice_it_fulfilled() {
-        let (listener, mut receiver) = inbound_listener(true);
-        let mut payment = inbound_spark_payment();
-        payment.details = Some(PaymentDetails::Spark {
-            invoice_details: Some(crate::SparkInvoicePaymentDetails {
-                description: None,
-                invoice: "spark1paid".to_string(),
-            }),
-            htlc_details: None,
-            conversion_info: None,
-        });
-
-        listener
-            .on_event(SdkEvent::PaymentPending { payment })
-            .await;
-
-        assert_eq!(receiver.try_recv().unwrap().as_deref(), Some("spark1paid"));
-    }
-
-    #[test_all]
-    fn a_paid_invoice_narrows_the_pass_to_its_row() {
-        let row = |quote_id: &str, invoice: Option<&str>| {
-            let mut data = receive_swap_data();
-            data.quote_id = quote_id.to_string();
-            data.spark_invoice = invoice.map(str::to_string);
-            (stored_receive_row(&data), data)
-        };
-        let active = || {
-            vec![
-                row("q_paid", Some("spark1paid")),
-                row("q_other", Some("spark1other")),
-                row("q_legacy", None),
-            ]
-        };
-        let ids = |rows: &[(crate::StoredCrossChainSwap, OrchestraSwapData)]| {
-            rows.iter()
-                .map(|(_, d)| d.quote_id.clone())
-                .collect::<Vec<_>>()
-        };
-
-        let (rows, invoice_paid) = select_receive_rows(active(), Some("spark1paid"));
-        assert_eq!(ids(&rows), ["q_paid"]);
-        assert!(invoice_paid);
-
-        // An invoice no open row carries, or no invoice at all, polls every row.
-        for paid_invoice in [Some("spark1unknown"), None] {
-            let (rows, invoice_paid) = select_receive_rows(active(), paid_invoice);
-            assert_eq!(ids(&rows), ["q_paid", "q_other", "q_legacy"]);
-            assert!(!invoice_paid);
-        }
-    }
-
-    #[async_test_all]
-    async fn inbound_payment_is_ignored_without_an_open_receive() {
-        let (listener, mut receiver) = inbound_listener(false);
-
-        listener
-            .on_event(SdkEvent::PaymentSucceeded {
-                payment: inbound_spark_payment(),
-            })
-            .await;
-
-        assert!(receiver.try_recv().is_err());
-    }
-
-    #[async_test_all]
-    async fn outbound_payment_does_not_wake_the_monitor() {
-        let (listener, mut receiver) = inbound_listener(true);
-        let mut payment = inbound_spark_payment();
-        payment.payment_type = PaymentType::Send;
-
-        listener
-            .on_event(SdkEvent::PaymentSucceeded { payment })
-            .await;
-
-        assert!(receiver.try_recv().is_err());
-    }
-
-    #[test_all]
-    fn quote_time_receive_conversion_info_is_pending_with_quote_amounts() {
-        let mut data = receive_swap_data();
-        data.spark_invoice = Some("spark1inv".to_string());
-
-        let info = quote_time_receive_conversion_info(&data);
-
-        let ConversionInfo::Orchestra {
-            order_id,
-            quote_id,
-            recipient_address,
-            asset_amount_in,
-            estimated_out,
-            delivered_amount,
-            external_tx_hash,
-            status,
-            fee_amount,
-            ..
-        } = info
-        else {
-            panic!("expected Orchestra conversion info");
-        };
-        assert_eq!(order_id, "");
-        assert_eq!(quote_id, "q_xyz");
-        assert_eq!(recipient_address, "sp1rcv");
-        assert_eq!(asset_amount_in, Some(100));
-        assert_eq!(estimated_out, 50_000);
-        assert_eq!(delivered_amount, None);
-        assert_eq!(external_tx_hash, None);
-        assert_eq!(status, ConversionStatus::Pending);
-        assert_eq!(fee_amount, Some(250));
-    }
-
-    #[cfg(feature = "sqlite")]
-    fn sqlite_storage() -> Arc<dyn Storage> {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("breez-orchestra-invoice-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Arc::new(crate::SqliteStorage::new(&dir).unwrap())
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn invoice_of_an_open_receive_row_resolves_to_its_conversion_info() {
-        let storage = sqlite_storage();
-        let adapter = OrchestraStorageAdapter::new(Arc::clone(&storage));
-        let mut data = receive_swap_data();
-        data.spark_invoice = Some("spark1inv".to_string());
-        adapter.upsert(&data).await.unwrap();
-
-        let matched = receive_conversion_info_for_invoice(&storage, "spark1inv")
-            .await
-            .unwrap();
-        assert!(matches!(
-            matched,
-            Some(ConversionInfo::Orchestra { quote_id, status: ConversionStatus::Pending, .. })
-                if quote_id == "q_xyz"
-        ));
-
-        let other = receive_conversion_info_for_invoice(&storage, "spark1other")
-            .await
-            .unwrap();
-        assert!(other.is_none());
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn invoice_of_a_closed_receive_row_does_not_match() {
-        let storage = sqlite_storage();
-        let adapter = OrchestraStorageAdapter::new(Arc::clone(&storage));
-        let mut data = receive_swap_data();
-        data.spark_invoice = Some("spark1inv".to_string());
-        adapter.upsert(&data).await.unwrap();
-        let (row, _) = adapter.list_active().await.unwrap().remove(0);
-        adapter.mark_terminal(row).await.unwrap();
-
-        let matched = receive_conversion_info_for_invoice(&storage, "spark1inv")
-            .await
-            .unwrap();
-        assert!(matched.is_none());
-    }
-}
+mod tests;

@@ -16,7 +16,58 @@ build-target-%: install-target-%
 build-release:
 	cargo xtask build --release
 
-check: fmt-check clippy-check wasm-js-lint test flutter-check
+check: check-static clippy-check wasm-js-lint wasm-js-test test flutter-check
+
+# Every check that runs no tests and needs no Flutter, including three that CI
+# runs as jobs of their own. Run it before pushing.
+check-static: check-rules deps-check docs-lint fmt-check workflow-scripts-test passkey-core-check rn-post-ubrn-check
+
+# The tests of the Python scripts the GitHub workflows run. They need PyYAML.
+workflow-scripts-test:
+	python3 -m unittest discover -s .github/scripts/tests
+
+# The copies of CredentialManagerPrfCore match the canonical file.
+passkey-core-check:
+	cargo xtask sync-passkey-core --check
+
+# The generated React Native files hold the edits post-ubrn.js re-applies.
+rn-post-ubrn-check:
+	cd packages/react-native && node ./scripts/post-ubrn.js --check
+
+check-rules:
+	cargo xtask check-rules
+
+# The tools deps-check and docs-lint run, at the versions CI runs. A missing or
+# different version is installed with cargo on first use.
+CARGO_MACHETE_VERSION := 0.9.1
+CARGO_DENY_VERSION := 0.22.3
+TYPOS_VERSION := 1.53.0
+LYCHEE_VERSION := 0.24.2
+MARKDOWNLINT_VERSION := 0.18.1
+
+# $(1) crate, $(2) binary, $(3) version
+define cargo-tool
+	@$(2) --version 2>/dev/null | grep -qw '$(3)' || cargo install $(1) --version $(3) --locked
+endef
+
+deps-tools:
+	$(call cargo-tool,cargo-machete,cargo-machete,$(CARGO_MACHETE_VERSION))
+	$(call cargo-tool,cargo-deny,cargo-deny,$(CARGO_DENY_VERSION))
+
+docs-tools:
+	$(call cargo-tool,typos-cli,typos,$(TYPOS_VERSION))
+	$(call cargo-tool,lychee,lychee,$(LYCHEE_VERSION))
+
+deps-check: deps-tools
+	cargo metadata --locked --format-version 1 > /dev/null
+	cargo machete
+	cargo deny check sources
+
+# markdownlint runs through npx, so it needs Node.
+docs-lint: docs-tools
+	typos
+	npx --yes markdownlint-cli2@$(MARKDOWNLINT_VERSION)
+	lychee --no-progress --root-dir "$(CURDIR)/docs/breez-sdk/src" 'docs/**/*.md' '*.md'
 
 clippy-fix: cargo-clippy-fix wasm-clippy-fix
 
@@ -44,8 +95,32 @@ fmt-check:
 
 test: cargo-test wasm-test
 
-cargo-test:
-	cargo xtask test
+# NEXTEST=1 runs cargo-test and breez-itest with cargo-nextest, which runs the
+# test binaries in parallel rather than one after another, as CI does.
+CARGO_NEXTEST_VERSION := 0.9.152
+NEXTEST_ARG = $(if $(NEXTEST),--nextest)
+
+nextest-tool:
+	$(if $(NEXTEST),$(call cargo-tool,cargo-nextest,cargo nextest,$(CARGO_NEXTEST_VERSION)))
+
+cargo-test: nextest-tool
+	cargo xtask test $(NEXTEST_ARG)
+
+# Mutates the functions changed since MUTANTS_BASE, committed or not, in the files
+# `.cargo/mutants.toml` lists, and lists the mutants no unit test catches. Only files
+# git tracks count, so `git add` a new file first. It works on a copy of the tree,
+# which each run builds from scratch.
+CARGO_MUTANTS_VERSION := 27.1.0
+MUTANTS_BASE ?= origin/main
+
+mutants-tool:
+	$(call cargo-tool,cargo-mutants,cargo mutants,$(CARGO_MUTANTS_VERSION))
+
+mutants: mutants-tool
+	mkdir -p target
+	base=$$(git merge-base $(MUTANTS_BASE) HEAD) && \
+	git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ "$$base" > target/mutants.diff
+	cargo mutants --in-diff target/mutants.diff
 
 wasm-test: wasm-test-browser wasm-test-node wasm-test-mysql-timezone wasm-test-js-ssl-mode
 
@@ -74,19 +149,52 @@ wasm-test-js-ssl-mode:
 wasm-js-lint:
 	cd crates/breez-sdk/wasm/js && npm ci && ESLINT_USE_FLAT_CONFIG=false npm run lint
 
+# Tests of the JS stores that need no database or npm install, such as the leaf
+# selection each tree store carries.
+wasm-js-test:
+	cd crates/breez-sdk/wasm/js && node --test tests/*.test.cjs
+
+# tsc type-checks the packed npm package under Node and browser project
+# settings, on TypeScript 5, 6 and 7, with skipLibCheck off. Run
+# `cargo xtask package wasm::all` first to build the package.
+wasm-typecheck:
+	cd crates/breez-sdk/wasm/typecheck && rm -rf node_modules \
+		&& npm install --no-package-lock --ignore-scripts --no-audit --no-fund \
+		&& for ts in typescript typescript6 typescript7; do \
+			for config in tsconfig.*.json; do \
+				echo "$$ts $$config" && node node_modules/$$ts/bin/tsc -p $$config || exit 1; \
+			done; \
+		done
+
 flutter-check:
 	cargo xtask flutter-check
 
-itest:
-	cargo xtask itest
+# SHARD=<name> runs one part of the suites, as CI does (see breez-itest/local-suites.txt
+# and spark-itest/suites.txt).
+ITEST_SHARD_ARG = $(if $(SHARD),--shard $(SHARD))
 
+itest:
+	cargo xtask itest $(ITEST_SHARD_ARG)
+
+# Only spark-itest's suites read the backend switch, so these run its shard alone.
 spark-itest-pg:
-	USE_POSTGRES_BACKEND=true cargo xtask itest
+	USE_POSTGRES_BACKEND=true cargo xtask itest --shard spark
 
 spark-itest-mysql:
-	USE_MYSQL_BACKEND=true cargo xtask itest
+	USE_MYSQL_BACKEND=true cargo xtask itest --shard spark
 
-# Build the images a local cluster runs, skipping those already present.
+# The spark-itest suites that reach the deployed regtest, which needs no cluster.
+deployed-itest:
+	cargo xtask deployed-itest
+
+deployed-itest-pg:
+	USE_POSTGRES_BACKEND=true cargo xtask deployed-itest
+
+deployed-itest-mysql:
+	USE_MYSQL_BACKEND=true cargo xtask deployed-itest
+
+# Build the images a local cluster runs, skipping those already present. `make itest`
+# also builds the two that hold the state snapshot.
 itest-images:
 	cargo xtask itest-images
 
@@ -106,14 +214,16 @@ compat-itest:
 # Soft-skips without FAUCET_USERNAME/FAUCET_PASSWORD; lnurl scenarios also
 # need Docker. Two threads to bound faucet pressure.
 cli-itest:
-	cargo xtask test --package cli --test scenarios -- --test-threads=2
+	cargo xtask test --package cli --test scenarios -- --include-ignored --test-threads=2
 
 # WASM binding e2e tests: the shared CLI scenarios driven through the wasm
-# CLI port, plus an npm-API smoke suite. Builds the local npm package first.
-# Same gating as cli-itest. Requires Node 22. Test files run one at a time:
+# CLI port, plus an npm-API smoke suite. Builds the local npm package first,
+# with the web target, which holds the passkey-prf-provider sub-export.
+# Same gating as cli-itest. Requires Node 22 or later. Test files run one at a time:
 # parallel files would race on the faucet and the lnurl image build.
 wasm-itest:
 	$(MAKE) -C crates/breez-sdk/bindings/examples/cli/langs/wasm setup
+	$(MAKE) -C packages/wasm build-web
 	cd packages/wasm/itest && npm install && npm test
 
 # Swift binding e2e tests: the shared CLI scenarios driven through the swift
@@ -122,7 +232,7 @@ wasm-itest:
 swift-itest:
 	$(MAKE) -C crates/breez-sdk/bindings/examples/cli/langs/swift setup build
 	SCENARIO_CLI="$(CURDIR)/crates/breez-sdk/bindings/examples/cli/langs/swift/.build/debug/breez-cli" \
-		cargo xtask test --package cli --test scenarios -- --test-threads=2
+		cargo xtask test --package cli --test scenarios -- --include-ignored --test-threads=2
 
 # Kotlin binding e2e tests: the shared CLI scenarios driven through the
 # kotlin-multiplatform CLI port's JVM target, which shares the generated
@@ -131,10 +241,19 @@ kotlin-itest:
 	$(MAKE) -C crates/breez-sdk/bindings/examples/cli/langs/kotlin-multiplatform setup
 	cd crates/breez-sdk/bindings/examples/cli/langs/kotlin-multiplatform && ./gradlew jar -q --console=plain
 	SCENARIO_CLI="java -jar $(CURDIR)/crates/breez-sdk/bindings/examples/cli/langs/kotlin-multiplatform/build/libs/breez-sdk-spark-cli-1.0-SNAPSHOT.jar" \
-		cargo xtask test --package cli --test scenarios -- --test-threads=2
+		cargo xtask test --package cli --test scenarios -- --include-ignored --test-threads=2
 
-breez-itest:
-	cargo xtask test --package breez-sdk-itest -- --test-threads=8
+# Flutter binding e2e tests: the shared CLI scenarios driven through the Dart
+# CLI port, run with `dart run` (the port uses dart:mirrors, so it stays on the
+# JIT). Setup builds the native library through the package's build hook. Same
+# gating as cli-itest. Needs Flutter 3.38 or later.
+flutter-itest:
+	$(MAKE) -C crates/breez-sdk/bindings/examples/cli/langs/flutter setup
+	SCENARIO_CLI="dart run $(CURDIR)/crates/breez-sdk/bindings/examples/cli/langs/flutter/bin/breez_cli.dart" \
+		cargo xtask test --package cli --test scenarios -- --include-ignored --test-threads=2
+
+breez-itest: nextest-tool
+	cargo xtask test $(NEXTEST_ARG) --package breez-sdk-itest -- --test-threads=8
 
 breez-itest-pg-tree-store:
 	USE_POSTGRES_TREE_STORE=true cargo xtask test --package breez-sdk-itest -- --test-threads=8
@@ -157,9 +276,6 @@ breez-itest-mainnet:
 # recovered even when the conversion tests fail. No-op without the secrets above.
 breez-itest-mainnet-teardown:
 	cargo xtask test --package breez-sdk-itest --test mainnet_teardown -- --test-threads=1
-
-claude-check:
-	make fmt-check clippy-check cargo-test
 
 open-core-rustdocs:
 	cd crates/breez-sdk/core && cargo doc --no-deps --open

@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
+use bitcoin::hashes::{Hash, sha256};
 use chrono::Utc;
 
 use crate::{
     ChainTransaction, DepositClaimError, InstantClaimStatus, LeafRecovery, LnurlWithdrawInfo,
-    MaxFee, Payment, PaymentDetails, PaymentMetadata, PaymentMethod, PaymentStatus, PaymentType,
-    RefundState, SparkHtlcDetails, SparkHtlcStatus, Storage, StoredWatchtowerExitOutput,
-    TokenMetadata, TokenTransactionType, UpdateDepositPayload, UpdateLeafRecovery,
+    MaxFee, MaxOnchainFee, Payment, PaymentDetails, PaymentMetadata, PaymentMethod, PaymentStatus,
+    PaymentTokenMetadata, PaymentType, RefundState, SparkHtlcDetails, SparkHtlcStatus, Storage,
+    StoredWatchtowerExitOutput, TokenTransactionType, UpdateDepositPayload, UpdateLeafRecovery,
     UpdateWatchedAddressPayload, WatchtowerExitRecovery,
     persist::{ObjectCacheRepository, StorageListPaymentsRequest},
     sync_storage::{Record, RecordId, UnversionedRecordChange},
@@ -340,7 +341,7 @@ pub async fn test_sync_storage(storage: Box<dyn Storage>) {
 #[allow(clippy::too_many_lines)]
 pub async fn test_storage(storage: Box<dyn Storage>) {
     use crate::SetLnurlMetadataItem;
-    use crate::models::{LnurlPayInfo, TokenMetadata};
+    use crate::models::{LnurlPayInfo, PaymentTokenMetadata};
 
     // Test 1: Spark invoice payment
     let spark_payment = Payment {
@@ -385,7 +386,7 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
     };
 
     // Test 3: Transfer token payment with invoice
-    let token_metadata = TokenMetadata {
+    let token_metadata = PaymentTokenMetadata {
         identifier: "token123".to_string(),
         issuer_public_key: "02abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab"
             .to_string(),
@@ -574,6 +575,7 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
         sender_comment: Some("Test sender comment".to_string()),
         nostr_zap_request: Some(r#"{"kind":9734,"content":"test zap"}"#.to_string()),
         nostr_zap_receipt: Some(r#"{"kind":9735,"content":"test receipt"}"#.to_string()),
+        lightning_address: Some("alice@example.com".to_string()),
     };
     let lightning_lnurl_receive_payment = Payment {
         id: "lightning_lnurl_receive_pmt".to_string(),
@@ -607,6 +609,8 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
         method: PaymentMethod::Withdraw,
         details: Some(PaymentDetails::Withdraw {
             tx_id: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12".to_string(),
+            vout: 1,
+            destination_address: "bcrt1p_withdraw_destination".to_string(),
         }),
         conversion_details: None,
     };
@@ -822,6 +826,7 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
             nostr_zap_request: lnurl_receive_metadata.nostr_zap_request.clone(),
             payment_hash: lnurl_receive_payment_hash.clone(),
             sender_comment: lnurl_receive_metadata.sender_comment.clone(),
+            lightning_address: lnurl_receive_metadata.lightning_address.clone(),
         }])
         .await
         .unwrap();
@@ -1016,6 +1021,7 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
                     (Some(r_info), Some(e_info)) => {
                         assert_eq!(r_info.nostr_zap_request, e_info.nostr_zap_request);
                         assert_eq!(r_info.sender_comment, e_info.sender_comment);
+                        assert_eq!(r_info.lightning_address, e_info.lightning_address);
                     }
                     (None, None) => {}
                     _ => panic!(
@@ -1025,10 +1031,20 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
                 }
             }
             (
-                Some(PaymentDetails::Withdraw { tx_id: r_tx_id }),
-                Some(PaymentDetails::Withdraw { tx_id: e_tx_id }),
+                Some(PaymentDetails::Withdraw {
+                    tx_id: r_tx_id,
+                    vout: r_vout,
+                    destination_address: r_destination_address,
+                }),
+                Some(PaymentDetails::Withdraw {
+                    tx_id: e_tx_id,
+                    vout: e_vout,
+                    destination_address: e_destination_address,
+                }),
             ) => {
                 assert_eq!(r_tx_id, e_tx_id);
+                assert_eq!(r_vout, e_vout);
+                assert_eq!(r_destination_address, e_destination_address);
             }
             (
                 Some(PaymentDetails::Deposit {
@@ -1129,6 +1145,7 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
             nostr_zap_receipt: Some(
                 r#"{"kind":9735,"content":"zap receipt","tags":[]}"#.to_string(),
             ),
+            lightning_address: Some("alice@example.com".to_string()),
         }])
         .await
         .unwrap();
@@ -1158,6 +1175,11 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
                 metadata.nostr_zap_receipt,
                 Some(r#"{"kind":9735,"content":"zap receipt","tags":[]}"#.to_string()),
                 "Nostr zap receipt should match"
+            );
+            assert_eq!(
+                metadata.lightning_address,
+                Some("alice@example.com".to_string()),
+                "Lightning address should match"
             );
         }
         _ => panic!("Expected Lightning payment with lnurl receive metadata"),
@@ -1223,12 +1245,14 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
                 sender_comment: Some("Nice work!".to_string()),
                 nostr_zap_request: None,
                 nostr_zap_receipt: None,
+                lightning_address: Some("bob@example.com".to_string()),
             },
             SetLnurlMetadataItem {
                 payment_hash: "zaphash3".to_string(),
                 sender_comment: None,
                 nostr_zap_request: Some(r#"{"kind":9734,"content":"zap3"}"#.to_string()),
                 nostr_zap_receipt: None,
+                lightning_address: None,
             },
         ])
         .await
@@ -1254,6 +1278,11 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
                 metadata.nostr_zap_request, None,
                 "Second payment should not have zap request"
             );
+            assert_eq!(
+                metadata.lightning_address,
+                Some("bob@example.com".to_string()),
+                "Second payment should have Lightning address"
+            );
         }
         _ => panic!("Expected Lightning payment with lnurl receive metadata"),
     }
@@ -1276,6 +1305,40 @@ pub async fn test_storage(storage: Box<dyn Storage>) {
                 metadata.nostr_zap_request,
                 Some(r#"{"kind":9734,"content":"zap3"}"#.to_string()),
                 "Third payment should have zap request"
+            );
+            assert_eq!(
+                metadata.lightning_address, None,
+                "Third payment should not have Lightning address"
+            );
+        }
+        _ => panic!("Expected Lightning payment with lnurl receive metadata"),
+    }
+
+    storage
+        .set_lnurl_metadata(vec![SetLnurlMetadataItem {
+            payment_hash: "zaphash3".to_string(),
+            sender_comment: None,
+            nostr_zap_request: Some(r#"{"kind":9734,"content":"zap3"}"#.to_string()),
+            nostr_zap_receipt: None,
+            lightning_address: Some("carol@example.com".to_string()),
+        }])
+        .await
+        .unwrap();
+
+    let updated_zap3 = storage
+        .get_payment_by_id(lightning_zap_payment3.id.clone())
+        .await
+        .unwrap();
+
+    match updated_zap3.details {
+        Some(PaymentDetails::Lightning {
+            lnurl_receive_metadata: Some(metadata),
+            ..
+        }) => {
+            assert_eq!(
+                metadata.lightning_address,
+                Some("carol@example.com".to_string()),
+                "Setting metadata again should replace the Lightning address"
             );
         }
         _ => panic!("Expected Lightning payment with lnurl receive metadata"),
@@ -1861,6 +1924,7 @@ pub async fn test_instant_claim_status(storage: Box<dyn Storage>) {
         .unwrap();
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn test_deposit_max_claim_fee(storage: Box<dyn Storage>) {
     // A freshly-added deposit has no ceiling of its own, so the configured one
     // applies.
@@ -1875,18 +1939,49 @@ pub async fn test_deposit_max_claim_fee(storage: Box<dyn Storage>) {
     // Every variant round-trips: each encodes differently, so one standing in for
     // the others would leave two encodings unexercised.
     for max_fee in [
-        MaxFee::Fixed { amount: 25_000 },
-        MaxFee::Rate {
-            sat_per_vbyte: 12,
+        MaxFee {
+            onchain: MaxOnchainFee::Fixed { amount: 25_000 },
             proportional_ppm: None,
+            fixed_sats: None,
         },
-        MaxFee::Rate {
-            sat_per_vbyte: 12,
+        MaxFee {
+            onchain: MaxOnchainFee::Fixed { amount: 25_000 },
+            proportional_ppm: Some(500),
+            fixed_sats: None,
+        },
+        MaxFee {
+            onchain: MaxOnchainFee::Rate { sat_per_vbyte: 12 },
+            proportional_ppm: None,
+            fixed_sats: None,
+        },
+        MaxFee {
+            onchain: MaxOnchainFee::Rate { sat_per_vbyte: 12 },
             proportional_ppm: Some(750),
+            fixed_sats: None,
         },
-        MaxFee::NetworkRecommended {
-            leeway_sat_per_vbyte: 3,
+        MaxFee {
+            onchain: MaxOnchainFee::NetworkRecommended {
+                leeway_sat_per_vbyte: 3,
+            },
             proportional_ppm: Some(1_000),
+            fixed_sats: None,
+        },
+        MaxFee {
+            onchain: MaxOnchainFee::Fixed { amount: 25_000 },
+            proportional_ppm: None,
+            fixed_sats: Some(500),
+        },
+        MaxFee {
+            onchain: MaxOnchainFee::Rate { sat_per_vbyte: 1 },
+            proportional_ppm: None,
+            fixed_sats: Some(500),
+        },
+        MaxFee {
+            onchain: MaxOnchainFee::NetworkRecommended {
+                leeway_sat_per_vbyte: 3,
+            },
+            proportional_ppm: Some(1_000),
+            fixed_sats: Some(500),
         },
     ] {
         storage
@@ -1920,7 +2015,11 @@ pub async fn test_deposit_max_claim_fee(storage: Box<dyn Storage>) {
     let deposits = storage.list_deposits().await.unwrap();
     assert_eq!(deposits[0].max_claim_fee, None);
 
-    let ceiling = MaxFee::Fixed { amount: 7_000 };
+    let ceiling = MaxFee {
+        onchain: MaxOnchainFee::Fixed { amount: 7_000 },
+        proportional_ppm: None,
+        fixed_sats: None,
+    };
     storage
         .update_deposit(
             "tx_max_fee".to_string(),
@@ -2206,7 +2305,7 @@ pub async fn test_payment_status_filtering(storage: Box<dyn Storage>) {
 
 #[allow(clippy::too_many_lines)]
 pub async fn test_asset_filtering(storage: Box<dyn Storage>) {
-    use crate::models::TokenMetadata;
+    use crate::models::PaymentTokenMetadata;
 
     // Create payments with different asset types
     let spark_payment = Payment {
@@ -2255,7 +2354,7 @@ pub async fn test_asset_filtering(storage: Box<dyn Storage>) {
         timestamp: 3000,
         method: PaymentMethod::Token,
         details: Some(PaymentDetails::Token {
-            metadata: TokenMetadata {
+            metadata: PaymentTokenMetadata {
                 identifier: "token_id_1".to_string(),
                 issuer_public_key: "pubkey".to_string(),
                 name: "Token 1".to_string(),
@@ -2282,6 +2381,8 @@ pub async fn test_asset_filtering(storage: Box<dyn Storage>) {
         method: PaymentMethod::Withdraw,
         details: Some(PaymentDetails::Withdraw {
             tx_id: "withdraw_tx_1".to_string(),
+            vout: 0,
+            destination_address: "bcrt1p_withdraw_1_destination".to_string(),
         }),
         conversion_details: None,
     };
@@ -2360,6 +2461,36 @@ pub async fn test_asset_filtering(storage: Box<dyn Storage>) {
         .await
         .unwrap();
     assert_eq!(token_no_match.len(), 0);
+
+    let spark = crate::StoragePaymentDetailsFilter::Spark {
+        htlc_status: None,
+        conversion_filter: None,
+    };
+    let lightning = crate::StoragePaymentDetailsFilter::Lightning {
+        htlc_status: None,
+        conversion_filter: None,
+    };
+    let token = crate::StoragePaymentDetailsFilter::Token {
+        tx_type: None,
+        tx_hash: None,
+        conversion_filter: None,
+    };
+    for (filters, expected) in [
+        (vec![spark.clone()], vec!["spark_1"]),
+        (vec![lightning.clone()], vec!["lightning_1"]),
+        (vec![token], vec!["token_1"]),
+        (vec![spark, lightning], vec!["lightning_1", "spark_1"]),
+    ] {
+        let listed = storage
+            .list_payments(StorageListPaymentsRequest {
+                payment_details_filter: Some(filters.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, expected, "{filters:?}");
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2560,7 +2691,7 @@ pub async fn test_conversion_filtering(storage: Box<dyn Storage>) {
         timestamp: 1000,
         method: PaymentMethod::Token,
         details: Some(PaymentDetails::Token {
-            metadata: crate::TokenMetadata {
+            metadata: crate::PaymentTokenMetadata {
                 identifier: "token1".to_string(),
                 issuer_public_key: "pubkey1".to_string(),
                 name: "Test Token".to_string(),
@@ -2777,6 +2908,7 @@ pub async fn test_conversion_filtering(storage: Box<dyn Storage>) {
             estimated_out: 99_500_000,
             delivered_amount: None,
             external_tx_hash: None,
+            refund_tx_hash: None,
             status: crate::ConversionStatus::Pending,
             fee_amount: Some(500_000),
             service_fee_amount: Some(500),
@@ -2825,6 +2957,7 @@ pub async fn test_conversion_filtering(storage: Box<dyn Storage>) {
             estimated_out: 50_000_000,
             delivered_amount: None,
             external_tx_hash: Some("3hNfQ8xLpQqZ1vJm5rWt7YkC2dGbApS9eFhNzUvXwR4t".to_string()),
+            refund_tx_hash: None,
             status: crate::ConversionStatus::Completed,
             fee_amount: Some(500_000),
             service_fee_amount: Some(250),
@@ -2863,6 +2996,75 @@ pub async fn test_conversion_filtering(storage: Box<dyn Storage>) {
         .await
         .unwrap();
 
+    // Add a refunded Orchestra receive (should NOT match OrchestraPending).
+    // Nothing arrived over Spark, so the row carries only the conversion.
+    let orchestra_refunded_metadata = PaymentMetadata {
+        conversion_info: Some(crate::ConversionInfo::Orchestra {
+            order_id: "ord_345".to_string(),
+            quote_id: "q_678".to_string(),
+            chain: "base".to_string(),
+            chain_id: Some("8453".to_string()),
+            asset: "USDC".to_string(),
+            recipient_address: "spark1recipient".to_string(),
+            asset_amount_in: Some(2_000_000),
+            estimated_out: 3_000,
+            delivered_amount: None,
+            external_tx_hash: Some("0xdeposit".to_string()),
+            refund_tx_hash: Some("0xrefund".to_string()),
+            status: crate::ConversionStatus::Refunded,
+            fee_amount: Some(20_000),
+            service_fee_amount: Some(20_000),
+            service_fee_asset: Some("USDC".to_string()),
+            service_fee_asset_decimals: Some(6),
+            read_token: None,
+            asset_decimals: 6,
+            asset_contract: Some("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".to_string()),
+        }),
+        ..Default::default()
+    };
+    let orchestra_refunded_payment = Payment {
+        id: "q_678".to_string(),
+        payment_type: PaymentType::Receive,
+        status: PaymentStatus::Failed,
+        amount: 3_000,
+        fees: 0,
+        timestamp: 6000,
+        method: PaymentMethod::Spark,
+        details: Some(PaymentDetails::Spark {
+            invoice_details: None,
+            htlc_details: None,
+            conversion_info: None,
+        }),
+        conversion_details: None,
+    };
+    storage
+        .insert_payment_metadata("q_678".to_string(), orchestra_refunded_metadata)
+        .await
+        .unwrap();
+    storage
+        .apply_payment_update(orchestra_refunded_payment)
+        .await
+        .unwrap();
+    let refunded = storage
+        .get_payment_by_id("q_678".to_string())
+        .await
+        .unwrap();
+    assert_eq!(refunded.status, PaymentStatus::Failed);
+    let Some(PaymentDetails::Spark {
+        conversion_info:
+            Some(crate::ConversionInfo::Orchestra {
+                status,
+                refund_tx_hash,
+                ..
+            }),
+        ..
+    }) = refunded.details
+    else {
+        panic!("Expected Spark details with Orchestra conversion info");
+    };
+    assert_eq!(status, crate::ConversionStatus::Refunded);
+    assert_eq!(refund_tx_hash.as_deref(), Some("0xrefund"));
+
     // OrchestraPending should return only the pending orchestra payment
     let orchestra_pending_filter = storage
         .list_payments(StorageListPaymentsRequest {
@@ -2891,7 +3093,7 @@ pub async fn test_conversion_filtering(storage: Box<dyn Storage>) {
     assert_eq!(amm_only.len(), 1);
     assert_eq!(amm_only[0].id, "without_refund");
 
-    // No filter should return all spark payments (original 2 + 2 orchestra = 4)
+    // No filter should return all spark payments (original 2 + 3 orchestra = 5)
     let all_spark_with_orchestra = storage
         .list_payments(StorageListPaymentsRequest {
             payment_details_filter: Some(vec![crate::StoragePaymentDetailsFilter::Spark {
@@ -2902,118 +3104,62 @@ pub async fn test_conversion_filtering(storage: Box<dyn Storage>) {
         })
         .await
         .unwrap();
-    assert_eq!(all_spark_with_orchestra.len(), 4);
+    assert_eq!(all_spark_with_orchestra.len(), 5);
 
-    // -----------------------------------------------------------------
-    // Boltz-specific filter tests
-    //
-    // The Boltz conversion lives on the Lightning leg (the hold-invoice pay),
-    // so it is selected via the Lightning details filter, and the payment row
-    // itself is `Completed` (the LN leg settled) even while the conversion is
-    // still `Pending`.
-    // -----------------------------------------------------------------
-
-    let boltz_conversion = |status: crate::ConversionStatus| crate::ConversionInfo::Boltz {
-        swap_id: "swap_boltz".to_string(),
-        invoice: "lnbc_boltz".to_string(),
-        invoice_amount_sats: 1_013,
-        bridge_ref: None,
-        max_slippage_bps: 100,
-        quote_degraded: false,
-        chain: "Arbitrum One".to_string(),
-        chain_id: Some("42161".to_string()),
-        asset: "USDT".to_string(),
-        recipient_address: "0xrecipient".to_string(),
-        asset_amount_in: Some(664_652),
-        estimated_out: 656_122,
-        delivered_amount: None,
-        status,
-        fee_amount: Some(8_530),
-        service_fee_amount: Some(8_530),
-        service_fee_asset: Some("USDT".to_string()),
-        asset_decimals: 6,
-        asset_contract: None,
-    };
-
-    let boltz_lightning_payment = |id: &str, invoice: &str, ts: u64| Payment {
-        id: id.to_string(),
+    // AmmUnsettled lists pending and refund-needed AMM legs, nested ones too
+    let nested_pending = Payment {
+        id: "amm_pending_child".to_string(),
         payment_type: PaymentType::Send,
         status: PaymentStatus::Completed,
-        amount: 1_013,
-        fees: 6,
-        timestamp: ts,
-        method: PaymentMethod::Lightning,
-        details: Some(PaymentDetails::Lightning {
-            description: Some("Boltz reverse swap".to_string()),
-            invoice: invoice.to_string(),
-            destination_pubkey:
-                "03e9c5157126b8049ad235bdade8db97a473b5760b34781b8c870bd2ba34dbfcf8".to_string(),
-            htlc_details: test_lightning_htlc("boltz_payment_hash"),
-            lnurl_pay_info: None,
-            lnurl_withdraw_info: None,
-            lnurl_receive_metadata: None,
+        amount: 5_000,
+        fees: 0,
+        timestamp: 4000,
+        method: PaymentMethod::Spark,
+        details: Some(PaymentDetails::Spark {
+            invoice_details: None,
+            htlc_details: None,
             conversion_info: None,
         }),
         conversion_details: None,
     };
-
-    // Pending Boltz conversion → should match BoltzPending.
-    storage
-        .apply_payment_update(boltz_lightning_payment(
-            "boltz_pending",
-            "lnbc_boltz_pending",
-            6000,
-        ))
-        .await
-        .unwrap();
+    storage.apply_payment_update(nested_pending).await.unwrap();
     storage
         .insert_payment_metadata(
-            "boltz_pending".to_string(),
+            "amm_pending_child".to_string(),
             PaymentMetadata {
-                conversion_info: Some(boltz_conversion(crate::ConversionStatus::Pending)),
+                parent_payment_id: Some("successful_conversion".to_string()),
+                conversion_info: Some(crate::ConversionInfo::Amm {
+                    pool_id: "orchestra:q_1".to_string(),
+                    conversion_id: "pending_child".to_string(),
+                    status: crate::ConversionStatus::Pending,
+                    fee: None,
+                    purpose: None,
+                    amount_adjustment: None,
+                    degradation: None,
+                }),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-
-    // Completed Boltz conversion → should NOT match BoltzPending.
-    storage
-        .apply_payment_update(boltz_lightning_payment(
-            "boltz_completed",
-            "lnbc_boltz_completed",
-            7000,
-        ))
-        .await
-        .unwrap();
-    storage
-        .insert_payment_metadata(
-            "boltz_completed".to_string(),
-            PaymentMetadata {
-                conversion_info: Some(boltz_conversion(crate::ConversionStatus::Completed)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-    let boltz_pending_filter = storage
+    let unsettled = storage
         .list_payments(StorageListPaymentsRequest {
-            payment_details_filter: Some(vec![crate::StoragePaymentDetailsFilter::Lightning {
+            payment_details_filter: Some(vec![crate::StoragePaymentDetailsFilter::Spark {
                 htlc_status: None,
-                conversion_filter: Some(crate::persist::ConversionFilter::BoltzPending),
+                conversion_filter: Some(crate::persist::ConversionFilter::AmmUnsettled),
             }]),
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(boltz_pending_filter.len(), 1);
-    assert_eq!(boltz_pending_filter[0].id, "boltz_pending");
+    let mut unsettled_ids: Vec<&str> = unsettled.iter().map(|p| p.id.as_str()).collect();
+    unsettled_ids.sort_unstable();
+    assert_eq!(unsettled_ids, vec!["amm_pending_child", "without_refund"]);
 }
 
 #[allow(clippy::too_many_lines)]
 pub async fn test_token_transaction_type_filtering(storage: Box<dyn Storage>) {
-    let token_metadata = TokenMetadata {
+    let token_metadata = PaymentTokenMetadata {
         identifier: "token123".to_string(),
         issuer_public_key: "02abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab"
             .to_string(),
@@ -3075,9 +3221,54 @@ pub async fn test_token_transaction_type_filtering(storage: Box<dyn Storage>) {
         }),
         conversion_details: None,
     };
+    // Non-token payment (should never appear in Token filters)
+    let lightning_payment = Payment {
+        id: "lightning_4".to_string(),
+        payment_type: PaymentType::Send,
+        status: PaymentStatus::Completed,
+        amount: 40_000,
+        fees: 400,
+        timestamp: 4000,
+        method: PaymentMethod::Lightning,
+        details: Some(PaymentDetails::Lightning {
+            invoice: "lnbc_token_test".to_string(),
+            destination_pubkey: "pubkey_token_test".to_string(),
+            htlc_details: SparkHtlcDetails {
+                payment_hash: "hash_token_test".to_string(),
+                preimage: Some("preimage_token_test".to_string()),
+                expiry_time: 1_700_000_000,
+                status: SparkHtlcStatus::PreimageShared,
+            },
+            description: None,
+            lnurl_pay_info: None,
+            lnurl_withdraw_info: None,
+            lnurl_receive_metadata: None,
+            conversion_info: None,
+        }),
+        conversion_details: None,
+    };
     storage.apply_payment_update(payment1).await.unwrap();
     storage.apply_payment_update(payment2).await.unwrap();
     storage.apply_payment_update(payment3).await.unwrap();
+    storage
+        .apply_payment_update(lightning_payment)
+        .await
+        .unwrap();
+
+    // Test filter with no sub-filter: all token payments, no others
+    let token_filter = storage
+        .list_payments(StorageListPaymentsRequest {
+            payment_details_filter: Some(vec![crate::StoragePaymentDetailsFilter::Token {
+                tx_type: None,
+                tx_hash: None,
+                conversion_filter: None,
+            }]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(token_filter.len(), 3);
+    assert!(token_filter.iter().all(|p| p.id != "lightning_4"));
 
     // Test filter by transaction type
     let transfer_filter = storage
@@ -3409,6 +3600,136 @@ pub async fn test_sort_order(storage: Box<dyn Storage>) {
     assert_eq!(desc_explicit[2].id, "sort_1");
 }
 
+/// Payments that share a timestamp are ordered by id, the same way on every
+/// page, so paging lists each payment exactly once.
+pub async fn test_paged_payments_with_tied_timestamps(storage: Box<dyn Storage>) {
+    // Stored out of id order, so an order that falls back to storage order shows.
+    let stored = [
+        ("tie_3", 2_000),
+        ("tie_newer", 3_000),
+        ("tie_0", 2_000),
+        ("tie_5", 2_000),
+        ("tie_older", 1_000),
+        ("tie_1", 2_000),
+        ("tie_4", 2_000),
+        ("tie_2", 2_000),
+    ];
+    for (id, timestamp) in stored {
+        storage
+            .apply_payment_update(Payment {
+                id: id.to_string(),
+                payment_type: PaymentType::Send,
+                status: PaymentStatus::Completed,
+                amount: 1_000,
+                fees: 0,
+                timestamp,
+                method: PaymentMethod::Spark,
+                details: Some(PaymentDetails::Spark {
+                    invoice_details: None,
+                    htlc_details: None,
+                    conversion_info: None,
+                }),
+                conversion_details: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let newest_first = [
+        "tie_newer",
+        "tie_5",
+        "tie_4",
+        "tie_3",
+        "tie_2",
+        "tie_1",
+        "tie_0",
+        "tie_older",
+    ];
+    for sort_ascending in [false, true] {
+        let mut listed = Vec::new();
+        for offset in [0, 3, 6] {
+            let page = storage
+                .list_payments(StorageListPaymentsRequest {
+                    sort_ascending: Some(sort_ascending),
+                    offset: Some(offset),
+                    limit: Some(3),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            listed.extend(page.into_iter().map(|p| p.id));
+        }
+        let mut expected = newest_first.to_vec();
+        if sort_ascending {
+            expected.reverse();
+        }
+        assert_eq!(listed, expected, "sort_ascending: {sort_ascending}");
+    }
+}
+
+/// The offset skips payments that match the filter, not every stored payment.
+pub async fn test_filtered_payments_offset(storage: Box<dyn Storage>) {
+    // Five Spark payments sit newer than ten Lightning ones.
+    for i in 0..15u64 {
+        let details = if i < 10 {
+            PaymentDetails::Lightning {
+                invoice: format!("lnbc_offset_{i}"),
+                destination_pubkey: "pubkey".to_string(),
+                htlc_details: test_lightning_htlc(&format!("offset_hash_{i}")),
+                description: None,
+                lnurl_pay_info: None,
+                lnurl_withdraw_info: None,
+                lnurl_receive_metadata: None,
+                conversion_info: None,
+            }
+        } else {
+            PaymentDetails::Spark {
+                invoice_details: None,
+                htlc_details: None,
+                conversion_info: None,
+            }
+        };
+        let method = if i < 10 {
+            PaymentMethod::Lightning
+        } else {
+            PaymentMethod::Spark
+        };
+        storage
+            .apply_payment_update(Payment {
+                id: format!("offset_{i}"),
+                payment_type: PaymentType::Send,
+                status: PaymentStatus::Completed,
+                amount: 1_000,
+                fees: 0,
+                timestamp: 1_000_u64.saturating_add(i),
+                method,
+                details: Some(details),
+                conversion_details: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let lightning_page = |offset| StorageListPaymentsRequest {
+        payment_details_filter: Some(vec![crate::StoragePaymentDetailsFilter::Lightning {
+            htlc_status: None,
+            conversion_filter: None,
+        }]),
+        offset: Some(offset),
+        limit: Some(3),
+        ..Default::default()
+    };
+    let ids = |payments: Vec<Payment>| payments.into_iter().map(|p| p.id).collect::<Vec<_>>();
+
+    let page1 = ids(storage.list_payments(lightning_page(0)).await.unwrap());
+    let page2 = ids(storage.list_payments(lightning_page(3)).await.unwrap());
+    let last = ids(storage.list_payments(lightning_page(9)).await.unwrap());
+    assert_eq!(page1, ["offset_9", "offset_8", "offset_7"]);
+    assert_eq!(page2, ["offset_6", "offset_5", "offset_4"]);
+    assert_eq!(last, ["offset_0"]);
+}
+
+#[allow(clippy::too_many_lines)]
 pub async fn test_payment_metadata(storage: Box<dyn Storage>) {
     let cache = ObjectCacheRepository::new(storage.into());
 
@@ -3470,6 +3791,69 @@ pub async fn test_payment_metadata(storage: Box<dyn Storage>) {
         .await
         .unwrap();
     assert!(deleted.is_none());
+
+    // An invoice runs past 255 characters, the longest MySQL key.
+    let invoice = "s".repeat(300);
+    cache
+        .save_payment_metadata(&invoice, &metadata1)
+        .await
+        .unwrap();
+    let fetched = cache
+        .fetch_payment_metadata(&invoice)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.lnurl_description.as_deref(), Some("desc1"));
+    cache.delete_payment_metadata(&invoice).await.unwrap();
+    assert!(
+        cache
+            .fetch_payment_metadata(&invoice)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    cache
+        .save_conversion_delivery_metadata(&invoice, &metadata1)
+        .await
+        .unwrap();
+    let fetched = cache
+        .fetch_conversion_delivery_metadata(&invoice)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.lnurl_description.as_deref(), Some("desc1"));
+    cache
+        .delete_conversion_delivery_metadata(&invoice)
+        .await
+        .unwrap();
+    assert!(
+        cache
+            .fetch_conversion_delivery_metadata(&invoice)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The highest amount saved for a payment hash is kept until it is deleted.
+    let payment_hash = sha256::Hash::hash(b"preimage");
+    let other_hash = sha256::Hash::hash(b"another preimage");
+    for (saved, expected) in [(1_000, 1_000), (500, 1_000), (2_000, 2_000)] {
+        cache
+            .save_hodl_invoice_amount(&payment_hash, saved)
+            .await
+            .unwrap();
+        let kept = cache.fetch_hodl_invoice_amount(&payment_hash).await;
+        assert_eq!(kept.unwrap(), Some(expected));
+    }
+    let other = cache.fetch_hodl_invoice_amount(&other_hash).await;
+    assert_eq!(other.unwrap(), None);
+    cache
+        .delete_hodl_invoice_amount(&payment_hash)
+        .await
+        .unwrap();
+    let deleted = cache.fetch_hodl_invoice_amount(&payment_hash).await;
+    assert_eq!(deleted.unwrap(), None);
 }
 
 pub async fn test_payment_details_update_persistence(storage: Box<dyn Storage>) {
@@ -3548,6 +3932,69 @@ pub async fn test_payment_details_update_persistence(storage: Box<dyn Storage>) 
     );
 }
 
+fn withdraw_payment(id: &str, vout: u32, destination_address: &str) -> Payment {
+    Payment {
+        id: id.to_string(),
+        payment_type: PaymentType::Send,
+        status: PaymentStatus::Completed,
+        amount: 10_000,
+        fees: 100,
+        timestamp: 1_700_000_000,
+        method: PaymentMethod::Withdraw,
+        details: Some(PaymentDetails::Withdraw {
+            tx_id: format!("{id}_tx"),
+            vout,
+            destination_address: destination_address.to_string(),
+        }),
+        conversion_details: None,
+    }
+}
+
+async fn stored_withdraw_details(storage: &dyn Storage, id: &str) -> (String, u32, String) {
+    let payment = storage.get_payment_by_id(id.to_string()).await.unwrap();
+    let Some(PaymentDetails::Withdraw {
+        tx_id,
+        vout,
+        destination_address,
+    }) = payment.details
+    else {
+        panic!(
+            "expected withdraw details for {id}, got {:?}",
+            payment.details
+        );
+    };
+    (tx_id, vout, destination_address)
+}
+
+pub async fn test_withdraw_details(storage: Box<dyn Storage>) {
+    storage
+        .apply_payment_update(withdraw_payment("withdraw", 1, "bcrt1p_destination"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_withdraw_details(storage.as_ref(), "withdraw").await,
+        (
+            "withdraw_tx".to_string(),
+            1,
+            "bcrt1p_destination".to_string()
+        )
+    );
+
+    // After an upgrade, the SDK rewrites past withdrawals with this kind of update.
+    storage
+        .apply_payment_update(withdraw_payment("withdraw", 0, "sprt1q_destination"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_withdraw_details(storage.as_ref(), "withdraw").await,
+        (
+            "withdraw_tx".to_string(),
+            0,
+            "sprt1q_destination".to_string()
+        )
+    );
+}
+
 pub async fn test_payment_terminal_status_is_not_replaced(storage: Box<dyn Storage>) {
     let mut payment = Payment {
         id: "payment_terminal_guard".to_string(),
@@ -3597,8 +4044,53 @@ pub async fn test_payment_terminal_status_is_not_replaced(storage: Box<dyn Stora
         .await
         .unwrap();
 
-    let stored_payment = storage.get_payment_by_id(payment.id).await.unwrap();
+    let stored_payment = storage.get_payment_by_id(payment.id.clone()).await.unwrap();
     assert_eq!(stored_payment.status, PaymentStatus::Completed);
+
+    // Every stored status against every incoming one.
+    for stored in all_payment_statuses() {
+        for incoming in all_payment_statuses() {
+            let mut pair = payment.clone();
+            pair.id = format!("payment_terminal_guard_{stored}_{incoming}");
+            pair.status = stored;
+            assert!(storage.apply_payment_update(pair.clone()).await.unwrap());
+
+            pair.status = incoming;
+            let should_emit = storage.apply_payment_update(pair.clone()).await.unwrap();
+            let (expect_emit, expect_status) = expected_status_update(stored, incoming);
+            assert_eq!(should_emit, expect_emit, "{stored} then {incoming}: emit");
+            let kept = storage.get_payment_by_id(pair.id).await.unwrap().status;
+            assert_eq!(
+                kept, expect_status,
+                "{stored} then {incoming}: stored status"
+            );
+        }
+    }
+}
+
+fn all_payment_statuses() -> [PaymentStatus; 3] {
+    // Fails to compile when a status is added, until it is listed below.
+    match PaymentStatus::Pending {
+        PaymentStatus::Pending | PaymentStatus::Completed | PaymentStatus::Failed => {}
+    }
+    [
+        PaymentStatus::Pending,
+        PaymentStatus::Completed,
+        PaymentStatus::Failed,
+    ]
+}
+
+/// Whether a payment stored as `stored` and updated to `incoming` emits an event, and
+/// the status it keeps. Written out rather than derived from `is_final`, so that a
+/// change to the rule shows up here.
+fn expected_status_update(stored: PaymentStatus, incoming: PaymentStatus) -> (bool, PaymentStatus) {
+    if stored == incoming {
+        return (false, stored);
+    }
+    match stored {
+        PaymentStatus::Pending => (true, incoming),
+        PaymentStatus::Completed | PaymentStatus::Failed => (false, stored),
+    }
 }
 
 /// Tests that `insert_payment_metadata` preserves existing fields when updating with partial data.
@@ -3892,6 +4384,22 @@ pub async fn test_lightning_htlc_details_and_status_filtering(storage: Box<dyn S
     assert!(all_htlc.iter().any(|p| p.id == "htlc_waiting"));
     assert!(all_htlc.iter().any(|p| p.id == "htlc_claimed"));
     assert!(all_htlc.iter().any(|p| p.id == "regular_ln"));
+
+    // Filter: no htlc_status, or an empty list → all Lightning payments, no others
+    for htlc_status in [None, Some(vec![])] {
+        let lightning = storage
+            .list_payments(StorageListPaymentsRequest {
+                payment_details_filter: Some(vec![crate::StoragePaymentDetailsFilter::Lightning {
+                    htlc_status: htlc_status.clone(),
+                    conversion_filter: None,
+                }]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(lightning.len(), 3, "htlc_status: {htlc_status:?}");
+        assert!(lightning.iter().all(|p| p.id != "spark_1"));
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4018,6 +4526,59 @@ pub async fn test_contacts_crud(storage: Box<dyn Storage>) {
         .unwrap();
     assert_eq!(page2.len(), 2);
     assert_ne!(page1[0].id, page2[0].id);
+}
+
+/// Contacts that share a name are ordered by id, the same way on every page,
+/// so paging lists each contact exactly once.
+pub async fn test_paged_contacts_with_tied_names(storage: Box<dyn Storage>) {
+    use crate::{Contact, ListContactsRequest};
+
+    // Stored out of id order, so an order that falls back to storage order shows.
+    let stored = [
+        ("tie_3", "Bob"),
+        ("tie_carol", "Carol"),
+        ("tie_0", "Bob"),
+        ("tie_4", "Bob"),
+        ("tie_alice", "Alice"),
+        ("tie_1", "Bob"),
+        ("tie_2", "Bob"),
+    ];
+    for (id, name) in stored {
+        storage
+            .insert_contact(Contact {
+                id: id.to_string(),
+                name: name.to_string(),
+                payment_identifier: format!("{id}@example.com"),
+                created_at: 1000,
+                updated_at: 1000,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut listed = Vec::new();
+    for offset in [0, 3, 6] {
+        let page = storage
+            .list_contacts(ListContactsRequest {
+                offset: Some(offset),
+                limit: Some(3),
+            })
+            .await
+            .unwrap();
+        listed.extend(page.into_iter().map(|c| c.id));
+    }
+    assert_eq!(
+        listed,
+        [
+            "tie_alice",
+            "tie_0",
+            "tie_1",
+            "tie_2",
+            "tie_3",
+            "tie_4",
+            "tie_carol"
+        ]
+    );
 }
 
 /// Storage-layer CRUD for cross-chain swap rows. Exercises the opaque
@@ -4275,6 +4836,37 @@ pub async fn test_conversion_status_persistence(storage: Box<dyn Storage>) {
         fetched.conversion_details.as_ref().unwrap().status,
         crate::ConversionStatus::Completed,
         "conversion_status should be updated to Completed"
+    );
+
+    // --- Test 5: listing filters on conversion_status ---
+    let listed = |statuses: Vec<crate::ConversionStatus>| {
+        let storage = &storage;
+        async move {
+            let mut ids: Vec<String> = storage
+                .list_payments(StorageListPaymentsRequest {
+                    conversion_status_filter: Some(statuses),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            ids.sort();
+            ids
+        }
+    };
+    assert_eq!(
+        listed(vec![crate::ConversionStatus::Pending]).await,
+        vec!["cs_pending"]
+    );
+    assert_eq!(
+        listed(vec![
+            crate::ConversionStatus::Completed,
+            crate::ConversionStatus::RefundNeeded,
+        ])
+        .await,
+        vec!["cs_coalesce", "cs_completed", "cs_refund_needed"]
     );
 }
 

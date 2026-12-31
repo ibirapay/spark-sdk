@@ -14,6 +14,10 @@ Configure your domain in the SDK by passing the {{#name lnurl_domain}} parameter
 
 {{#tabs lightning_address:config-lightning-address}}
 
+## Username format
+
+A username has at most 64 characters: `a-z`, `0-9`, `-`, `_` and `.`. It contains at least one letter or digit. It can't start or end with a dot, or contain two dots in a row.
+
 <h2 id="managing-lightning-address">
     <a class="header" href="#managing-lightning-address">Managing Lightning addresses</a>
 </h2>
@@ -54,7 +58,7 @@ The flow has two steps, one method each, run by the current owner and then the n
 
 **Step 1: Current owner (pubkey A)** calls {{#name authorize_lightning_address_transfer}} with the new owner's {{#name identity_pubkey}} (which the new owner obtains via {{#name get_info}}). It returns a {{#name TransferAuthorization}} (carrying the `username`, A's `pubkey`, `signature`, the `domain` the address is registered on, and the `timestamp` it was produced at), which grants B the right to take over the username.
 
-> **Note:** The two owners sign different messages: A's names A as the outgoing owner and B as the incoming one, and B's names the description B is choosing, so neither signature can stand in for the other. Both cover the same `domain` and `timestamp`, so an authorization is only valid on the server it was made for, and only for 10 minutes. Only B can submit the transfer, because the server requires B's own signature alongside A's; A's authorization alone doesn't let any third party move the username.
+> **Note:** The two owners sign different messages: A's names A as the outgoing owner and B as the incoming one, and B's names the description B is choosing, so neither signature can stand in for the other. Both cover the same `domain` and `timestamp`, so an authorization is only valid on the domain it was made for, and only for 10 minutes. Only B can submit the transfer, because the server requires B's own signature alongside A's; A's authorization alone doesn't let any third party move the username.
 
 {{#tabs lightning_address:authorize-lightning-address-transfer}}
 
@@ -86,6 +90,12 @@ When using the SDK on multiple devices, Lightning address changes made on one de
 
 When receiving payments via LNURL-Pay or Lightning addresses, additional metadata may be included with the payment. This metadata is available on the received payment.
 
+### Lightning address
+
+The received payment includes the Lightning address the payment was received on. The address is unset for some payments received before the LNURL server recorded addresses.
+
+{{#tabs lightning_address:access-lightning-address}}
+
 ### Sender comment
 
 If the sender includes a comment with their payment (as defined in [LUD-12](https://github.com/lnurl/luds/blob/luds/12.md)), it will be available on the received payment. This is the message that the sender wrote when making the payment.
@@ -105,4 +115,3 @@ Payments received through your Lightning address support [LUD-21](https://github
 ## Payment notifications
 
 You can receive webhook notifications when your users get paid via their Lightning Address. See [Lightning Address payment notifications](./lnurl_webhooks.md) for details.
-

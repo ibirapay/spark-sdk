@@ -1,4 +1,4 @@
-use std::{rc::Rc, str::FromStr, sync::Arc};
+use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc};
 
 use crate::{
     error::{WasmError, WasmResult},
@@ -19,6 +19,7 @@ use crate::{
             create_mysql_tree_store_with_pool, create_postgres_pool,
             create_postgres_session_store_with_pool, create_postgres_storage_with_pool,
             create_postgres_token_store_with_pool, create_postgres_tree_store_with_pool,
+            end_owned_pool,
         },
     },
     sdk::BreezSdk,
@@ -31,12 +32,12 @@ use breez_sdk_spark::{PrebuiltBackend, SessionStoreAdapter, StorageBackend, iden
 use platform_utils::tokio::sync::OnceCell;
 use wasm_bindgen::prelude::*;
 
-/// Configuration for PostgreSQL storage connection pool.
+/// Configuration for `PostgreSQL` storage connection pool.
 #[derive(Clone, serde::Serialize, serde::Deserialize, tsify_next::Tsify)]
 #[tsify(into_wasm_abi, from_wasm_abi)]
 #[serde(rename_all = "camelCase")]
 pub struct PostgresStorageConfig {
-    /// PostgreSQL connection string (URI format).
+    /// `PostgreSQL` connection string (URI format).
     ///
     /// TLS is controlled by the `sslmode` query parameter: `prefer`,
     /// `require`, and `verify-full` require TLS and verify the server
@@ -62,7 +63,7 @@ fn default_run_migration() -> bool {
     true
 }
 
-/// Creates a default PostgreSQL storage configuration with sensible defaults.
+/// Creates a default `PostgreSQL` storage configuration with sensible defaults.
 ///
 /// Default values (from pg.Pool):
 /// - `maxPoolSize`: 10
@@ -79,7 +80,7 @@ pub fn default_postgres_storage_config(connection_string: &str) -> PostgresStora
     }
 }
 
-/// Controls whether MySQL migrations create database-enforced foreign keys.
+/// Controls whether `MySQL` migrations create database-enforced foreign keys.
 #[derive(
     Clone,
     Copy,
@@ -100,12 +101,12 @@ pub enum MysqlForeignKeyMode {
     Disabled,
 }
 
-/// Configuration for MySQL storage connection pool. Targets MySQL 8.0+.
+/// Configuration for `MySQL` storage connection pool. Targets `MySQL` 8.0+.
 #[derive(Clone, serde::Serialize, serde::Deserialize, tsify_next::Tsify)]
 #[tsify(into_wasm_abi, from_wasm_abi)]
 #[serde(rename_all = "camelCase")]
 pub struct MysqlStorageConfig {
-    /// MySQL connection URL (e.g. `mysql://user:pass@host:3306/dbname`).
+    /// `MySQL` connection URL (e.g. `mysql://user:pass@host:3306/dbname`).
     ///
     /// TLS is controlled by the `ssl-mode` query parameter: `required` and
     /// `verify_identity` verify the server certificate chain and hostname,
@@ -117,7 +118,8 @@ pub struct MysqlStorageConfig {
     pub max_pool_size: u32,
     /// Timeout in seconds for establishing a new connection (0 = no timeout).
     pub create_timeout_secs: u32,
-    /// Timeout in seconds before recycling an idle connection.
+    /// Timeout in seconds before recycling an idle connection. A pool with a
+    /// `maxPoolSize` of 1 never closes its connection.
     pub recycle_timeout_secs: u32,
     /// Whether the SDK should run schema migrations on startup. Set to
     /// `false` when the embedding service owns and migrates the database
@@ -133,7 +135,7 @@ pub struct MysqlStorageConfig {
     pub foreign_key_mode: MysqlForeignKeyMode,
 }
 
-/// Creates a default MySQL storage configuration with sensible defaults.
+/// Creates a default `MySQL` storage configuration with sensible defaults.
 ///
 /// Default values:
 /// - `maxPoolSize`: 10
@@ -155,8 +157,8 @@ pub fn default_mysql_storage_config(connection_string: &str) -> MysqlStorageConf
 /// The built-in storage backend a [`SdkBuilder`] uses.
 #[derive(Clone)]
 enum WasmStorageConfigKind {
-    /// File-based storage rooted at `storage_dir` (IndexedDB in the browser,
-    /// SQLite under Node.js).
+    /// File-based storage rooted at `storage_dir` (`IndexedDB` in the browser,
+    /// `SQLite` under Node.js).
     Default { storage_dir: String },
     /// `PostgreSQL`-backed storage.
     Postgres { config: PostgresStorageConfig },
@@ -174,8 +176,8 @@ pub struct WasmStorageConfig {
     kind: WasmStorageConfigKind,
 }
 
-/// File-based storage rooted at `storageDir` — IndexedDB in the browser,
-/// SQLite under Node.js.
+/// File-based storage rooted at `storageDir`: `IndexedDB` in the browser,
+/// `SQLite` under Node.js.
 #[wasm_bindgen(js_name = "defaultStorage")]
 #[must_use]
 pub fn default_storage_config(storage_dir: String) -> WasmStorageConfig {
@@ -215,23 +217,29 @@ pub async fn default_session_store(
     let network: breez_sdk_spark::Network = network.into();
     let identity_pk = PublicKey::from_str(&identity).map_err(WasmError::new)?;
     let identity_bytes = identity_pk.serialize();
-    let backend = resolve_storage_config(config.clone(), &identity_bytes, &network).await?;
+    // The session store keeps using the pool, so it stays open.
+    let (backend, _) = resolve_storage_config(config.clone(), &identity_bytes, &network).await?;
     let inner =
         breez_sdk_spark::default_session_store(backend, network, identity_bytes.to_vec()).await?;
     Ok(DefaultSessionStore { inner })
+}
+
+enum IdentitySource {
+    Seed(breez_sdk_spark::Seed),
+    Signer(Arc<dyn breez_sdk_spark::signer::ExternalSparkSigner>),
 }
 
 #[wasm_bindgen]
 pub struct SdkBuilder {
     builder: breez_sdk_spark::SdkBuilder,
     network: breez_sdk_spark::Network,
-    seed: breez_sdk_spark::Seed,
+    identity_source: IdentitySource,
     /// Storage backend selected via `withDefaultStorage` / `withStorageBackend`.
     storage_config: Option<WasmStorageConfig>,
     storage: Option<Storage>,
     /// JS Postgres pool supplied via `withSharedContext(ctx_with_pool)`.
     context_postgres_pool: Option<SharedPostgresPool>,
-    /// JS MySQL pool supplied via `withSharedContext(ctx_with_pool)`.
+    /// JS `MySQL` pool supplied via `withSharedContext(ctx_with_pool)`.
     context_mysql_pool: Option<SharedMysqlPool>,
     account_number: Option<u32>,
 }
@@ -245,7 +253,7 @@ impl SdkBuilder {
 
         Self {
             network: config.network,
-            seed: seed.clone(),
+            identity_source: IdentitySource::Seed(seed.clone()),
             builder: breez_sdk_spark::SdkBuilder::new(config, seed),
             storage_config: None,
             storage: None,
@@ -272,7 +280,7 @@ impl SdkBuilder {
 
         Self {
             network: config_core.network,
-            seed: breez_sdk_spark::Seed::Entropy(vec![]), // Placeholder, won't be used
+            identity_source: IdentitySource::Signer(Arc::clone(&spark_signer_adapter)),
             builder: breez_sdk_spark::SdkBuilder::new_with_signer(
                 config_core,
                 signer_adapter,
@@ -307,7 +315,7 @@ impl SdkBuilder {
 
         Self {
             network: config_core.network,
-            seed: breez_sdk_spark::Seed::Entropy(vec![]), // Placeholder, won't be used
+            identity_source: IdentitySource::Signer(Arc::clone(&spark_signer_adapter)),
             builder: breez_sdk_spark::SdkBuilder::new_with_signing_only_signer(
                 config_core,
                 signer_adapter,
@@ -322,6 +330,8 @@ impl SdkBuilder {
     }
 
     #[wasm_bindgen(js_name = "withDefaultStorage")]
+    // Async so that JavaScript keeps receiving a Promise.
+    #[allow(clippy::unused_async)]
     pub async fn with_default_storage(mut self, storage_dir: String) -> WasmResult<Self> {
         self.storage_config = Some(default_storage_config(storage_dir));
         Ok(self)
@@ -377,8 +387,9 @@ impl SdkBuilder {
     #[wasm_bindgen(js_name = "withSharedContext")]
     pub fn with_shared_context(mut self, context: &WasmSdkContext) -> Self {
         self.builder = self.builder.with_shared_context(context.inner.clone());
-        self.context_postgres_pool = context.postgres_pool.clone();
-        self.context_mysql_pool = context.mysql_pool.clone();
+        self.context_postgres_pool
+            .clone_from(&context.postgres_pool);
+        self.context_mysql_pool.clone_from(&context.mysql_pool);
         self
     }
 
@@ -409,7 +420,7 @@ impl SdkBuilder {
         self.builder = self.builder.with_rest_chain_service(
             url,
             api_type.into(),
-            credentials.map(|c| c.into()),
+            credentials.map(std::convert::Into::into),
         );
         self
     }
@@ -440,17 +451,9 @@ impl SdkBuilder {
 
     #[wasm_bindgen(js_name = "build")]
     pub async fn build(mut self) -> WasmResult<BreezSdk> {
-        // Derive the tenant identity from the seed. The JS-side stores use it
-        // to scope every read/write by `user_id`.
-        let identity_bytes = identity_public_key(
-            &self.seed.to_bytes()?,
-            self.network.into(),
-            self.account_number,
-        )
-        .map_err(WasmError::new)?
-        .serialize();
+        let identity_bytes = self.wallet_identity().await?.serialize();
 
-        let custom_storage = match (
+        let (custom_storage, owned_pool): (Arc<dyn StorageBackend>, Option<JsPool>) = match (
             self.storage_config,
             self.storage,
             self.context_postgres_pool,
@@ -459,17 +462,21 @@ impl SdkBuilder {
             (Some(config), None, None, None) => {
                 resolve_storage_config(config, &identity_bytes, &self.network).await?
             }
-            (None, Some(storage), None, None) => Arc::new(PrebuiltBackend::new(
-                Arc::new(WasmStorage { storage }),
+            (None, Some(storage), None, None) => (
+                Arc::new(PrebuiltBackend::new(
+                    Arc::new(WasmStorage { storage }),
+                    None,
+                    None,
+                    None,
+                )),
                 None,
-                None,
-                None,
-            )),
-            (None, None, Some((pool_rc, run_migration, migrated)), None) => {
+            ),
+            (None, None, Some((pool_rc, run_migration, migrated)), None) => (
                 build_postgres_storage_shared(&pool_rc, &identity_bytes, run_migration, &migrated)
-                    .await?
-            }
-            (None, None, None, Some((pool_rc, run_migration, foreign_key_mode, migrated))) => {
+                    .await?,
+                None,
+            ),
+            (None, None, None, Some((pool_rc, run_migration, foreign_key_mode, migrated))) => (
                 build_mysql_storage_shared(
                     &pool_rc,
                     &identity_bytes,
@@ -477,8 +484,9 @@ impl SdkBuilder {
                     run_migration,
                     &migrated,
                 )
-                .await?
-            }
+                .await?,
+                None,
+            ),
             _ => {
                 return Err(WasmError::new(
                     "Exactly one storage source must be set: a storage backend (default, PostgreSQL or MySQL), a custom storage, or a shared context carrying a database pool",
@@ -487,18 +495,43 @@ impl SdkBuilder {
         };
 
         self.builder = self.builder.with_storage_backend(custom_storage);
-        let sdk = self.builder.build().await?;
-        Ok(BreezSdk { sdk: Rc::new(sdk) })
+        match self.builder.build().await {
+            Ok(sdk) => Ok(BreezSdk {
+                sdk: Rc::new(sdk),
+                owned_pool: Cell::new(owned_pool),
+            }),
+            Err(e) => {
+                if let Some(pool) = owned_pool {
+                    end_owned_pool(pool).await;
+                }
+                Err(e.into())
+            }
+        }
+    }
+}
+
+impl SdkBuilder {
+    async fn wallet_identity(&self) -> WasmResult<PublicKey> {
+        match &self.identity_source {
+            IdentitySource::Seed(seed) => {
+                identity_public_key(&seed.to_bytes()?, self.network.into(), self.account_number)
+                    .map_err(WasmError::new)
+            }
+            IdentitySource::Signer(signer) => {
+                Ok(signer.get_identity_public_key().await?.to_public_key()?)
+            }
+        }
     }
 }
 
 /// Resolves a [`WasmStorageConfig`] into a [`StorageBackend`], opening a fresh
-/// database pool for the PostgreSQL / MySQL backends.
+/// database pool for the `PostgreSQL` / `MySQL` backends. Also returns the
+/// `MySQL` pool, which the SDK has to end.
 async fn resolve_storage_config(
     config: WasmStorageConfig,
     identity: &[u8],
     network: &breez_sdk_spark::Network,
-) -> WasmResult<Arc<dyn StorageBackend>> {
+) -> WasmResult<(Arc<dyn StorageBackend>, Option<JsPool>)> {
     match config.kind {
         WasmStorageConfigKind::Default { storage_dir } => {
             let identity_pub_key = PublicKey::from_slice(identity).map_err(WasmError::new)?;
@@ -507,23 +540,35 @@ async fn resolve_storage_config(
             });
             let tree_store_js =
                 default_tree_store(&storage_dir, network, &identity_pub_key).await?;
-            Ok(Arc::new(PrebuiltBackend::new(
-                storage,
-                Some(Arc::new(WasmTreeStore::new(tree_store_js))),
+            Ok((
+                Arc::new(PrebuiltBackend::new(
+                    storage,
+                    Some(Arc::new(WasmTreeStore::new(tree_store_js))),
+                    None,
+                    None,
+                )),
                 None,
-                None,
-            )))
+            ))
         }
         WasmStorageConfigKind::Postgres { config } => {
             let run_migration = config.run_migration;
             let pool = create_postgres_pool(config)?;
-            build_postgres_storage(&pool, identity, run_migration).await
+            Ok((
+                build_postgres_storage(&pool, identity, run_migration).await?,
+                None,
+            ))
         }
         WasmStorageConfigKind::Mysql { config } => {
             let run_migration = config.run_migration;
             let foreign_key_mode = config.foreign_key_mode;
             let pool = create_mysql_pool(config)?;
-            build_mysql_storage(&pool, identity, foreign_key_mode, run_migration).await
+            match build_mysql_storage(&pool, identity, foreign_key_mode, run_migration).await {
+                Ok(backend) => Ok((backend, Some(pool))),
+                Err(e) => {
+                    end_owned_pool(pool).await;
+                    Err(e)
+                }
+            }
         }
     }
 }
@@ -553,7 +598,7 @@ async fn build_postgres_storage_shared(
     build_postgres_storage(pool, identity, false).await
 }
 
-/// Builds the MySQL stores over a context-shared `pool`, running schema
+/// Builds the `MySQL` stores over a context-shared `pool`, running schema
 /// migrations at most once for that pool. See [`build_postgres_storage_shared`].
 async fn build_mysql_storage_shared(
     pool: &Rc<JsPool>,
@@ -698,3 +743,6 @@ extern "C" {
         logger: Option<&Logger>,
     ) -> Result<TreeStoreJs, JsValue>;
 }
+
+#[cfg(test)]
+mod tests;

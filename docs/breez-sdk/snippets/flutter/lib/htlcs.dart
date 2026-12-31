@@ -8,7 +8,7 @@ Future<Payment> sendHtlcPayment(BreezSdk sdk) async {
   // Set the amount you wish the pay the receiver
   BigInt? amountSats = BigInt.from(50000);
   final prepareRequest = PrepareSendPaymentRequest(
-      paymentRequest: PaymentRequest.input(input: paymentRequest),
+      paymentRequest: PaymentRequest.input(paymentRequest),
       amount: amountSats,
       tokenIdentifier: null,
       conversionOptions: null,
@@ -17,7 +17,7 @@ Future<Payment> sendHtlcPayment(BreezSdk sdk) async {
 
   // If the fees are acceptable, continue to create the HTLC Payment
   final paymentMethod = prepareResponse.paymentMethod;
-  if (paymentMethod is SendPaymentMethod_SparkAddress) {
+  if (paymentMethod is SparkAddressSendPaymentMethod) {
     final fee = paymentMethod.fee;
     print("Fees: $fee sats");
   }
@@ -30,7 +30,7 @@ Future<Payment> sendHtlcPayment(BreezSdk sdk) async {
   // Set the HTLC options
   final htlcOptions = SparkHtlcOptions(
       paymentHash: paymentHash, expiryDurationSecs: BigInt.from(1000));
-  final options = SendPaymentOptions.sparkAddress(htlcOptions: htlcOptions);
+  final options = SendPaymentOptions.sparkAddress(htlcOptions);
 
   final request =
       SendPaymentRequest(prepareResponse: prepareResponse, options: options);
@@ -50,10 +50,12 @@ Future<void> receiveHodlInvoicePayment(BreezSdk sdk) async {
   final response = await sdk.receivePayment(
       request: ReceivePaymentRequest(
           paymentMethod: ReceivePaymentMethod.bolt11Invoice(
-              description: "HODL invoice",
+              description: Bolt11InvoiceDescription.memo("HODL invoice"),
               amountSats: BigInt.from(50000),
               expirySecs: null,
-              paymentHash: paymentHash)));
+              paymentHash: paymentHash,
+              receiverIdentityPublicKey: null,
+              preimage: null)));
 
   final invoice = response.paymentRequest;
   print("HODL invoice: $invoice");
@@ -68,10 +70,9 @@ Future<List<Payment>> listClaimableHtlcPayments(BreezSdk sdk) async {
     paymentDetailsFilter: [
       PaymentDetailsFilter.spark(
         htlcStatus: [SparkHtlcStatus.waitingForPreimage],
+        conversionRefundNeeded: null,
       ),
-      PaymentDetailsFilter.lightning(
-        htlcStatus: [SparkHtlcStatus.waitingForPreimage],
-      ),
+      PaymentDetailsFilter.lightning([SparkHtlcStatus.waitingForPreimage]),
     ],
   );
 
@@ -80,9 +81,9 @@ Future<List<Payment>> listClaimableHtlcPayments(BreezSdk sdk) async {
 
   for (final payment in payments) {
     final details = payment.details;
-    if (details is PaymentDetails_Spark && details.htlcDetails != null) {
+    if (details is SparkPaymentDetails && details.htlcDetails != null) {
       print("Spark HTLC expiry time: ${details.htlcDetails!.expiryTime}");
-    } else if (details is PaymentDetails_Lightning) {
+    } else if (details is LightningPaymentDetails) {
       print("Lightning HTLC expiry time: ${details.htlcDetails.expiryTime}");
     }
   }
@@ -90,11 +91,32 @@ Future<List<Payment>> listClaimableHtlcPayments(BreezSdk sdk) async {
   return payments;
 }
 
+Future<List<HtlcPayment>> fetchHtlcPayments(BreezSdk sdk) async {
+  // ANCHOR: fetch-htlc-payments
+  String paymentHash = "<payment hash hex>";
+  final response = await sdk.fetchHtlcPayments(
+      request: FetchHtlcPaymentsRequest(paymentHash: paymentHash));
+  final payments = response.payments;
+
+  for (final payment in payments) {
+    print("HTLC payment ID: ${payment.id}");
+  }
+  // ANCHOR_END: fetch-htlc-payments
+  return payments;
+}
+
 Future<Payment> claimHtlcPayment(BreezSdk sdk) async {
   // ANCHOR: claim-htlc-payment
   String preimage = "<preimage hex>";
+  // Optionally, set the ID of the payment to claim
+  String? optionalTransferId = "<payment id>";
+  // Optionally, set the least you expect to receive
+  BigInt? optionalMinAmountSats = BigInt.from(50000);
   final response = await sdk.claimHtlcPayment(
-      request: ClaimHtlcPaymentRequest(preimage: preimage));
+      request: ClaimHtlcPaymentRequest(
+          preimage: preimage,
+          transferId: optionalTransferId,
+          minAmountSats: optionalMinAmountSats));
   final payment = response.payment;
   // ANCHOR_END: claim-htlc-payment
   return payment;

@@ -8,22 +8,22 @@ from breez_sdk_spark import (
     AssetFilter,
     AuthorizeTransferRequest,
     BatchRecipient,
-    BridgeFromCashAppRequest,
-    BridgeToCashAppRequest,
+    Bolt11InvoiceDescription,
     BuyBitcoinRequest,
     CheckLightningAddressRequest,
     ClaimDepositRequest,
     ClaimHtlcPaymentRequest,
+    FetchHtlcPaymentsRequest,
     ClaimTransferRequest,
     ConversionOptions,
     ConversionType,
     CrossChainFeeMode,
     CrossChainRouteFilter,
-    DeliveryMethod,
     Fee,
     FeePolicy,
     FetchClaimDepositQuoteRequest,
     FetchConversionLimitsRequest,
+    FetchLightningSendStatusRequest,
     GetInfoRequest,
     GetPaymentRequest,
     GetSparkStatusRequest,
@@ -34,7 +34,9 @@ from breez_sdk_spark import (
     LnurlPayRequest,
     LnurlWithdrawRequest,
     MaxFee,
+    MaxOnchainFee,
     MoonpayDelivery,
+    MtPelerinAmount,
     OnchainConfirmationSpeed,
     PaymentDetailsFilter,
     PaymentRequest,
@@ -79,6 +81,7 @@ def _service_fee_denomination(asset, decimals):
 COMMAND_NAMES = [
     "get-info",
     "get-payment",
+    "fetch-lightning-send-status",
     "sync",
     "list-payments",
     "receive",
@@ -89,14 +92,13 @@ COMMAND_NAMES = [
     "lnurl-withdraw",
     "lnurl-auth",
     "claim-htlc-payment",
+    "fetch-htlc-payments",
     "claim-deposit",
     "fetch-claim-deposit-quote",
     "parse",
     "refund-deposit",
     "list-unclaimed-deposits",
     "buy-bitcoin",
-    "bridge-from-cash-app",
-    "bridge-to-cash-app",
     "check-lightning-address-available",
     "get-lightning-address",
     "register-lightning-address",
@@ -156,6 +158,21 @@ def _build_get_payment_parser():
 
 async def _handle_get_payment(sdk, _token_issuer, _session, args):
     result = await sdk.get_payment(request=GetPaymentRequest(payment_id=args.payment_id))
+    print_value(result)
+
+
+# --- fetch-lightning-send-status ---
+
+def _build_fetch_lightning_send_status_parser():
+    p = _parser("fetch-lightning-send-status",
+                "Fetch the status of a Lightning payment of a Bolt11 invoice from the operators")
+    p.add_argument("invoice", help="The Bolt11 invoice to look up")
+    return p
+
+async def _handle_fetch_lightning_send_status(sdk, _token_issuer, _session, args):
+    result = await sdk.fetch_lightning_send_status(
+        request=FetchLightningSendStatusRequest(invoice=args.invoice)
+    )
     print_value(result)
 
 
@@ -282,6 +299,10 @@ def _build_receive_parser():
     p.add_argument("-s", "--sender-public-key", default=None)
     p.add_argument("--hodl", action="store_true", default=False,
                    help="Create a HODL invoice (bolt11 only)")
+    p.add_argument("--preimage", default=None,
+                   help="Preimage (hex) to create the bolt11 invoice for, instead of one the SDK generates")
+    p.add_argument("--description-hash", default=None,
+                   help="Description hash (hex SHA-256) for the bolt11 invoice, instead of a description")
     p.add_argument("--new-address", action="store_true", default=False,
                    help="Request a new bitcoin deposit address instead of reusing the current one")
     p.add_argument("--cross-chain-max-slippage-bps", type=int, default=None,
@@ -292,6 +313,8 @@ def _build_receive_parser():
                    help="Overpay buffer in basis points for fees-excluded mode (0..500)")
     p.add_argument("--cross-chain-to-bitcoin", action="store_true", default=False,
                    help="Deliver a cross-chain receive as Bitcoin (sats) instead of the active stable-balance token")
+    p.add_argument("--cross-chain-refund-address", default=None,
+                   help="Payer's address on the route's chain for refunds if delivery fails")
     return p
 
 async def _handle_receive(sdk, _token_issuer, session, args):
@@ -315,6 +338,13 @@ async def _handle_receive(sdk, _token_issuer, session, args):
             new_address=args.new_address,
         )
     elif method == "bolt11":
+        if args.hodl and args.preimage:
+            print("--hodl and --preimage cannot be used together")
+            return
+        if args.description and args.description_hash:
+            print("--description and --description-hash cannot be used together")
+            return
+
         payment_hash = None
         if args.hodl:
             preimage_bytes = os.urandom(32)
@@ -324,12 +354,18 @@ async def _handle_receive(sdk, _token_issuer, session, args):
             print(f"Payment hash: {payment_hash}")
             print("Save the preimage! Use `claim-htlc-payment` with it to settle.")
 
+        if args.description_hash:
+            invoice_description = Bolt11InvoiceDescription.HASH(hash=args.description_hash)
+        else:
+            invoice_description = Bolt11InvoiceDescription.MEMO(memo=args.description or "")
+
         payment_method = ReceivePaymentMethod.BOLT11_INVOICE(
-            description=args.description or "",
+            description=invoice_description,
             amount_sats=args.amount,
             expiry_secs=args.expiry_secs,
             payment_hash=payment_hash,
             receiver_identity_public_key=None,
+            preimage=args.preimage,
         )
     elif method == "crosschain":
         if args.amount is None:
@@ -357,6 +393,7 @@ async def _handle_receive(sdk, _token_issuer, session, args):
             fee_mode=fee_mode,
             max_slippage_bps=args.cross_chain_max_slippage_bps,
             target_overpay_bps=args.cross_chain_target_overpay_bps,
+            refund_address=args.cross_chain_refund_address,
         )
     else:
         print(f"Invalid payment method: {method}")
@@ -375,7 +412,8 @@ async def _handle_receive(sdk, _token_issuer, session, args):
 def _build_pay_parser():
     p = _parser("pay", "Pay the given payment request")
     p.add_argument("-r", "--payment-request", required=True)
-    p.add_argument("-a", "--amount", type=int, default=None)
+    p.add_argument("-a", "--amount", type=int, default=None,
+                   help="Amount to pay. Omit it to pay the amount a cross-chain URI requests")
     p.add_argument("-t", "--token-identifier", default=None)
     p.add_argument("-i", "--idempotency-key", default=None)
     p.add_argument("--from-bitcoin", action="store_true", default=False)
@@ -448,7 +486,7 @@ async def _handle_pay(sdk, _token_issuer, session, args):
     if isinstance(prepare_response.payment_method, SendPaymentMethod.CROSS_CHAIN_ADDRESS):
         m = prepare_response.payment_method
         service_fee_denom = _service_fee_denomination(m.service_fee_asset, m.service_fee_asset_decimals)
-        denomination = "token base units" if args.token_identifier else "sats"
+        denomination = "token base units" if args.token_identifier or prepare_response.token_identifier else "sats"
         print(
             f"Cross-chain send: {m.amount_in} {denomination} "
             f"(~{m.asset_amount_in} {m.route.asset}) "
@@ -752,11 +790,35 @@ async def _handle_lnurl_auth(sdk, _token_issuer, session, args):
 def _build_claim_htlc_payment_parser():
     p = _parser("claim-htlc-payment", "Claim an HTLC payment")
     p.add_argument("preimage", help="The preimage of the HTLC (hex string)")
+    p.add_argument("--transfer-id", default=None,
+                   help="The ID of the payment to claim. The claim fails unless the claimable HTLC is this payment")
+    p.add_argument("--min-amount-sats", type=int, default=None,
+                   help="The least the HTLC has to lock, in sats. The claim fails if it locks less")
     return p
 
 async def _handle_claim_htlc_payment(sdk, _token_issuer, _session, args):
-    result = await sdk.claim_htlc_payment(request=ClaimHtlcPaymentRequest(preimage=args.preimage))
+    result = await sdk.claim_htlc_payment(
+        request=ClaimHtlcPaymentRequest(
+            preimage=args.preimage,
+            transfer_id=args.transfer_id,
+            min_amount_sats=args.min_amount_sats,
+        )
+    )
     print_value(result.payment)
+
+
+# --- fetch-htlc-payments ---
+
+def _build_fetch_htlc_payments_parser():
+    p = _parser("fetch-htlc-payments", "Fetch the HTLC payments locked to a payment hash from the operators")
+    p.add_argument("payment_hash", help="The payment hash to look up (hex string)")
+    return p
+
+async def _handle_fetch_htlc_payments(sdk, _token_issuer, _session, args):
+    result = await sdk.fetch_htlc_payments(
+        request=FetchHtlcPaymentsRequest(payment_hash=args.payment_hash)
+    )
+    print_value(result)
 
 
 # --- claim-deposit ---
@@ -765,41 +827,46 @@ def _build_claim_deposit_parser():
     p = _parser("claim-deposit", "Claim an on-chain deposit")
     p.add_argument("txid", help="The txid of the deposit")
     p.add_argument("vout", type=int, help="The vout of the deposit")
-    p.add_argument("--fee-sat", type=int, default=None, help="Max fee in sats")
+    p.add_argument("--fee-sat", type=int, default=None,
+                   help="Max fee in sats. Combined with --sat-per-vbyte or "
+                   "--recommended-fee-leeway, it is a fixed amount added on top of that fee")
     p.add_argument("--sat-per-vbyte", type=int, default=None, help="Max fee per vbyte")
     p.add_argument("--recommended-fee-leeway", type=int, default=None,
                    help="Use recommended fee + leeway")
     p.add_argument("--proportional-ppm", type=int, default=None,
                    help="A share of the deposit amount, in parts per million, "
-                   "allowed on top of the max fee per vbyte or the recommended fee")
+                   "allowed on top of the max fee")
     return p
 
-async def _handle_claim_deposit(sdk, _token_issuer, _session, args):
-    if (args.proportional_ppm is not None
-            and args.sat_per_vbyte is None
-            and args.recommended_fee_leeway is None):
-        print("proportional_ppm requires sat_per_vbyte or recommended_fee_leeway")
-        return
-    if args.recommended_fee_leeway is not None:
-        if args.fee_sat is not None or args.sat_per_vbyte is not None:
-            print("Cannot specify fee_sat or sat_per_vbyte when using recommended fee")
-            return
-        max_fee = MaxFee.NETWORK_RECOMMENDED(
-            leeway_sat_per_vbyte=args.recommended_fee_leeway,
-            proportional_ppm=args.proportional_ppm,
+def _claim_max_fee(fee_sat, sat_per_vbyte, recommended_fee_leeway, proportional_ppm):
+    """Build a MaxFee from the claim-deposit flags, or return False on error."""
+    if sat_per_vbyte is not None and recommended_fee_leeway is not None:
+        print("Cannot specify both sat_per_vbyte and recommended_fee_leeway")
+        return False
+    if sat_per_vbyte is not None:
+        onchain = MaxOnchainFee.RATE(sat_per_vbyte=sat_per_vbyte)
+        fixed_sats = fee_sat
+    elif recommended_fee_leeway is not None:
+        onchain = MaxOnchainFee.NETWORK_RECOMMENDED(
+            leeway_sat_per_vbyte=recommended_fee_leeway,
         )
-    elif args.fee_sat is not None and args.sat_per_vbyte is not None:
-        print("Cannot specify both fee_sat and sat_per_vbyte")
-        return
-    elif args.fee_sat is not None:
-        max_fee = MaxFee.FIXED(amount=args.fee_sat)
-    elif args.sat_per_vbyte is not None:
-        max_fee = MaxFee.RATE(
-            sat_per_vbyte=args.sat_per_vbyte,
-            proportional_ppm=args.proportional_ppm,
-        )
+        fixed_sats = fee_sat
+    elif fee_sat is not None:
+        onchain = MaxOnchainFee.FIXED(amount=fee_sat)
+        fixed_sats = None
     else:
-        max_fee = None
+        if proportional_ppm is not None:
+            print("proportional_ppm requires fee_sat, sat_per_vbyte or recommended_fee_leeway")
+            return False
+        return None
+    return MaxFee(onchain=onchain, proportional_ppm=proportional_ppm, fixed_sats=fixed_sats)
+
+
+async def _handle_claim_deposit(sdk, _token_issuer, _session, args):
+    max_fee = _claim_max_fee(args.fee_sat, args.sat_per_vbyte,
+                             args.recommended_fee_leeway, args.proportional_ppm)
+    if max_fee is False:
+        return
 
     result = await sdk.claim_deposit(request=ClaimDepositRequest(
         txid=args.txid,
@@ -883,13 +950,17 @@ async def _handle_list_unclaimed_deposits(sdk, _token_issuer, _session, _args):
 def _build_buy_bitcoin_parser():
     p = _parser("buy-bitcoin", "Buy Bitcoin using an external provider")
     p.add_argument("--provider", default="moonpay",
-                   help='Provider to use: "moonpay" (default) or "cashapp"')
+                   help='Provider to use: "moonpay" (default), "cashapp" or "mtpelerin"')
     amount_group = p.add_mutually_exclusive_group()
     amount_group.add_argument("--amount-sat", type=int, default=None,
                               help="Amount in satoshis (meaning depends on provider)")
     amount_group.add_argument("--amount", type=int, default=None,
                               help="Deliver as USDC on Solana (MoonPay only): "
                               "USD amount in 6-decimal base units, so 1000000 = $1")
+    amount_group.add_argument("--source-amount", type=int, default=None,
+                              help="Fiat to spend, in whole units of --source-currency (Mt Pelerin only)")
+    p.add_argument("--source-currency", default=None,
+                   help="Currency of --source-amount, such as EUR (Mt Pelerin only)")
     p.add_argument("--fees-included", action="store_true", default=False,
                    help="Deduct the conversion fee from --amount instead of adding it on top")
     p.add_argument("--redirect-url", default=None,
@@ -900,12 +971,29 @@ async def _handle_buy_bitcoin(sdk, _token_issuer, _session, args):
     if args.fees_included and args.amount is None:
         print("--fees-included requires --amount")
         return
+    if args.source_amount is not None and args.source_currency is None:
+        print("--source-amount requires --source-currency")
+        return
+    if args.source_currency is not None and args.source_amount is None:
+        print("--source-currency requires --source-amount")
+        return
     provider = (args.provider or "moonpay").lower()
     if provider in ("cashapp", "cash_app", "cash-app"):
         if args.amount_sat is None:
             print("--amount-sat is required when --provider is cashapp")
             return
         request = BuyBitcoinRequest.CASH_APP(amount_sats=args.amount_sat)
+    elif provider in ("mtpelerin", "mt_pelerin", "mt-pelerin"):
+        if args.amount_sat is not None:
+            mt_pelerin_amount = MtPelerinAmount.DESTINATION(amount_sats=args.amount_sat)
+        elif args.source_amount is not None and args.source_currency is not None:
+            mt_pelerin_amount = MtPelerinAmount.SOURCE(
+                amount=args.source_amount, currency=args.source_currency,
+            )
+        else:
+            print("--amount-sat or --source-amount is required when --provider is mtpelerin")
+            return
+        request = BuyBitcoinRequest.MT_PELERIN(amount=mt_pelerin_amount)
     else:
         if args.amount is not None:
             fee_mode = CrossChainFeeMode.FEES_INCLUDED if args.fees_included else None
@@ -925,106 +1013,8 @@ async def _handle_buy_bitcoin(sdk, _token_issuer, _session, args):
     print("Open this URL in a browser to complete the purchase:")
     print(result.url)
     if result.cross_chain_info is not None:
-        print("Delivered as USDC on Solana. Quote:")
+        print("Conversion quote:")
         print_value(result.cross_chain_info)
-
-
-# --- bridge-from-cash-app ---
-
-def _build_bridge_from_cash_app_parser():
-    p = _parser("bridge-from-cash-app",
-                "Bridge from Cash App to USDC/USDT on an external chain")
-    p.add_argument("recipient", help="Recipient address on the destination chain (EVM/Solana/Tron)")
-    p.add_argument("--amount", type=int, required=True,
-                   help="Amount in the destination stablecoin's base units (6 decimals for USDC/USDT)")
-    p.add_argument("--fees-included", action="store_true", default=False,
-                   help="Deduct fees from the amount instead of adding them on top")
-    p.add_argument("--max-slippage-bps", type=int, default=None,
-                   help="Maximum slippage in basis points")
-    return p
-
-async def _handle_bridge_from_cash_app(sdk, _token_issuer, session, args):
-    parsed = await sdk.parse(input=args.recipient)
-    if not isinstance(parsed, InputType.CROSS_CHAIN_ADDRESS):
-        print("Recipient must be a cross-chain (EVM/Solana/Tron) address")
-        return
-    address_details = parsed[0]
-    address = address_details.address
-    route_filter = CrossChainRouteFilter.SEND(
-        address_details=address_details,
-        delivery_method=DeliveryMethod.LIGHTNING,
-    )
-    route = await _select_cross_chain_route(sdk, session, route_filter)
-    fee_policy = FeePolicy.FEES_INCLUDED if args.fees_included else None
-    response = await sdk.bridge_from_cash_app(
-        request=BridgeFromCashAppRequest(
-            address=address,
-            route=route,
-            amount=args.amount,
-            fee_policy=fee_policy,
-            max_slippage_bps=args.max_slippage_bps,
-        )
-    )
-    print("Open this URL in a browser to complete the purchase:")
-    print(response.url)
-    service_fee_denom = _service_fee_denomination(
-        response.service_fee_asset, response.service_fee_asset_decimals,
-    )
-    print(
-        f"Deposit ~{response.amount_sats} sats; "
-        f"recipient receives ~{response.estimated_out} {response.asset}, "
-        f"service fee {response.service_fee_amount} {service_fee_denom}, "
-        f"expires {response.expires_at}"
-    )
-
-
-# --- bridge-to-cash-app ---
-
-def _build_bridge_to_cash_app_parser():
-    p = _parser("bridge-to-cash-app",
-                "Bridge USDC/USDT from an external chain to a Cash App user")
-    p.add_argument("recipient",
-                   help="Cash App username (alice or $alice) or Cash App Lightning address")
-    p.add_argument("--amount", type=int, required=True,
-                   help="Amount in the source stablecoin's base units (6 decimals for USDC/USDT)")
-    p.add_argument("--refund-address", required=True,
-                   help="The payer's address on the source chain, refunded if delivery fails")
-    p.add_argument("--fees-included", action="store_true", default=False,
-                   help="Deduct fees from the amount instead of adding them on top")
-    p.add_argument("--max-slippage-bps", type=int, default=None,
-                   help="Maximum slippage in basis points")
-    return p
-
-async def _handle_bridge_to_cash_app(sdk, _token_issuer, session, args):
-    route_filter = CrossChainRouteFilter.RECEIVE(
-        contract_address=None,
-        delivery_method=DeliveryMethod.LIGHTNING,
-    )
-    route = await _select_cross_chain_route(sdk, session, route_filter)
-    fee_policy = FeePolicy.FEES_INCLUDED if args.fees_included else None
-    response = await sdk.bridge_to_cash_app(
-        request=BridgeToCashAppRequest(
-            recipient=args.recipient,
-            route=route,
-            amount=args.amount,
-            fee_policy=fee_policy,
-            refund_address=args.refund_address,
-            max_slippage_bps=args.max_slippage_bps,
-        )
-    )
-    info = response.info
-    print("Ask the payer to pay:")
-    print(response.payment_request)
-    service_fee_denom = _service_fee_denomination(
-        info.service_fee_asset, info.service_fee_asset_decimals,
-    )
-    print(
-        f"Deposit {info.deposit_amount} {route.asset} on {route.chain} "
-        f"to {info.deposit_address}. "
-        f"Recipient receives ~{info.expected_received_amount} sats, "
-        f"service fee {info.service_fee_amount} {service_fee_denom}, "
-        f"expires at {info.expires_at}"
-    )
 
 
 # --- check-lightning-address-available ---
@@ -1263,6 +1253,12 @@ def _maybe_truncate_address(addr):
     return f" ({addr})"
 
 
+def _requested_amount_label(route):
+    if route.requested_amount is not None:
+        return f", requests {route.requested_amount} base units"
+    return ""
+
+
 async def _select_cross_chain_route(sdk, session, route_filter):
     """Fetch cross-chain routes and prompt the user to select one."""
     routes = await sdk.get_cross_chain_routes(filter=route_filter)
@@ -1275,6 +1271,7 @@ async def _select_cross_chain_route(sdk, session, route_filter):
             f"Auto-selected route: {route.asset} on {route.chain}"
             f"{_maybe_truncate_address(route.contract_address)}"
             f" [{route.provider}]"
+            f"{_requested_amount_label(route)}"
         )
         return route
 
@@ -1284,6 +1281,7 @@ async def _select_cross_chain_route(sdk, session, route_filter):
             f"  {i}. {route.asset} on {route.chain}"
             f"{_maybe_truncate_address(route.contract_address)}"
             f" [{route.provider}]"
+            f"{_requested_amount_label(route)}"
         )
 
     line = await session.prompt_async("Select route: ")
@@ -1383,6 +1381,7 @@ def build_command_registry():
     return {
         "get-info": (_build_get_info_parser(), _handle_get_info),
         "get-payment": (_build_get_payment_parser(), _handle_get_payment),
+        "fetch-lightning-send-status": (_build_fetch_lightning_send_status_parser(), _handle_fetch_lightning_send_status),
         "sync": (_build_sync_parser(), _handle_sync),
         "list-payments": (_build_list_payments_parser(), _handle_list_payments),
         "receive": (_build_receive_parser(), _handle_receive),
@@ -1393,14 +1392,13 @@ def build_command_registry():
         "lnurl-withdraw": (_build_lnurl_withdraw_parser(), _handle_lnurl_withdraw),
         "lnurl-auth": (_build_lnurl_auth_parser(), _handle_lnurl_auth),
         "claim-htlc-payment": (_build_claim_htlc_payment_parser(), _handle_claim_htlc_payment),
+        "fetch-htlc-payments": (_build_fetch_htlc_payments_parser(), _handle_fetch_htlc_payments),
         "claim-deposit": (_build_claim_deposit_parser(), _handle_claim_deposit),
         "fetch-claim-deposit-quote": (_build_fetch_claim_deposit_quote_parser(), _handle_fetch_claim_deposit_quote),
         "parse": (_build_parse_parser(), _handle_parse),
         "refund-deposit": (_build_refund_deposit_parser(), _handle_refund_deposit),
         "list-unclaimed-deposits": (_build_list_unclaimed_deposits_parser(), _handle_list_unclaimed_deposits),
         "buy-bitcoin": (_build_buy_bitcoin_parser(), _handle_buy_bitcoin),
-        "bridge-from-cash-app": (_build_bridge_from_cash_app_parser(), _handle_bridge_from_cash_app),
-        "bridge-to-cash-app": (_build_bridge_to_cash_app_parser(), _handle_bridge_to_cash_app),
         "check-lightning-address-available": (_build_check_lightning_address_available_parser(), _handle_check_lightning_address_available),
         "get-lightning-address": (_build_get_lightning_address_parser(), _handle_get_lightning_address),
         "register-lightning-address": (_build_register_lightning_address_parser(), _handle_register_lightning_address),

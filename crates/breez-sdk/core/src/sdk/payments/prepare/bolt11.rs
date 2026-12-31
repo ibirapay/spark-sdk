@@ -1,11 +1,14 @@
 use spark_wallet::SparkAddress;
+use utils::amount::msat_to_sat_ceil;
 
 use crate::{
-    Bolt11InvoiceDetails, ConversionOptions, ConversionType, FeePolicy, SendPaymentMethod,
+    Bolt11InvoiceDetails, ConversionOptions, ConversionPurpose, ConversionType, FeePolicy,
+    SendPaymentMethod,
     error::SdkError,
     models::{PrepareSendPaymentRequest, PrepareSendPaymentResponse},
     sdk::BreezSdk,
     token_conversion::ConversionAmount,
+    utils::fees,
 };
 
 use super::super::{conversion, validation};
@@ -15,6 +18,7 @@ fn validate_request(
     invoice_details: &Bolt11InvoiceDetails,
     request: &PrepareSendPaymentRequest,
 ) -> Result<(), SdkError> {
+    validation::validate_bolt11_invoice_not_expired(invoice_details)?;
     validation::validate_amount(request.amount)?;
     validation::validate_fee_policy_for_conversion(
         request.fee_policy,
@@ -62,7 +66,7 @@ fn validate_request(
     if let Some(amount_msat) = invoice_details.amount_msat
         && let Some(amount) = request.amount
     {
-        let invoice_amount_sats = u128::from(amount_msat.div_ceil(1000));
+        let invoice_amount_sats = u128::from(msat_to_sat_ceil(amount_msat));
         if amount != invoice_amount_sats {
             return Err(SdkError::InvalidInput(format!(
                 "Requested amount ({amount} sats) does not match invoice amount ({invoice_amount_sats} sats)"
@@ -133,7 +137,7 @@ pub(super) async fn prepare(
 }
 
 fn invoice_amount_sats(amount_msat: u64) -> u64 {
-    amount_msat.div_ceil(1000)
+    msat_to_sat_ceil(amount_msat)
 }
 
 /// Sats-denominated Bolt11 prepare: `request.amount` (or the invoice's `amount_msat`)
@@ -157,26 +161,33 @@ async fn prepare_sats_denominated(
         .ok_or(SdkError::InvalidInput("Amount is required".to_string()))?;
 
     // For FeesIncluded, estimate fee for user's full amount
+    let amount_sats: u64 = amount.try_into()?;
     let lightning_fee_sats = sdk
         .spark_wallet
-        .fetch_lightning_send_fee_estimate(input, Some(amount.try_into()?))
+        .fetch_lightning_send_fee_estimate(input, Some(amount_sats))
         .await?;
 
-    // Validate receiver amount is positive for FeesIncluded
-    if fee_policy == FeePolicy::FeesIncluded && invoice.amount_msat.is_none() {
-        let amount_u64: u64 = amount.try_into()?;
-        if amount_u64 <= lightning_fee_sats {
-            return Err(SdkError::InvalidInput(
-                "Amount too small to cover fees".to_string(),
-            ));
-        }
-    }
+    fees::check_bolt11_amount_covers_fee(
+        fee_policy,
+        invoice.amount_msat,
+        amount_sats,
+        lightning_fee_sats,
+    )?;
 
+    let purpose = ConversionPurpose::OngoingPayment {
+        payment_request: invoice.invoice.bolt11.clone(),
+    };
     let conversion_estimate = conversion::estimate_conversion(
         sdk,
         request.conversion_options.as_ref(),
+        &purpose,
         token_identifier.as_ref(),
-        ConversionAmount::MinAmountOut(amount.saturating_add(u128::from(lightning_fee_sats))),
+        ConversionAmount::MinAmountOut(fees::bolt11_conversion_min_amount_out(
+            amount,
+            lightning_fee_sats,
+            fee_policy,
+            invoice.amount_msat,
+        )),
     )
     .await?;
 
@@ -219,9 +230,13 @@ async fn prepare_token_denominated(
     let token_amount = request.amount.ok_or_else(|| {
         SdkError::Generic("prepare_token_denominated called without amount".to_string())
     })?;
+    let purpose = ConversionPurpose::OngoingPayment {
+        payment_request: invoice.invoice.bolt11.clone(),
+    };
     let (estimated_sats, conversion_estimate) = conversion::estimate_sats_from_token_conversion(
         sdk,
         conversion_options,
+        &purpose,
         token_identifier,
         token_amount,
         fee_policy,
@@ -238,19 +253,19 @@ async fn prepare_token_denominated(
         .fetch_lightning_send_fee_estimate(input, Some(estimated_sats.try_into()?))
         .await?;
 
-    let total_u64: u64 = estimated_sats.try_into()?;
-    // For fixed-amount invoices, the converted sats must cover invoice amount + fees.
-    // For amountless invoices (send-all), just check fees are covered.
-    let insufficient = match invoice.amount_msat {
-        Some(amount_msat) => {
-            total_u64 < invoice_amount_sats(amount_msat).saturating_add(lightning_fee_sats)
-        }
-        None => total_u64 <= lightning_fee_sats,
-    };
-    if insufficient {
-        return Err(SdkError::InvalidInput(
-            "Token conversion amount too small to cover invoice amount and fees".to_string(),
-        ));
+    fees::check_conversion_covers_bolt11(
+        estimated_sats.try_into()?,
+        invoice.amount_msat.map(invoice_amount_sats),
+        lightning_fee_sats,
+    )?;
+    // Send has not picked the route yet, so this checks the cheapest one.
+    if let Some(fee_sats) = fees::bolt11_fee_from_held_sats(
+        fee_policy,
+        None,
+        spark_transfer_fee_sats,
+        lightning_fee_sats,
+    ) {
+        fees::ensure_sats_cover_fee(sdk.spark_wallet.get_balance().await?, fee_sats)?;
     }
 
     Ok(PrepareSendPaymentResponse {
@@ -268,262 +283,4 @@ async fn prepare_token_denominated(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::test_helpers::*;
-    use super::{invoice_amount_sats, validate_request};
-    use crate::{ConversionOptions, ConversionType, error::SdkError};
-    use macros::test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    // ---- Invoice msat to sats ----
-
-    #[test_all]
-    fn test_invoice_amount_sats_rounds_sub_sat_remainder_up() {
-        assert_eq!(invoice_amount_sats(1_500), 2);
-        assert_eq!(invoice_amount_sats(1_001), 2);
-        assert_eq!(invoice_amount_sats(1), 1);
-        assert_eq!(invoice_amount_sats(999), 1);
-    }
-
-    #[test_all]
-    fn test_invoice_amount_sats_keeps_whole_sats() {
-        assert_eq!(invoice_amount_sats(0), 0);
-        assert_eq!(invoice_amount_sats(1_000), 1);
-        assert_eq!(invoice_amount_sats(1_000_000), 1_000);
-    }
-
-    // ---- Token identifier requires ToBitcoin conversion ----
-
-    #[test_all]
-    fn test_validate_bolt11_invoice_without_token_identifier() {
-        let invoice = create_test_bolt11_invoice();
-        let request = create_test_request();
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_ok(),
-            "Should succeed when token identifier is not provided"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_invoice_with_token_identifier() {
-        let invoice = create_test_bolt11_invoice();
-        let request = create_token_amount_request(1000, "token123");
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_err(),
-            "Should fail when token identifier is provided"
-        );
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(
-                msg.contains("can't be provided"),
-                "Error message should mention it can't be provided"
-            );
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    // ---- FeesIncluded only on amountless invoices ----
-
-    #[test_all]
-    fn test_validate_bolt11_invoice_fees_included_with_amountless_invoice() {
-        let invoice = create_test_bolt11_invoice(); // No amount
-        let request = create_fees_included_request(1000);
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_ok(),
-            "Should succeed when FeesIncluded is used for amountless Bolt11 invoice"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_invoice_fees_included_with_amount_invoice() {
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_000_000); // Invoice has fixed amount
-        let request = create_fees_included_request(1000);
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_err(),
-            "Should fail when FeesIncluded is used for Bolt11 invoice with fixed amount"
-        );
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(
-                msg.contains("not supported for invoices with a fixed amount"),
-                "Error message should mention fixed amount"
-            );
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    // ---- Conversion direction ----
-
-    #[test_all]
-    fn test_validate_bolt11_invoice_with_valid_conversion() {
-        let invoice = create_test_bolt11_invoice();
-        let mut request = create_test_request();
-        request.conversion_options = Some(ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "token123".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        });
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_ok(),
-            "Should succeed when conversion to Bitcoin is provided"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_invoice_with_invalid_conversion() {
-        let invoice = create_test_bolt11_invoice();
-        let mut request = create_test_request();
-        request.conversion_options = Some(ConversionOptions {
-            conversion_type: ConversionType::FromBitcoin,
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        });
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_err(),
-            "Should fail when conversion from Bitcoin is provided"
-        );
-    }
-
-    // ---- Token amount + fixed-amount invoice (anti-pattern) ----
-
-    #[test_all]
-    fn test_validate_bolt11_token_payment_to_fixed_amount_invoice_rejected() {
-        // Fixed-amount invoice + user-supplied token amount + token_identifier
-        // is ambiguous (would overpay or fail); the SDK-derive path requires
-        // omitting `amount`.
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_000_000); // 1000 sats fixed
-        let mut request = create_token_amount_request(2000, "token123");
-        request.conversion_options = Some(ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "token123".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        });
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_err(),
-            "Should reject token amount supplied for a fixed-amount Bolt11 invoice"
-        );
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(
-                msg.contains("Token amount") && msg.contains("fixed amount"),
-                "Error should explain the ambiguity (got: {msg})"
-            );
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    // ---- Sats amount + fixed-amount invoice ----
-
-    #[test_all]
-    fn test_validate_bolt11_mismatched_amount_to_fixed_amount_invoice_rejected() {
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_000);
-        let request = create_bitcoin_amount_request(5);
-        let result = validate_request(&invoice, &request);
-        assert!(
-            result.is_err(),
-            "Should reject an amount that differs from the fixed invoice amount"
-        );
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(
-                msg.contains("5 sats") && msg.contains("1 sats"),
-                "Error should report both amounts (got: {msg})"
-            );
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_amount_below_fixed_amount_invoice_rejected() {
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_000_000);
-        let request = create_bitcoin_amount_request(999);
-        assert!(
-            validate_request(&invoice, &request).is_err(),
-            "Should reject an amount below the fixed invoice amount"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_matching_amount_to_fixed_amount_invoice_ok() {
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_000_000);
-        let request = create_bitcoin_amount_request(1000);
-        assert!(
-            validate_request(&invoice, &request).is_ok(),
-            "Should accept an amount equal to the fixed invoice amount"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_sub_sat_invoice_amount_rounds_up() {
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_500);
-        assert!(
-            validate_request(&invoice, &create_bitcoin_amount_request(2)).is_ok(),
-            "Should accept the rounded-up sats amount of a sub-sat invoice"
-        );
-        assert!(
-            validate_request(&invoice, &create_bitcoin_amount_request(1)).is_err(),
-            "Should reject the rounded-down sats amount of a sub-sat invoice"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_amount_omitted_for_fixed_amount_invoice_ok() {
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_000_000);
-        let request = create_test_request();
-        assert!(
-            validate_request(&invoice, &request).is_ok(),
-            "Should accept an omitted amount for a fixed-amount invoice"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_amount_with_amountless_invoice_ok() {
-        let invoice = create_test_bolt11_invoice();
-        let request = create_bitcoin_amount_request(5);
-        assert!(
-            validate_request(&invoice, &request).is_ok(),
-            "Should accept an amount for an amountless invoice"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_bolt11_token_payment_to_fixed_amount_invoice_no_amount_ok() {
-        // The supported path for paying a fixed-amount invoice with tokens:
-        // user omits `amount`, SDK derives the conversion from the invoice + fees.
-        let mut invoice = create_test_bolt11_invoice();
-        invoice.amount_msat = Some(1_000_000);
-        let mut request = create_test_request();
-        request.token_identifier = Some("token123".to_string());
-        request.conversion_options = Some(ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "token123".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        });
-        assert!(
-            validate_request(&invoice, &request).is_ok(),
-            "Token payment to fixed-amount invoice should be allowed when amount is omitted"
-        );
-    }
-}
+mod tests;

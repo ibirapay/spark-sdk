@@ -1,4 +1,5 @@
-//! Shared validation building blocks for the send-payment prepare flow.
+//! Shared validation building blocks for the send-payment prepare flow, and
+//! for the refund address a cross-chain receive or bridge takes.
 //!
 //! These are the cross-cutting checks that every payment type enforces. Each
 //! per-type `prepare/<type>.rs::validate_request` calls them first, so the
@@ -6,16 +7,16 @@
 
 use breez_sdk_common::input;
 
+use crate::sdk::SdkInputParser;
 use crate::utils::time::try_now_secs;
 use crate::{
-    ConversionOptions, ConversionType, CrossChainRouteFilter, CrossChainRoutePair, FeePolicy,
-    SparkInvoiceDetails,
+    Bolt11InvoiceDetails, ConversionOptions, ConversionType, CrossChainRouteFilter,
+    CrossChainRoutePair, FeePolicy, InputType, SparkInvoiceDetails,
     cross_chain::{
-        DEFAULT_CROSS_CHAIN_SLIPPAGE_BPS, MAX_CROSS_CHAIN_SLIPPAGE_BPS,
+        CrossChainContext, DEFAULT_CROSS_CHAIN_SLIPPAGE_BPS, MAX_CROSS_CHAIN_SLIPPAGE_BPS,
         MIN_CROSS_CHAIN_SLIPPAGE_BPS,
     },
     error::SdkError,
-    sdk::BreezSdk,
 };
 
 /// Validates that a Spark invoice can be paid by us: it has not expired, and it
@@ -38,6 +39,16 @@ pub(in crate::sdk) fn validate_spark_invoice_payable(
         )));
     }
 
+    Ok(())
+}
+
+/// Validates that a Bolt11 invoice has not expired.
+pub(in crate::sdk) fn validate_bolt11_invoice_not_expired(
+    details: &Bolt11InvoiceDetails,
+) -> Result<(), SdkError> {
+    if try_now_secs()? > details.timestamp.saturating_add(details.expiry) {
+        return Err(SdkError::InvalidInput("Invoice has expired".to_string()));
+    }
     Ok(())
 }
 
@@ -81,6 +92,8 @@ fn address_family_label(family: input::CrossChainAddressFamily) -> &'static str 
         input::CrossChainAddressFamily::Evm => "EVM",
         input::CrossChainAddressFamily::Solana => "Solana",
         input::CrossChainAddressFamily::Tron => "Tron",
+        input::CrossChainAddressFamily::Xrp => "XRP",
+        input::CrossChainAddressFamily::Zcash => "Zcash",
     }
 }
 
@@ -146,7 +159,7 @@ pub(in crate::sdk) fn validate_recipient_not_contract_address(
 /// contributes rather than an error: this feeds a best-effort guard, and a
 /// provider being briefly unreachable must not block a valid send.
 pub(in crate::sdk) async fn known_token_contracts(
-    sdk: &BreezSdk,
+    cross_chain_context: &CrossChainContext,
     address: &str,
     address_family: input::CrossChainAddressFamily,
     route: &CrossChainRoutePair,
@@ -164,7 +177,7 @@ pub(in crate::sdk) async fn known_token_contracts(
         delivery_method: None,
     };
 
-    let mut listed = match sdk.get_cross_chain_routes(&filter).await {
+    let mut listed = match cross_chain_context.list_routes(&filter).await {
         Ok(routes) => routes,
         Err(e) => {
             tracing::warn!(
@@ -179,6 +192,38 @@ pub(in crate::sdk) async fn known_token_contracts(
         .into_iter()
         .filter_map(|r| r.contract_address.map(|c| (c, r.asset, r.chain)))
         .collect()
+}
+
+/// Parses the payer's refund address, when given, and checks it is an address
+/// on `route`'s chain that isn't a token contract.
+pub(in crate::sdk) async fn validate_refund_address(
+    cross_chain_context: &CrossChainContext,
+    input_parser: &SdkInputParser,
+    refund_address: Option<&str>,
+    route: &CrossChainRoutePair,
+) -> Result<Option<String>, SdkError> {
+    let Some(refund_address) = refund_address else {
+        return Ok(None);
+    };
+    let parsed: InputType = input_parser.parse(refund_address).await?.into();
+    let InputType::CrossChainAddress(refund) = parsed else {
+        return Err(SdkError::InvalidInput(
+            "Refund address must be a cross-chain (EVM/Solana/Tron) address".to_string(),
+        ));
+    };
+    let refund_family: input::CrossChainAddressFamily = refund.address_family.into();
+    validate_address_family_against_route(refund_family, route)?;
+    let known_contracts =
+        known_token_contracts(cross_chain_context, &refund.address, refund_family, route).await;
+    validate_recipient_not_contract_address(&refund.address, refund_family, &known_contracts)
+        .map_err(|_| {
+            SdkError::InvalidInput(
+                "Refund address is a token contract. Funds refunded to it cannot be \
+             recovered. Use the payer's wallet address instead."
+                    .to_string(),
+            )
+        })?;
+    Ok(Some(refund.address))
 }
 
 /// Resolves the slippage bps to use for the provider leg.
@@ -206,10 +251,8 @@ pub(in crate::sdk) fn resolve_slippage_bps(
 
 /// Pads a sats-denominated order for `FeesExcluded` so the recipient lands at
 /// or above target despite provider slippage (`FeesIncluded` fixes the payer's
-/// spend, so it passes through). Padding sats to hit a USD target is valid
-/// because the route aggregator lists only USD-pegged destinations: parity
-/// holds for both a BTC source (sats fiat-inverted by the provider) and a
-/// stable-token source (parity rescale).
+/// spend, so it passes through). Padding the source by a share scales the
+/// delivery by the same share, whatever the destination asset.
 pub(in crate::sdk) fn resolve_direct_overpay_amount(
     amount: u128,
     fee_policy: FeePolicy,
@@ -222,328 +265,4 @@ pub(in crate::sdk) fn resolve_direct_overpay_amount(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{CrossChainAcceptedAsset, CrossChainProvider, DeliveryMethod, SparkAsset};
-    use macros::test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    fn from_bitcoin_options() -> ConversionOptions {
-        ConversionOptions {
-            conversion_type: ConversionType::FromBitcoin,
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        }
-    }
-
-    fn to_bitcoin_options() -> ConversionOptions {
-        ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "token123".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        }
-    }
-
-    #[test_all]
-    fn test_validate_amount_zero() {
-        let result = validate_amount(Some(0));
-        assert!(result.is_err(), "Should fail for zero amount");
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(
-                msg.contains("must be greater than 0"),
-                "Error message should mention requirement"
-            );
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    #[test_all]
-    fn test_validate_amount_none_and_positive_ok() {
-        assert!(validate_amount(None).is_ok());
-        assert!(validate_amount(Some(1)).is_ok());
-    }
-
-    #[test_all]
-    fn test_validate_fees_included_with_from_bitcoin_conversion_fails() {
-        let result = validate_fee_policy_for_conversion(
-            Some(FeePolicy::FeesIncluded),
-            Some(&from_bitcoin_options()),
-        );
-        assert!(
-            result.is_err(),
-            "Should fail for FeesIncluded with FromBitcoin conversion"
-        );
-        if let Err(SdkError::InvalidInput(msg)) = result {
-            assert!(
-                msg.contains("FeesIncluded cannot be combined with FromBitcoin conversion"),
-                "Error message should mention FeesIncluded and FromBitcoin conversion"
-            );
-        } else {
-            panic!("Expected InvalidInput error");
-        }
-    }
-
-    #[test_all]
-    fn test_validate_fees_included_with_to_bitcoin_conversion_succeeds() {
-        assert!(
-            validate_fee_policy_for_conversion(
-                Some(FeePolicy::FeesIncluded),
-                Some(&to_bitcoin_options())
-            )
-            .is_ok(),
-            "Should succeed for FeesIncluded with ToBitcoin conversion (send-all-with-conversion)"
-        );
-    }
-
-    #[test_all]
-    fn test_validate_fee_policy_no_conversion_ok() {
-        // FeesIncluded with no conversion options is fine.
-        assert!(validate_fee_policy_for_conversion(Some(FeePolicy::FeesIncluded), None).is_ok());
-    }
-
-    // ---- resolve_slippage_bps ----
-
-    #[test_all]
-    fn resolve_slippage_uses_request_when_in_range() {
-        assert_eq!(resolve_slippage_bps(Some(50), Some(200)).unwrap(), 50);
-    }
-
-    #[test_all]
-    fn resolve_slippage_falls_back_to_config_when_request_none() {
-        assert_eq!(resolve_slippage_bps(None, Some(200)).unwrap(), 200);
-    }
-
-    #[test_all]
-    fn resolve_slippage_falls_back_to_built_in_when_both_none() {
-        assert_eq!(
-            resolve_slippage_bps(None, None).unwrap(),
-            DEFAULT_CROSS_CHAIN_SLIPPAGE_BPS
-        );
-    }
-
-    #[test_all]
-    fn resolve_slippage_rejects_below_min() {
-        let too_low = MIN_CROSS_CHAIN_SLIPPAGE_BPS - 1;
-        let err = resolve_slippage_bps(Some(too_low), None).unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(
-            msg.contains(&too_low.to_string()),
-            "error message should mention the bad bps value (got: {msg})"
-        );
-    }
-
-    #[test_all]
-    fn resolve_slippage_rejects_above_max() {
-        let too_high = MAX_CROSS_CHAIN_SLIPPAGE_BPS + 1;
-        assert!(matches!(
-            resolve_slippage_bps(Some(too_high), None),
-            Err(SdkError::InvalidInput(_))
-        ));
-    }
-
-    #[test_all]
-    fn resolve_direct_overpay_pads_only_fees_excluded() {
-        // FeesExcluded pads; FeesIncluded and zero-bps are identity.
-        assert_eq!(
-            resolve_direct_overpay_amount(1_000_000, FeePolicy::FeesExcluded, 25),
-            1_002_500
-        );
-        assert_eq!(
-            resolve_direct_overpay_amount(1_000_000, FeePolicy::FeesIncluded, 25),
-            1_000_000
-        );
-        assert_eq!(
-            resolve_direct_overpay_amount(1_000_000, FeePolicy::FeesExcluded, 0),
-            1_000_000
-        );
-    }
-
-    // ---- validate_address_family_against_route ----
-
-    fn route_with_contract(chain: &str, contract: Option<&str>) -> CrossChainRoutePair {
-        CrossChainRoutePair {
-            provider: CrossChainProvider::Orchestra,
-            chain: chain.to_string(),
-            chain_id: None,
-            asset: "USDC".to_string(),
-            contract_address: contract.map(str::to_string),
-            decimals: 6,
-            exact_out_eligible: false,
-            accepted_assets: vec![CrossChainAcceptedAsset {
-                asset: SparkAsset::Bitcoin,
-                limits: None,
-            }],
-            delivery_methods: vec![DeliveryMethod::Spark],
-        }
-    }
-
-    #[test_all]
-    fn destination_family_inferred_from_evm_contract() {
-        let route = route_with_contract("base", Some("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"));
-        assert_eq!(
-            route.destination_address_family(),
-            Some(input::CrossChainAddressFamily::Evm)
-        );
-    }
-
-    #[test_all]
-    fn destination_family_none_for_native_route() {
-        let route = route_with_contract("base", None);
-        assert!(route.destination_address_family().is_none());
-    }
-
-    #[test_all]
-    fn family_check_passes_when_route_matches_address() {
-        let route = route_with_contract("base", Some("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"));
-        assert!(
-            validate_address_family_against_route(input::CrossChainAddressFamily::Evm, &route)
-                .is_ok()
-        );
-    }
-
-    #[test_all]
-    fn family_check_rejects_mismatched_route() {
-        let route = route_with_contract("base", Some("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"));
-        let err =
-            validate_address_family_against_route(input::CrossChainAddressFamily::Solana, &route)
-                .unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(msg.contains("Solana") && msg.contains("base"));
-    }
-
-    #[test_all]
-    fn family_check_skips_when_route_has_no_contract() {
-        let route = route_with_contract("base", None);
-        // No contract → family can't be inferred from the route, so the check
-        // is a no-op and we defer to the provider.
-        assert!(
-            validate_address_family_against_route(input::CrossChainAddressFamily::Solana, &route)
-                .is_ok()
-        );
-    }
-
-    // ---- validate_recipient_not_contract_address ----
-
-    const USDT_TRON: &str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
-    const USDC_ARBITRUM: &str = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831";
-
-    const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
-
-    fn contracts(triples: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
-        triples
-            .iter()
-            .map(|(c, a, ch)| ((*c).to_string(), (*a).to_string(), (*ch).to_string()))
-            .collect()
-    }
-
-    #[test_all]
-    fn contract_check_rejects_the_routes_own_contract() {
-        let err = validate_recipient_not_contract_address(
-            USDT_TRON,
-            input::CrossChainAddressFamily::Tron,
-            &contracts(&[(USDT_TRON, "USDT", "tron")]),
-        )
-        .unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(msg.contains("USDT") && msg.contains("tron"));
-    }
-
-    #[test_all]
-    fn contract_check_rejects_another_assets_contract_on_the_same_chain() {
-        // Recipient is the USDT contract while the selected route is USDC, so
-        // comparing against the route alone would let this through.
-        let err = validate_recipient_not_contract_address(
-            USDT_TRON,
-            input::CrossChainAddressFamily::Tron,
-            &contracts(&[
-                ("TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8", "USDC", "tron"),
-                (USDT_TRON, "USDT", "tron"),
-            ]),
-        )
-        .unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(msg.contains("USDT"));
-    }
-
-    #[test_all]
-    fn contract_check_rejects_a_contract_from_another_chain() {
-        // Selected route is Base, recipient is Arbitrum's USDC contract. Just
-        // as unrecoverable, and the message names the chain the contract is on.
-        let err = validate_recipient_not_contract_address(
-            USDC_ARBITRUM,
-            input::CrossChainAddressFamily::Evm,
-            &contracts(&[
-                (USDC_BASE, "USDC", "base"),
-                (USDC_ARBITRUM, "USDC", "arbitrum"),
-            ]),
-        )
-        .unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(msg.contains("arbitrum"), "{msg}");
-    }
-
-    #[test_all]
-    fn contract_check_is_case_insensitive_for_evm() {
-        assert!(
-            validate_recipient_not_contract_address(
-                &USDC_ARBITRUM.to_lowercase(),
-                input::CrossChainAddressFamily::Evm,
-                &contracts(&[(USDC_ARBITRUM, "USDC", "arbitrum")]),
-            )
-            .is_err()
-        );
-    }
-
-    #[test_all]
-    fn contract_check_is_case_sensitive_for_base58() {
-        // Base58 case carries information, so a case-folded string is a
-        // different address, not the contract.
-        assert!(
-            validate_recipient_not_contract_address(
-                &USDT_TRON.to_lowercase(),
-                input::CrossChainAddressFamily::Tron,
-                &contracts(&[(USDT_TRON, "USDT", "tron")]),
-            )
-            .is_ok()
-        );
-    }
-
-    #[test_all]
-    fn contract_check_allows_a_wallet_address() {
-        assert!(
-            validate_recipient_not_contract_address(
-                "0x9d9089eE0D37EF0815336de64FbBCB8a99da8344",
-                input::CrossChainAddressFamily::Evm,
-                &contracts(&[(USDC_ARBITRUM, "USDC", "arbitrum")]),
-            )
-            .is_ok()
-        );
-    }
-
-    #[test_all]
-    fn contract_check_is_a_no_op_without_known_contracts() {
-        assert!(
-            validate_recipient_not_contract_address(
-                USDT_TRON,
-                input::CrossChainAddressFamily::Tron,
-                &[],
-            )
-            .is_ok()
-        );
-    }
-}
+mod tests;

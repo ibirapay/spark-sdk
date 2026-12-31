@@ -4,10 +4,12 @@ const { Command, Option } = require('commander')
 const crypto = require('crypto')
 const { printValue } = require('./serialization')
 const { registerAdvancedCommands } = require('./advanced')
+const { registerBridgingCommands, BRIDGING_COMMAND_NAMES } = require('./bridging')
 const { registerIssuerCommands } = require('./issuer')
 const { registerContactsCommands } = require('./contacts')
 const { registerWebhooksCommands } = require('./webhooks')
 const { registerStableBalanceCommands } = require('./stable-balance')
+const { registerTokenAllowanceCommands } = require('./token-allowances')
 
 // ---------------------------------------------------------------------------
 // Command names for tab completion
@@ -19,6 +21,7 @@ const { registerStableBalanceCommands } = require('./stable-balance')
 const COMMAND_NAMES = [
   'get-info',
   'get-payment',
+  'fetch-lightning-send-status',
   'sync',
   'list-payments',
   'receive',
@@ -27,14 +30,14 @@ const COMMAND_NAMES = [
   'lnurl-withdraw',
   'lnurl-auth',
   'claim-htlc-payment',
+  'fetch-htlc-payments',
   'claim-deposit',
   'fetch-claim-deposit-quote',
   'parse',
   'refund-deposit',
   'list-unclaimed-deposits',
   'buy-bitcoin',
-  'bridge-from-cash-app',
-  'bridge-to-cash-app',
+  ...BRIDGING_COMMAND_NAMES,
   'check-lightning-address-available',
   'get-lightning-address',
   'register-lightning-address',
@@ -67,6 +70,10 @@ const COMMAND_NAMES = [
   'stable-balance set',
   'stable-balance unset',
   'pay-batch',
+  'pull-payment',
+  'token-allowances create',
+  'token-allowances revoke',
+  'token-allowances list',
   'advanced recover-funds',
   'advanced check-recover-funds',
   'advanced export-unilateral-exit-state',
@@ -137,6 +144,17 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
     .action(async (paymentId) => {
       const sdk = getSdk()
       const value = await sdk.getPayment({ paymentId })
+      printValue(value)
+    })
+
+  // --- fetch-lightning-send-status ---
+  program
+    .command('fetch-lightning-send-status')
+    .description('Fetch the status of this wallet\'s Lightning payment of a Bolt11 invoice from the operators')
+    .argument('<invoice>', 'The Bolt11 invoice to look up')
+    .action(async (invoice) => {
+      const sdk = getSdk()
+      const value = await sdk.fetchLightningSendStatus({ invoice })
       printValue(value)
     })
 
@@ -228,11 +246,14 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
     .option('-e, --expiry-secs <seconds>', 'Optional expiry time in seconds from now', parseInt)
     .option('-s, --sender-public-key <key>', 'Optional sender public key (spark invoice only)')
     .option('--hodl', 'Create a HODL invoice (bolt11 only)', false)
+    .option('--preimage <hex>', 'Preimage (hex) to create the bolt11 invoice for, instead of one the SDK generates')
+    .option('--description-hash <hex>', 'Description hash (hex SHA-256) for the bolt11 invoice, instead of a description')
     .option('--new-address', 'Request a new bitcoin deposit address instead of reusing the current one', false)
     .option('--cross-chain-max-slippage-bps <bps>', 'Maximum slippage in basis points for cross-chain receives (10..500)', parseInt)
     .option('--cross-chain-fees-included', 'Deduct fees from the specified amount for cross-chain receives', false)
     .option('--cross-chain-target-overpay-bps <bps>', 'Overpay buffer in basis points for cross-chain receives (0..500)', parseInt)
     .option('--cross-chain-to-bitcoin', 'Deliver a cross-chain receive as Bitcoin (sats) instead of the active stable-balance token', false)
+    .option('--cross-chain-refund-address <address>', 'Payer\'s address on the route\'s chain for refunding undeliverable cross-chain deposits')
     .action(async (options) => {
       const sdk = getSdk()
       let paymentMethod
@@ -265,6 +286,15 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
           break
         }
         case 'bolt11': {
+          if (options.hodl && options.preimage) {
+            console.error('--hodl and --preimage cannot be used together')
+            return
+          }
+          if (options.description && options.descriptionHash) {
+            console.error('--description and --description-hash cannot be used together')
+            return
+          }
+
           let paymentHash
           if (options.hodl) {
             const preimageBytes = crypto.randomBytes(32)
@@ -280,11 +310,14 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
 
           paymentMethod = {
             type: 'bolt11Invoice',
-            description: options.description || '',
+            description: options.descriptionHash
+              ? { type: 'hash', hash: options.descriptionHash }
+              : { type: 'memo', memo: options.description || '' },
             amountSats: options.amount != null ? parseInt(options.amount, 10) : undefined,
             expirySecs: options.expirySecs,
             paymentHash,
-            receiverIdentityPublicKey: undefined
+            receiverIdentityPublicKey: undefined,
+            preimage: options.preimage
           }
           break
         }
@@ -310,7 +343,8 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
             destination,
             feeMode,
             maxSlippageBps: options.crossChainMaxSlippageBps,
-            targetOverpayBps: options.crossChainTargetOverpayBps
+            targetOverpayBps: options.crossChainTargetOverpayBps,
+            refundAddress: options.crossChainRefundAddress
           }
           break
         }
@@ -405,7 +439,7 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
       if (prepareResponse.paymentMethod && prepareResponse.paymentMethod.type === 'crossChainAddress') {
         const pm = prepareResponse.paymentMethod
         const serviceFeeDenom = serviceFeeDenomination(pm.serviceFeeAsset, pm.serviceFeeAssetDecimals)
-        const denomination = options.tokenIdentifier ? 'token base units' : 'sats'
+        const denomination = options.tokenIdentifier || prepareResponse.tokenIdentifier ? 'token base units' : 'sats'
         console.log(
           `Cross-chain send: ${pm.amountIn} ${denomination} (~${pm.assetAmountIn} ${pm.route.asset})` +
           ` -> ~${pm.estimatedOut} ${pm.route.asset} on ${pm.route.chain} to ${pm.recipientAddress}`
@@ -625,10 +659,27 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
     .command('claim-htlc-payment')
     .description('Claim an HTLC payment')
     .argument('<preimage>', 'The preimage of the HTLC (hex string)')
-    .action(async (preimage) => {
+    .option('--transfer-id <id>', 'The ID of the payment to claim. The claim fails unless the claimable HTLC is this payment')
+    .option('--min-amount-sats <number>', 'The least the HTLC has to lock, in sats. The claim fails if it locks less', (value) => (value.trim() ? Number(value) : NaN))
+    .action(async (preimage, options) => {
       const sdk = getSdk()
-      const res = await sdk.claimHtlcPayment({ preimage })
+      const res = await sdk.claimHtlcPayment({
+        preimage,
+        transferId: options.transferId,
+        minAmountSats: options.minAmountSats
+      })
       printValue(res.payment)
+    })
+
+  // --- fetch-htlc-payments ---
+  program
+    .command('fetch-htlc-payments')
+    .description('Fetch the HTLC payments locked to a payment hash from the operators')
+    .argument('<payment_hash>', 'The payment hash to look up (hex string)')
+    .action(async (paymentHash) => {
+      const sdk = getSdk()
+      const value = await sdk.fetchHtlcPayments({ paymentHash })
+      printValue(value)
     })
 
   // --- claim-deposit ---
@@ -637,31 +688,31 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
     .description('Claim an on-chain deposit')
     .argument('<txid>', 'The txid of the deposit')
     .argument('<vout>', 'The vout of the deposit')
-    .option('--fee-sat <amount>', 'The max fee to claim the deposit', parseInt)
+    .option('--fee-sat <amount>', 'The max fee in sats to claim the deposit. Combined with --sat-per-vbyte or --recommended-fee-leeway, it is a fixed amount added on top of that fee.', parseInt)
     .option('--sat-per-vbyte <rate>', 'The max fee per vbyte to claim the deposit', parseInt)
     .option('--recommended-fee-leeway <amount>', 'Use recommended fee with this leeway in sat/vbyte', parseInt)
-    .option('--proportional-ppm <amount>', 'A share of the deposit amount, in parts per million, allowed on top of the max fee per vbyte or the recommended fee', parseInt)
+    .option('--proportional-ppm <amount>', 'A share of the deposit amount, in parts per million, allowed on top of the max fee', parseInt)
     .action(async (txid, vout, options) => {
       const sdk = getSdk()
       const voutNum = parseInt(vout, 10)
 
-      if (options.proportionalPpm != null && options.satPerVbyte == null && options.recommendedFeeLeeway == null) {
-        throw new Error('proportional_ppm requires sat_per_vbyte or recommended_fee_leeway')
+      let onchain
+      let fixedSats
+      if (options.satPerVbyte != null && options.recommendedFeeLeeway != null) {
+        throw new Error('Cannot specify both sat_per_vbyte and recommended_fee_leeway')
+      } else if (options.satPerVbyte != null) {
+        onchain = { type: 'rate', satPerVbyte: options.satPerVbyte }
+        fixedSats = options.feeSat
+      } else if (options.recommendedFeeLeeway != null) {
+        onchain = { type: 'networkRecommended', leewaySatPerVbyte: options.recommendedFeeLeeway }
+        fixedSats = options.feeSat
+      } else if (options.feeSat != null) {
+        onchain = { type: 'fixed', amount: options.feeSat }
+      } else if (options.proportionalPpm != null) {
+        throw new Error('proportional_ppm requires fee_sat, sat_per_vbyte or recommended_fee_leeway')
       }
 
-      let maxFee
-      if (options.recommendedFeeLeeway != null) {
-        if (options.feeSat != null || options.satPerVbyte != null) {
-          throw new Error('Cannot specify fee_sat or sat_per_vbyte when using recommended fee')
-        }
-        maxFee = { type: 'networkRecommended', leewaySatPerVbyte: options.recommendedFeeLeeway, proportionalPpm: options.proportionalPpm }
-      } else if (options.feeSat != null && options.satPerVbyte != null) {
-        throw new Error('Cannot specify both fee_sat and sat_per_vbyte')
-      } else if (options.feeSat != null) {
-        maxFee = { type: 'fixed', amount: options.feeSat }
-      } else if (options.satPerVbyte != null) {
-        maxFee = { type: 'rate', satPerVbyte: options.satPerVbyte, proportionalPpm: options.proportionalPpm }
-      }
+      const maxFee = onchain != null ? { onchain, proportionalPpm: options.proportionalPpm, fixedSats } : undefined
 
       const value = await sdk.claimDeposit({
         txid,
@@ -742,10 +793,12 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
   program
     .command('buy-bitcoin')
     .description('Buy Bitcoin using an external provider')
-    .option('--provider <provider>', 'Provider to use: "moonpay" (default) or "cashapp"', 'moonpay')
+    .option('--provider <provider>', 'Provider to use: "moonpay" (default), "cashapp" or "mtpelerin"', 'moonpay')
     .option('--amount-sat <amount>', 'Amount in satoshis (meaning depends on provider)', parseInt)
     .option('--amount <number>', 'Deliver as USDC on Solana (MoonPay only): USD amount in 6-decimal base units, so 1000000 = $1')
     .option('--fees-included', 'Deduct the conversion fee from --amount instead of adding it on top', false)
+    .option('--source-amount <number>', 'Fiat to spend, in whole units of --source-currency (Mt Pelerin only)', parseInt)
+    .option('--source-currency <code>', 'Currency of --source-amount, such as EUR (Mt Pelerin only)')
     .option('--redirect-url <url>', 'Custom redirect URL after purchase completion (MoonPay only)')
     .action(async (options) => {
       const sdk = getSdk()
@@ -755,6 +808,15 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
       if (options.feesIncluded && options.amount == null) {
         throw new Error('--fees-included requires --amount')
       }
+      if (options.sourceAmount != null && options.sourceCurrency == null) {
+        throw new Error('--source-amount requires --source-currency')
+      }
+      if (options.sourceCurrency != null && options.sourceAmount == null) {
+        throw new Error('--source-currency requires --source-amount')
+      }
+      if (options.sourceAmount != null && (options.amountSat != null || options.amount != null)) {
+        throw new Error('--source-amount cannot be used with --amount-sat or --amount')
+      }
       const provider = (options.provider || 'moonpay').toLowerCase()
       let request
       if (provider === 'cashapp' || provider === 'cash_app' || provider === 'cash-app') {
@@ -762,6 +824,16 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
           throw new Error('--amount-sat is required when --provider is cashapp')
         }
         request = { type: 'cashApp', amountSats: options.amountSat }
+      } else if (provider === 'mtpelerin' || provider === 'mt_pelerin' || provider === 'mt-pelerin') {
+        let amount
+        if (options.amountSat != null) {
+          amount = { type: 'destination', amountSats: options.amountSat }
+        } else if (options.sourceAmount != null && options.sourceCurrency != null) {
+          amount = { type: 'source', amount: options.sourceAmount, currency: options.sourceCurrency }
+        } else {
+          throw new Error('--amount-sat or --source-amount is required when --provider is mtpelerin')
+        }
+        request = { type: 'mtPelerin', amount }
       } else {
         let delivery
         if (options.amount != null) {
@@ -783,74 +855,9 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
       console.log('Open this URL in a browser to complete the purchase:')
       console.log(value.url)
       if (value.crossChainInfo) {
-        console.log('Delivered as USDC on Solana. Quote:')
+        console.log('Conversion quote:')
         printValue(value.crossChainInfo)
       }
-    })
-
-  // --- bridge-from-cash-app ---
-  program
-    .command('bridge-from-cash-app')
-    .description('Bridge from Cash App to USDC/USDT on an external chain. Returns a cash.app link for the payer to open.')
-    .argument('<recipient>', 'Recipient address on the destination chain (EVM/Solana/Tron)')
-    .requiredOption('-a, --amount <number>', 'Amount in the destination stablecoin\'s base units (6 decimals for USDC/USDT)')
-    .option('--fees-included', 'Deduct fees from the amount instead of adding them on top', false)
-    .option('--max-slippage-bps <bps>', 'Maximum slippage in basis points', parseInt)
-    .action(async (recipient, options) => {
-      const sdk = getSdk()
-      const parsed = await sdk.parse(recipient)
-      if (!parsed || parsed.type !== 'crossChainAddress') {
-        throw new Error('Recipient must be a cross-chain (EVM/Solana/Tron) address')
-      }
-      const address = parsed.address
-      const route = await selectCrossChainRoute(sdk, rl, { type: 'send', addressDetails: parsed, deliveryMethod: 'lightning' })
-      const feePolicy = options.feesIncluded ? 'feesIncluded' : undefined
-      const response = await sdk.bridgeFromCashApp({
-        address,
-        route,
-        amount: BigInt(options.amount),
-        feePolicy,
-        maxSlippageBps: options.maxSlippageBps
-      })
-      console.log('Open this URL in a browser to complete the purchase:')
-      console.log(response.url)
-      console.log(
-        `Deposit ~${response.amountSats} sats; recipient receives ~${response.estimatedOut} ${response.asset}, ` +
-        `service fee ${response.serviceFeeAmount} ${serviceFeeDenomination(response.serviceFeeAsset, response.serviceFeeAssetDecimals)}, ` +
-        `expires ${response.expiresAt}`
-      )
-    })
-
-  // --- bridge-to-cash-app ---
-  program
-    .command('bridge-to-cash-app')
-    .description('Bridge USDC/USDT from an external chain to a Cash App user. Returns the deposit for the payer to make.')
-    .argument('<recipient>', 'Cash App username ($alice or alice) or Cash App Lightning address')
-    .requiredOption('-a, --amount <number>', 'Amount in the source stablecoin\'s base units (6 decimals for USDC/USDT)')
-    .requiredOption('--refund-address <address>', 'The payer\'s address on the source chain, refunded if delivery fails')
-    .option('--fees-included', 'Deduct fees from the amount instead of adding them on top', false)
-    .option('--max-slippage-bps <bps>', 'Maximum slippage in basis points', parseInt)
-    .action(async (recipient, options) => {
-      const sdk = getSdk()
-      const route = await selectCrossChainRoute(sdk, rl, { type: 'receive', contractAddress: undefined, deliveryMethod: 'lightning' })
-      const feePolicy = options.feesIncluded ? 'feesIncluded' : undefined
-      const response = await sdk.bridgeToCashApp({
-        recipient,
-        route,
-        amount: BigInt(options.amount),
-        feePolicy,
-        refundAddress: options.refundAddress,
-        maxSlippageBps: options.maxSlippageBps
-      })
-      const info = response.info
-      console.log('Ask the payer to pay:')
-      console.log(response.paymentRequest)
-      console.log(
-        `Deposit ${info.depositAmount} ${route.asset} on ${route.chain} to ${info.depositAddress}. ` +
-        `Recipient receives ~${info.expectedReceivedAmount} sats, ` +
-        `service fee ${info.serviceFeeAmount} ${serviceFeeDenomination(info.serviceFeeAsset, info.serviceFeeAssetDecimals)}, ` +
-        `expires at ${info.expiresAt}`
-      )
     })
 
   // --- check-lightning-address-available ---
@@ -1055,6 +1062,9 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
   // --- advanced subcommands ---
   registerAdvancedCommands(program, getSdk, rl)
 
+  // --- bridging subcommands ---
+  registerBridgingCommands(program, getSdk, rl)
+
   // --- issuer subcommands ---
   registerIssuerCommands(program, getTokenIssuer)
 
@@ -1066,6 +1076,9 @@ function buildProgram(getSdk, getTokenIssuer, getGetSparkStatus, rl) {
 
   // --- stable-balance subcommands ---
   registerStableBalanceCommands(program, getSdk)
+
+  // --- token-allowances subcommands + pull-payment ---
+  registerTokenAllowanceCommands(program, getSdk, rl)
 
   return program
 }
@@ -1195,7 +1208,8 @@ async function selectCrossChainRoute(sdk, rl, filter) {
     const route = routes[0]
     console.log(
       `Auto-selected route: ${route.asset} on ${route.chain}` +
-      `${maybeTruncateAddress(route.contractAddress)} [${route.provider}]`
+      `${maybeTruncateAddress(route.contractAddress)} [${route.provider}]` +
+      `${requestedAmountLabel(route)}`
     )
     return route
   }
@@ -1205,7 +1219,8 @@ async function selectCrossChainRoute(sdk, rl, filter) {
     const route = routes[i]
     console.log(
       `  ${i + 1}. ${route.asset} on ${route.chain}` +
-      `${maybeTruncateAddress(route.contractAddress)} [${route.provider}]`
+      `${maybeTruncateAddress(route.contractAddress)} [${route.provider}]` +
+      `${requestedAmountLabel(route)}`
     )
   }
 
@@ -1222,6 +1237,13 @@ function serviceFeeDenomination(asset, decimals) {
   if (asset == null) return 'sats'
   if (decimals != null) return `${asset} (${decimals} decimals)`
   return asset
+}
+
+function requestedAmountLabel(route) {
+  if (route.requestedAmount != null) {
+    return `, requests ${route.requestedAmount} base units`
+  }
+  return ''
 }
 
 function maybeTruncateAddress(addr) {

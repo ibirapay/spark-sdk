@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::tree::deposit::TreeDepositService;
 use bitcoin::Network;
 use bitcoin::secp256k1::PublicKey;
+use deadpool_postgres::Pool;
 use spark::bitcoin::BitcoinService;
 use spark::operator::rpc::{ConnectionManager, DefaultConnectionManager};
 use spark::operator::{OperatorConfig, OperatorPool, OperatorPoolConfig};
@@ -13,13 +14,11 @@ use spark::services::{DepositService, TransferService};
 use spark::session_store::InMemorySessionStore;
 use spark::signer::{DefaultSigner, Signer, SparkSigner, SparkSignerAdapter};
 use spark::ssp::{RetryConfig, ServiceProvider, ServiceProviderConfig};
-use spark::tree::{ExitChainResolver, SynchronousTreeService, TreeService, TreeStore};
-use spark_postgres::{PostgresStorageConfig, PostgresTreeStore};
-use sqlx::PgPool;
 use thiserror::Error;
 use tracing::info;
 
 use crate::chain::ChainRepository;
+use crate::postgresql::{self, PostgresLeafStore};
 
 pub use onchain::{OnchainWallet, OnchainWalletError};
 
@@ -30,9 +29,6 @@ pub enum WalletError {
 
     #[error("signer error: {0}")]
     Signer(String),
-
-    #[error("postgres error: {0}")]
-    Postgres(#[from] spark_postgres::PostgresError),
 
     #[error("onchain wallet error: {0}")]
     Onchain(#[from] OnchainWalletError),
@@ -48,13 +44,11 @@ pub struct SparkServices {
     pub signer: Arc<dyn Signer>,
     pub spark_signer: Arc<dyn SparkSigner>,
     pub operator_pool: Arc<OperatorPool>,
-    pub tree_store: Arc<dyn TreeStore>,
+    pub leaf_store: Arc<PostgresLeafStore>,
     pub transfer_service: Arc<TransferService>,
     pub deposit_service: Arc<DepositService>,
     pub tree_deposit_service: TreeDepositService,
     pub timelocks: Arc<TimelockManager>,
-    pub exit_chains: Arc<ExitChainResolver>,
-    pub tree_service: Arc<dyn TreeService>,
     pub identity_public_key: PublicKey,
     pub network: spark::Network,
 }
@@ -66,18 +60,22 @@ pub struct SspWallet<R: ChainRepository> {
 }
 
 impl<R: ChainRepository + Send + Sync + 'static> SspWallet<R> {
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)]
     pub async fn new(
         seed: &[u8],
         network: Network,
-        leaf_store: PostgresStorageConfig,
         chain_repository: Arc<R>,
-        pgpool: Arc<PgPool>,
+        leaf_store_chain_repository: Arc<postgresql::ChainRepository>,
+        pgpool: Arc<Pool>,
         operators: Option<Vec<OperatorSetting>>,
         max_nodes_per_request: usize,
     ) -> Result<Self, WalletError> {
-        let onchain = Arc::new(OnchainWallet::new(seed, network, chain_repository, pgpool)?);
+        let onchain = Arc::new(OnchainWallet::new(
+            seed,
+            network,
+            chain_repository,
+            Arc::clone(&pgpool),
+        )?);
 
         let spark_network =
             spark::Network::try_from(network).map_err(WalletError::UnsupportedNetwork)?;
@@ -147,14 +145,11 @@ impl<R: ChainRepository + Send + Sync + 'static> SspWallet<R> {
             spark_signer.clone(),
         ));
 
-        // By default the store releases a reservation after five minutes. That is
-        // turned off here: a handover has to keep its reservation until its outcome
-        // is known, and that can take longer.
-        let tree_store: Arc<dyn TreeStore> = Arc::new(
-            PostgresTreeStore::from_config(leaf_store, &identity_public_key.serialize())
-                .await?
-                .with_reservation_timeout(None),
-        );
+        let leaf_store = Arc::new(PostgresLeafStore::new(
+            pgpool,
+            identity_public_key,
+            leaf_store_chain_repository,
+        ));
 
         let timelocks = Arc::new(TimelockManager::new(
             spark_signer.clone(),
@@ -163,18 +158,6 @@ impl<R: ChainRepository + Send + Sync + 'static> SspWallet<R> {
             // The SSP's leaves keep their flat-fee direct node txs.
             false,
         ));
-        let tree_service: Arc<dyn TreeService> = Arc::new(SynchronousTreeService::new(
-            identity_public_key,
-            spark_network,
-            operator_pool.clone(),
-            Arc::clone(&tree_store),
-            Arc::clone(&timelocks),
-            spark_signer.clone(),
-            // The SSP is the service provider, so it has none to swap with.
-            None,
-            None,
-        ));
-        let exit_chains = Arc::new(ExitChainResolver::new(Arc::clone(&tree_service)));
 
         let tree_deposit_service = TreeDepositService::new(
             identity_public_key,
@@ -191,13 +174,11 @@ impl<R: ChainRepository + Send + Sync + 'static> SspWallet<R> {
                 signer,
                 spark_signer,
                 operator_pool,
-                tree_store,
+                leaf_store,
                 transfer_service,
                 deposit_service,
                 tree_deposit_service,
                 timelocks,
-                exit_chains,
-                tree_service,
                 identity_public_key,
                 network: spark_network,
             },
@@ -303,53 +284,4 @@ fn default_operator_pool_config(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(serde::Deserialize)]
-    struct OperatorsConfig {
-        operators: Vec<OperatorSetting>,
-    }
-
-    #[test]
-    fn operators_are_read_from_config_and_replace_the_deployed_set() {
-        let toml = r#"
-[[operators]]
-id = 0
-identifier = "0000000000000000000000000000000000000000000000000000000000000001"
-address = "https://127.0.0.1:8535"
-identity_public_key = "03dfbdff4b6332c220f8fa2ba8ed496c698ceada563fa01b67d9983bfc5c95e763"
-
-[[operators]]
-id = 1
-identifier = "0000000000000000000000000000000000000000000000000000000000000002"
-address = "https://127.0.0.1:8536"
-identity_public_key = "03e625e9768651c9be268e287245cc33f96a68ce9141b0b4769205db027ee8ed77"
-"#;
-        let parsed: OperatorsConfig = toml::from_str(toml).expect("operators parse from TOML");
-        let config = operator_pool_config(spark::Network::Regtest, Some(parsed.operators))
-            .expect("configured operators build a pool");
-        let addresses: Vec<String> = config
-            .get_all_operators()
-            .map(|operator| operator.address.clone())
-            .collect();
-        assert_eq!(
-            addresses,
-            vec![
-                "https://127.0.0.1:8535".to_string(),
-                "https://127.0.0.1:8536".to_string()
-            ],
-            "the configured operators are used, not the deployed ones"
-        );
-    }
-
-    #[test]
-    fn no_configured_operators_falls_back_to_the_deployed_set() {
-        let configured = operator_pool_config(spark::Network::Mainnet, None)
-            .expect("the deployed operators build a pool");
-        let empty = operator_pool_config(spark::Network::Mainnet, Some(Vec::new()))
-            .expect("an empty list is the same as none");
-        assert_eq!(configured.get_all_operators().count(), 3);
-        assert_eq!(empty.get_all_operators().count(), 3);
-    }
-}
+mod tests;

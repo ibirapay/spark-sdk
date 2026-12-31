@@ -18,7 +18,7 @@ func checkLightningAddressAvailability(sdk: BreezSdk) async throws {
         username: username
     )
     
-    let available = try await sdk.checkLightningAddressAvailable(req: request)
+    let available = try await sdk.checkLightningAddressAvailable(request: request)
     // ANCHOR_END: check-lightning-address
 }
 
@@ -90,6 +90,23 @@ func deleteLightningAddress(sdk: BreezSdk) async throws {
     // ANCHOR: delete-lightning-address
     try await sdk.deleteLightningAddress()
     // ANCHOR_END: delete-lightning-address
+}
+
+func accessLightningAddress(sdk: BreezSdk) async throws {
+    let paymentId = "<payment id>"
+    let response = try await sdk.getPayment(request: GetPaymentRequest(paymentId: paymentId))
+    let payment = response.payment
+
+    // ANCHOR: access-lightning-address
+    // Check if this is a lightning payment with LNURL receive metadata
+    if case .lightning(let details) = payment.details {
+        // Access the Lightning address the sender paid, if present
+        if let metadata = details.lnurlReceiveMetadata,
+           let lightningAddress = metadata.lightningAddress {
+            print("Lightning address: \(lightningAddress)")
+        }
+    }
+    // ANCHOR_END: access-lightning-address
 }
 
 func accessSenderComment(sdk: BreezSdk) async throws {

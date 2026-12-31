@@ -2,15 +2,11 @@
 //!
 //! Exercises both directions against the funded test account ("Alice") on Spark
 //! and a **deterministic EVM wallet derived from the same test mnemonic** at
-//! `m/44'/60'/0'/0/0`. All tests target **Arbitrum One**, the only chain
-//! offering USD-stable assets on both providers.
+//! `m/44'/60'/0'/0/0`. All tests target **Arbitrum One**.
 //!
 //! ## Send tests (Alice → EVM)
 //!
-//! - `test_cross_chain_01_usdt_send_fees_excluded_evm`: BTC (sats) → USDT.
-//!   Provider is selectable via `MAINNET_TEST_CROSS_CHAIN_SEND_USDT_PROVIDER`
-//!   (`orchestra` default, `boltz` alternative) so the USDT stash keeps
-//!   getting produced when one provider is temporarily down.
+//! - `test_cross_chain_01_usdt_send_fees_excluded_evm`: BTC (sats) → USDT via Orchestra.
 //! - `test_cross_chain_02_orchestra_send_fees_excluded_evm`: USDB → USDC via Orchestra.
 //!
 //! Verifies receipt independently by reading the EVM recipient's ERC-20 balance
@@ -38,12 +34,16 @@
 //!   Spark wallet as USDB. Counters test 02 so the USDB Alice spent to build
 //!   the USDC stash comes back here.
 //!
-//! ## Bridge test (quote only)
+//! ## Bridge tests (quote only)
 //!
 //! - `test_cross_chain_06_bridge_to_cash_app_quote`: quotes USDC on Arbitrum
 //!   to the `$cashapp` Cash App account, refunding the deterministic EVM
 //!   wallet. Nothing is funded. Also checks an unknown cashtag fails before
 //!   quoting.
+//! - `test_cross_chain_07_bridge_native_coin_quotes`: quotes ETH on Arbitrum
+//!   to the deterministic EVM wallet from Lightning, with fees included and
+//!   excluded, and checks a Bitcoin on-chain bridge to Alice's deposit
+//!   address below the provider's floor fails. Nothing is funded.
 //!
 //! Receive tests need Arbitrum ETH at the deterministic EVM address to pay gas
 //! for the ERC-20 transfer. The tests read the balance and skip loudly (never
@@ -84,11 +84,6 @@
 //! - `MAINNET_TEST_CROSS_CHAIN_RECEIVE_USDC_MAX`: cap for the fees-included
 //!   USDC sweep, in USDC base units. Unset by default (sweep the full
 //!   balance).
-//! - `MAINNET_TEST_CROSS_CHAIN_SEND_USDT_PROVIDER`: selects the provider for
-//!   the BTC → USDT send in test 01. `orchestra` (default) exercises the
-//!   Spark-funded direct transfer. `boltz` exercises the Lightning-funded
-//!   reverse swap. Values are case-insensitive. Unknown values fall back to
-//!   Orchestra with a warning.
 //!
 //! # Precondition for the receive tests
 //! The EVM address at `m/44'/60'/0'/0/0` needs a small Arbitrum ETH balance for
@@ -109,9 +104,8 @@ use breez_sdk_spark::*;
 use tracing::{debug, info, warn};
 
 /// Target chain for all tests: Arbitrum One. Matched on `chain_id` (the
-/// decimal EVM chainId), since providers spell the chain *name* differently
-/// (Orchestra reports `"arbitrum"`, Boltz reports `"Arbitrum One"`). `chain_id`
-/// is the stable cross-provider key.
+/// decimal EVM chainId), since providers can spell the chain *name*
+/// differently. `chain_id` is the stable cross-provider key.
 const TARGET_CHAIN_ID: &str = "42161";
 
 /// Whether a route's destination is Arbitrum One. Prefers `chain_id`. Falls back
@@ -361,20 +355,14 @@ async fn test_cross_chain_02_orchestra_send_fees_excluded_evm() -> Result<()> {
     Ok(())
 }
 
-/// BTC (Alice's sats) → USDT on Arbitrum, fees-excluded. The provider is
-/// selectable via `MAINNET_TEST_CROSS_CHAIN_SEND_USDT_PROVIDER` (`orchestra`
-/// default, `boltz` alternative) so downstream receive tests keep their USDT
-/// stash when one provider is temporarily broken. Orchestra funds over Spark
-/// (direct transfer). Boltz funds over Lightning (reverse swap).
+/// Orchestra: BTC (Alice's sats) → USDT on Arbitrum, fees-excluded, funded
+/// over Spark (direct transfer).
 #[test_log::test(tokio::test)]
 async fn test_cross_chain_01_usdt_send_fees_excluded_evm() -> Result<()> {
     let Some((mut alice, token_id, mnemonic)) = mainnet_cross_chain_setup().await? else {
         return Ok(());
     };
-    let provider = usdt_send_provider();
-    info!(
-        "=== Starting test_cross_chain_01_usdt_send_fees_excluded_evm (provider={provider:?}) ==="
-    );
+    info!("=== Starting test_cross_chain_01_usdt_send_fees_excluded_evm ===");
     let pre = alice_balances(&alice, &token_id).await?;
 
     // Source budget in SATS (BTC source). The recipient lands the fiat-equivalent
@@ -384,7 +372,7 @@ async fn test_cross_chain_01_usdt_send_fees_excluded_evm() -> Result<()> {
     run_cross_chain_evm_send(
         &mut alice,
         &recipient,
-        provider,
+        CrossChainProvider::Orchestra,
         "USDT",
         None, // BTC source
         None, // no conversion: amount is sats
@@ -394,33 +382,12 @@ async fn test_cross_chain_01_usdt_send_fees_excluded_evm() -> Result<()> {
     .await?;
 
     log_cost(
-        match provider {
-            CrossChainProvider::Orchestra => "orchestra-usdt",
-            CrossChainProvider::Boltz => "boltz-usdt",
-        },
+        "orchestra-usdt",
         &token_id,
         pre,
         alice_balances(&alice, &token_id).await?,
     );
     Ok(())
-}
-
-/// Reads `MAINNET_TEST_CROSS_CHAIN_SEND_USDT_PROVIDER` (`orchestra` default,
-/// `boltz` alternative) for the BTC → USDT send in test 01.
-/// Case-insensitive. Unknown values fall back to Orchestra with a warning.
-fn usdt_send_provider() -> CrossChainProvider {
-    match std::env::var("MAINNET_TEST_CROSS_CHAIN_SEND_USDT_PROVIDER")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("") | Some("orchestra") => CrossChainProvider::Orchestra,
-        Some("boltz") => CrossChainProvider::Boltz,
-        Some(other) => {
-            warn!("Unknown MAINNET_TEST_CROSS_CHAIN_SEND_USDT_PROVIDER={other:?}, using orchestra");
-            CrossChainProvider::Orchestra
-        }
-    }
 }
 
 /// Orchestra: USDT on Arbitrum → BTC (sats) on Spark, fees-excluded. Alice
@@ -611,6 +578,119 @@ async fn test_cross_chain_06_bridge_to_cash_app_quote() -> Result<()> {
     assert!(
         matches!(unknown, Err(SdkError::InvalidInput(_))),
         "unknown cashtag should fail before quoting, got {unknown:?}"
+    );
+    Ok(())
+}
+
+#[test_log::test(tokio::test)]
+async fn test_cross_chain_07_bridge_native_coin_quotes() -> Result<()> {
+    let Some((alice, _, mnemonic)) = mainnet_cross_chain_setup().await? else {
+        return Ok(());
+    };
+    info!("=== Starting test_cross_chain_07_bridge_native_coin_quotes ===");
+    let (evm_address, _) = mainnet_evm_recipient(&mnemonic)?;
+    let bridging = alice.sdk.get_bridging_client()?;
+
+    let recipient = format!("ethereum:{evm_address}@{TARGET_CHAIN_ID}");
+    let routes = bridging
+        .get_routes(GetBridgeRoutesRequest {
+            recipient: recipient.clone(),
+        })
+        .await?
+        .routes;
+    let from_lightning: Vec<&BridgeRoutePair> = routes
+        .iter()
+        .filter(|r| r.source.chain == "lightning")
+        .collect();
+    let Some(route) = from_lightning
+        .iter()
+        .find(|r| r.destination.asset == "ETH")
+        .map(|r| (*r).clone())
+    else {
+        anyhow::bail!("No Lightning route to ETH on Arbitrum One");
+    };
+    assert_eq!(route.amount_side, BridgeAmountSide::Source);
+    assert_eq!(route.destination.contract_address, None);
+    assert_eq!(
+        from_lightning.last().map(|r| r.destination.asset.as_str()),
+        Some("ETH"),
+        "stablecoins should list ahead of the native coin"
+    );
+
+    let request = |fee_policy| CreateBridgeRequest {
+        recipient: recipient.clone(),
+        route: route.clone(),
+        amount: Some(20_000),
+        refund_address: None,
+        fee_policy: Some(fee_policy),
+        max_slippage_bps: None,
+    };
+    let included = bridging
+        .create_bridge(request(FeePolicy::FeesIncluded))
+        .await?;
+    info!("ETH bridge, fees included: {:?}", included.info);
+    assert_eq!(included.info.deposit_amount, 20_000);
+    assert_eq!(included.info.destination_asset, "ETH");
+    assert!(included.info.expected_received_amount > 0);
+    let excluded = bridging
+        .create_bridge(request(FeePolicy::FeesExcluded))
+        .await?;
+    info!("ETH bridge, fees excluded: {:?}", excluded.info);
+    assert!(
+        (20_001..=21_000).contains(&excluded.info.deposit_amount),
+        "fees excluded should add the fee on top of 20,000 sats, got {}",
+        excluded.info.deposit_amount
+    );
+    assert!(excluded.info.expected_received_amount > included.info.expected_received_amount);
+
+    let bitcoin_address = alice
+        .sdk
+        .receive_payment(ReceivePaymentRequest {
+            payment_method: ReceivePaymentMethod::BitcoinAddress { new_address: None },
+        })
+        .await?
+        .payment_request;
+    let routes = bridging
+        .get_routes(GetBridgeRoutesRequest {
+            recipient: bitcoin_address.clone(),
+        })
+        .await?
+        .routes;
+    let [route] = routes.as_slice() else {
+        anyhow::bail!("expected one route to a Bitcoin address, got {routes:?}");
+    };
+    assert_eq!(route.destination.chain, "bitcoin");
+    let Some(floor) = route.limits.as_ref().and_then(|l| l.min_amount) else {
+        anyhow::bail!("the Bitcoin route publishes no delivery minimum: {route:?}");
+    };
+    let bitcoin_request = |amount| CreateBridgeRequest {
+        recipient: bitcoin_address.clone(),
+        route: route.clone(),
+        amount: Some(amount),
+        refund_address: None,
+        fee_policy: None,
+        max_slippage_bps: None,
+    };
+    let at_floor = bridging.create_bridge(bitcoin_request(floor)).await?;
+    info!(
+        "Bitcoin bridge at the {floor}-sat floor: {:?}",
+        at_floor.info
+    );
+    assert!(
+        at_floor.info.expected_received_amount >= floor,
+        "fees excluded should deliver the {floor}-sat floor, got {}",
+        at_floor.info.expected_received_amount
+    );
+    let below_floor = bridging.create_bridge(bitcoin_request(5_000)).await;
+    assert!(
+        matches!(
+            below_floor,
+            Err(SdkError::CrossChainAmountOutOfRange {
+                too_small: true,
+                ..
+            })
+        ),
+        "5,000 sats should be below the on-chain floor, got {below_floor:?}"
     );
     Ok(())
 }
@@ -853,14 +933,14 @@ async fn run_cross_chain_evm_send(
     // exist on the destination chain, have succeeded, and credit the recipient.
     // A balance that merely went up proves funds arrived; this proves the hash
     // the SDK handed the integrator is the transaction that delivered them.
-    match (provider, external_tx_hash.as_deref()) {
-        (CrossChainProvider::Orchestra, None) => {
+    match external_tx_hash.as_deref() {
+        None => {
             panic!(
-                "Orchestra reported Completed without an external_tx_hash; \
+                "{provider:?} reported Completed without an external_tx_hash; \
                  the settlement hash should be recorded on delivery"
             );
         }
-        (_, Some(tx_hash)) => {
+        Some(tx_hash) => {
             let credited = wait_for_evm_settlement_tx(
                 &rpc_url,
                 tx_hash,
@@ -883,8 +963,6 @@ async fn run_cross_chain_evm_send(
                 );
             }
         }
-        // Boltz does not carry a settlement hash yet; nothing to verify.
-        (CrossChainProvider::Boltz, None) => {}
     }
 
     log_evm_recovery_balance(&rpc_url, &contract, recipient, asset).await;
@@ -1045,6 +1123,7 @@ async fn run_cross_chain_evm_receive(
                 fee_mode: Some(fee_mode),
                 max_slippage_bps,
                 target_overpay_bps: None,
+                refund_address: None,
             },
         })
         .await?;
@@ -1360,20 +1439,7 @@ fn describe_conversion(info: &ConversionInfo) -> String {
             "Orchestra order_id={order_id} quote_id={quote_id} chain={chain} \
              asset={asset} recipient={recipient_address}"
         ),
-        ConversionInfo::Boltz {
-            swap_id,
-            chain,
-            asset,
-            bridge_ref,
-            recipient_address,
-            ..
-        } => format!(
-            "Boltz swap_id={swap_id} chain={chain} asset={asset} \
-             bridge_ref={bridge_ref:?} recipient={recipient_address}"
-        ),
-        ConversionInfo::Amm { conversion_id, .. } => {
-            format!("AMM conversion_id={conversion_id} (unexpected for a cross-chain send)")
-        }
+        other => format!("{other:?} (unexpected for a cross-chain send)"),
     }
 }
 
@@ -1406,8 +1472,7 @@ async fn wait_for_completed_conversion_event(
 /// What a terminal `Completed` conversion reported about its delivery.
 struct CompletedConversion {
     delivered_amount: Option<u128>,
-    /// Settlement transaction on the destination chain. Orchestra reports one;
-    /// Boltz does not yet carry it.
+    /// Settlement transaction on the destination chain.
     external_tx_hash: Option<String>,
 }
 
@@ -1456,16 +1521,10 @@ async fn wait_for_cross_chain_completion(
                     external_tx_hash,
                     ..
                 } => (status, *delivered_amount, external_tx_hash.clone()),
-                ConversionInfo::Boltz {
-                    status,
-                    delivered_amount,
-                    ..
-                } => (status, *delivered_amount, None),
-                // A cross-chain send should carry an Orchestra/Boltz conversion,
-                // never a plain AMM one. Fail fast rather than spin to timeout.
-                ConversionInfo::Amm { status, .. } => anyhow::bail!(
-                    "cross-chain payment {payment_id} has an unexpected AMM conversion_info \
-                     (status {status:?})"
+                // A cross-chain send should carry an Orchestra conversion. Fail
+                // fast rather than spin to timeout.
+                other => anyhow::bail!(
+                    "cross-chain payment {payment_id} has an unexpected conversion_info {other:?}"
                 ),
             };
             let status_str = format!("{status:?}");

@@ -80,7 +80,7 @@ jobs:
           fi
 
   sync:
-    name: ${{ matrix.lang }}
+    name: Sync ${{ matrix.lang }}
     needs: setup
 
     strategy:
@@ -170,10 +170,10 @@ jobs:
       # ── Language-specific setup ─────────────────────────────────────
       - name: Set up Flutter
         if: matrix.lang == 'flutter' && inputs.approve-run == ''
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
-          flutter-version: 3.47.4
+          flutter-version: 3.50.1
 
       - name: Set up build environment
         if: (matrix.lang == 'swift' || matrix.lang == 'golang' || matrix.lang == 'csharp' || matrix.lang == 'kotlin-multiplatform') && inputs.approve-run == ''
@@ -191,7 +191,7 @@ jobs:
         if: (matrix.lang == 'wasm' || matrix.lang == 'react-native') && inputs.approve-run == ''
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Set up .NET
         if: matrix.lang == 'csharp' && inputs.approve-run == ''
@@ -236,7 +236,7 @@ jobs:
 
       - name: Sync ${{ steps.config.outputs.lang_name }} CLI
         if: inputs.approve-run == ''
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@ae68417a745a5df4b2124873632bd73a2255e6f6 # v1.0.259
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           allowed_bots: 'github-actions[bot]'
@@ -254,8 +254,8 @@ jobs:
       # step, unformatted Dart fails the Flutter CI job on the PR. dart format
       # also rejects unparsable Dart, so a syntactically broken sync fails
       # this job and stays out of the PR. Full analysis (make check-flutter)
-      # cannot run here: it needs the FRB-generated SDK bindings, which only
-      # the Flutter CI job builds. pub get must run first: package resolution
+      # cannot run here: it needs the uniffi-dart generated SDK bindings, which
+      # only the Flutter CI job generates. pub get must run first: package resolution
       # pins the language version the formatter applies.
       - name: Format Flutter CLI
         if: matrix.lang == 'flutter' && inputs.approve-run == ''
@@ -330,8 +330,8 @@ jobs:
     needs: [setup, sync]
     if: ${{ !inputs.dry-run && !cancelled() }}
     runs-on: ubuntu-latest
-    # Generous budget: the auto-merge step waits for up to four CI rounds.
-    timeout-minutes: 330
+    # The auto-merge step's own deadline ends the wait before this does.
+    timeout-minutes: 340
 
     permissions:
       contents: write
@@ -577,11 +577,13 @@ jobs:
       # wait-and-merge lives here. Integration test checks never gate the
       # merge: they run against live faucets and Docker and are flaky.
       #
-      # A check that also fails on the base commit is pre-existing and does
-      # not block the merge. Any other failure gets a Claude fix pass that may
+      # A check that also fails on the base commit, in the same steps, is
+      # pre-existing and does not block the merge. Any other failure gets a Claude fix pass that may
       # edit only the language CLIs. CI reruns on each pushed fix, up to
-      # MAX_FIX_ATTEMPTS, and the PR merges once CI passes. A PR-caused
-      # failure in a check that already fails on main reads as pre-existing.
+      # MAX_FIX_ATTEMPTS, and the PR merges once CI passes. A fix pass starts
+      # on the first new failure, since a full CI round can take hours when
+      # runners are queued. A PR-caused failure in a step that already fails
+      # on main reads as pre-existing.
       - name: Auto-merge when CI passes
         if: steps.apply.outputs.has_changes == 'true' && steps.apply.outputs.all_clean == 'true'
         env:
@@ -592,42 +594,80 @@ jobs:
           REPO: ${{ github.repository }}
           LANGS_DIR: crates/breez-sdk/bindings/examples/cli/langs/
           MAX_FIX_ATTEMPTS: 3
-          IGNORED_CHECKS: '^(Integration test|Breez integration tests|Rust CLI binding tests|WASM binding tests)'
+          IGNORED_CHECKS: '^(Integration test|Deployed regtest tests|Breez integration tests|Rust CLI binding tests|WASM binding tests)'
           FIX_PROMPT: |
             The CI checks whose failed-step logs are in ci-logs/ fail on this
-            PR but not on its base commit, so the language CLI changes under
+            PR in steps that pass on its base commit, so the language CLI changes under
             crates/breez-sdk/bindings/examples/cli/langs/ likely caused them.
             Fix the cause with the smallest change, editing only files under
             that directory, and follow the CLI Modification Policy in
             CLAUDE.md. Do not commit. If the failure is unrelated to those
             files, change nothing.
         run: |
-          # Prints the gating checks once none is pending; fails on timeout.
-          wait_for_ci() {
+          # Prints the base commit's check runs as [{id, name, status, conclusion}].
+          base_runs() {
+            gh api --paginate "repos/$REPO/commits/$BASE_SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | {id, name, status, conclusion}' | jq -cs '.'
+          }
+
+          # Prints the names of the steps that failed in an Actions job.
+          failed_steps() {
+            gh api "repos/$REPO/actions/jobs/$1" --jq '[.steps[] | select(.conclusion == "failure") | .name]'
+          }
+
+          # Prints the checks in FAILING that failed on the base commit too, but not
+          # in the same steps. A job can hold several checks, so one may be new.
+          new_in_shared_checks() {
+            local check ids id mine theirs steps new=''
+            while read -r check; do
+              ids=$(echo "$check" | jq -r --argjson runs "$RUNS" '.name as $n | [$runs[] | select(.name == $n)]
+                | select(all(.status == "completed")) | .[]
+                | select(.conclusion == "failure" or .conclusion == "timed_out") | .id')
+              [ -n "$ids" ] || continue
+              mine=$(failed_steps "$(echo "$check" | jq -r '.link | sub(".*/job/"; "")')") || return 1
+              theirs='[]'
+              for id in $ids; do
+                steps=$(failed_steps "$id") || return 1
+                theirs=$(jq -cn --argjson a "$theirs" --argjson b "$steps" '$a + $b') || return 1
+              done
+              new+=$(echo "$check" | jq -c --argjson mine "$mine" --argjson theirs "$theirs" \
+                'select($mine - $theirs != [])') || return 1
+            done < <(echo "$FAILING" | jq -c '.[] | select(.link | test("/job/[0-9]+$"))')
+            echo "$new" | jq -cs '.'
+          }
+
+          # Polls until the PR has a verdict, setting FAILING and NEW (failures
+          # the base commit does not share). Returns as soon as NEW is non-empty
+          # so a fix pass need not wait for slow checks; otherwise once every
+          # gating check is done. Fails at DEADLINE.
+          wait_for_verdict() {
             sleep 60
-            for _ in $(seq 1 118); do
+            while [ "$SECONDS" -lt "$DEADLINE" ]; do
               CHECKS=$(gh pr checks "$PR_NUMBER" --json name,bucket,link 2>/dev/null || true)
               echo "$CHECKS" | jq -e 'type == "array"' > /dev/null 2>&1 || CHECKS='[]'
               GATING=$(echo "$CHECKS" | jq -c --arg re "$IGNORED_CHECKS" '[.[] | select(.name | test($re) | not)]')
-              if echo "$GATING" | jq -e 'length > 0 and all(.bucket != "pending")' > /dev/null; then
-                echo "$GATING"
+              FAILING=$(echo "$GATING" | jq -c '[.[] | select(.bucket == "fail" or .bucket == "cancel")]')
+              NEW='[]'
+              UNDECIDED=0
+              if [ "$FAILING" != "[]" ]; then
+                if ! RUNS=$(base_runs); then sleep 30; continue; fi
+                # A failure is undecided while the base still runs that check.
+                NEW=$(echo "$FAILING" | jq -c --argjson runs "$RUNS" '[.[] | .name as $n
+                  | select([$runs[] | select(.name == $n)] as $b
+                      | ($b | any(.conclusion == "failure" or .conclusion == "timed_out") | not)
+                        and ($b | all(.status == "completed")))]')
+                [ "$NEW" != "[]" ] && return 0
+                if ! NEW=$(new_in_shared_checks); then sleep 30; continue; fi
+                [ "$NEW" != "[]" ] && return 0
+                UNDECIDED=$(echo "$FAILING" | jq --argjson runs "$RUNS" '[.[] | .name as $n
+                  | select($runs | any(.name == $n and .status != "completed"))] | length')
+              fi
+              if [ "$UNDECIDED" -eq 0 ] && echo "$GATING" | jq -e 'length > 0 and all(.bucket != "pending")' > /dev/null; then
                 return 0
               fi
               sleep 30
             done
             return 1
-          }
-
-          # Prints the names of checks that failed on the base commit; fails
-          # while any check named in $1 is still running there.
-          base_failures() {
-            RUNS=$(gh api --paginate "repos/$REPO/commits/$BASE_SHA/check-runs?per_page=100" \
-              --jq '.check_runs[]' | jq -s '.') || return 1
-            if echo "$RUNS" | jq -e --argjson names "$1" \
-              'any(.[]; (.name as $n | $names | index($n)) and .status != "completed")' > /dev/null; then
-              return 1
-            fi
-            echo "$RUNS" | jq -c '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | unique'
           }
 
           finish() {
@@ -637,29 +677,16 @@ jobs:
           }
 
           echo "::notice::All languages synced cleanly. Waiting for CI on PR #${PR_NUMBER}."
+          # Ends before the job timeout so a timeout leaves the PR open cleanly.
+          DEADLINE=$((SECONDS + 315 * 60))
           ATTEMPT=0
           while true; do
-            if ! GATING=$(wait_for_ci); then
+            if ! wait_for_verdict; then
               echo "::warning::Timed out waiting for CI on PR #${PR_NUMBER}. Leaving it open."
               exit 0
             fi
-            FAILING=$(echo "$GATING" | jq -c '[.[] | select(.bucket == "fail" or .bucket == "cancel")]')
-            [ "$FAILING" = "[]" ] && finish
-
-            BASE_FAILED=""
-            for _ in $(seq 1 60); do
-              BASE_FAILED=$(base_failures "$(echo "$FAILING" | jq -c 'map(.name)')") && break
-              BASE_FAILED=""
-              sleep 30
-            done
-            if [ -z "$BASE_FAILED" ]; then
-              echo "::warning::Timed out waiting for CI on base commit ${BASE_SHA}. Leaving PR #${PR_NUMBER} open."
-              exit 0
-            fi
-
-            NEW=$(echo "$FAILING" | jq -c --argjson base "$BASE_FAILED" '[.[] | select(.name as $n | $base | index($n) | not)]')
             if [ "$NEW" = "[]" ]; then
-              echo "::notice::Only pre-existing failures (also failing on ${BASE_SHA}): $(echo "$FAILING" | jq -r 'map(.name) | join(", ")')"
+              [ "$FAILING" != "[]" ] && echo "::notice::Only pre-existing failures (also failing on ${BASE_SHA}): $(echo "$FAILING" | jq -r 'map(.name) | join(", ")')"
               finish
             fi
 

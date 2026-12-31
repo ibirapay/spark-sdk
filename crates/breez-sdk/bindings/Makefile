@@ -28,10 +28,10 @@ bindings-golang: build-release install-uniffi-bindgen-golang
 	uniffi-bindgen-go --library $(BIN_PATH) -o $(FFI_DIR)golang -c ./uniffi.toml
 
 bindings-python: build-release
-	cargo run --features=uniffi-cli --bin uniffi-bindgen generate --library $(BIN_PATH) --no-format --language python -o $(FFI_DIR)python
+	cargo run -p uniffi-bindgen -- generate --library $(BIN_PATH) --no-format --language python -o $(FFI_DIR)python
 
 bindings-swift: build-release
-	cargo run --features=uniffi-cli --bin uniffi-bindgen generate --library $(BIN_PATH) --no-format --language swift -o $(FFI_DIR)swift
+	cargo run -p uniffi-bindgen -- generate --library $(BIN_PATH) --no-format --language swift -o $(FFI_DIR)swift
 
 build-release:
 	cargo build --release $(if $(CARGO_FEATURES),--features $(CARGO_FEATURES))
@@ -40,13 +40,23 @@ build-release-target-%: install-target-%
 	cargo build --release --target $* $(if $(CARGO_FEATURES),--features $(CARGO_FEATURES))
 
 install-uniffi-bindgen-cs:
-	$(INSTALL_PREFIX) cargo install uniffi-bindgen-cs --git https://github.com/breez/uniffi-bindgen-cs --branch v0.29.4-with-fixes
+	$(INSTALL_PREFIX) cargo install uniffi-bindgen-cs --git https://github.com/breez/uniffi-bindgen-cs --rev c1c339be6ae66493e4cf2a299d204f14283e6472 --locked
 
 install-uniffi-bindgen-gobley:
-	@command -v gobley-uniffi-bindgen >/dev/null 2>&1 || $(INSTALL_PREFIX) cargo install gobley-uniffi-bindgen --git https://github.com/breez/gobley --branch v0.3.7-with-fixes
+	@command -v gobley-uniffi-bindgen >/dev/null 2>&1 || $(INSTALL_PREFIX) cargo install gobley-uniffi-bindgen --git https://github.com/breez/gobley --rev 9d658a6750f44d690e4143e609ba3dd65df432e8 --locked
 
 install-uniffi-bindgen-golang:
-	$(INSTALL_PREFIX) cargo install uniffi-bindgen-go --git https://github.com/breez/uniffi-bindgen-go --branch v0.29.5-with-fixes
+	$(INSTALL_PREFIX) cargo install uniffi-bindgen-go --git https://github.com/breez/uniffi-bindgen-go --rev 16dbddf8a782f848915e92200321645117f1df02 --locked
+
+# Pinned to a commit of the v0.29.4-with-fixes branch, which still moves. Override
+# UNIFFI_DART_GIT with a file:// URL to install from a local checkout. --force
+# replaces a generator from another commit that cargo doesn't track, such as one
+# a CI cache restored. It builds in a throwaway target directory: in a shared one,
+# cargo reuses the previous commit's build after the pin moves.
+UNIFFI_DART_GIT ?= https://github.com/breez/uniffi-dart
+UNIFFI_DART_REV ?= da31cf57be5ebaa6545dc2dc7653764fc3461758
+install-uniffi-bindgen-dart:
+	env -u CARGO_TARGET_DIR cargo install --force uniffi-dart --git $(UNIFFI_DART_GIT) --rev $(UNIFFI_DART_REV) --features binary --bin uniffi_bindgen_dart
 
 install-target-%:
 	$(CLANG_PREFIX) rustup target add $*
@@ -68,7 +78,7 @@ build-android: install-uniffi-bindgen-gobley build-ndk-release-target-aarch64-li
 		$(TARGET_DIR)aarch64-linux-android/release/$(BIN_NAME).so
 
 package-android: build-android
-	rm $(FFI_DIR)kotlin/jniLibs/**/*spark.so
+	rm -f $(FFI_DIR)kotlin/jniLibs/**/*spark.so
 	cp -r $(FFI_DIR)kotlin/jniLibs langs/android/lib/src/main
 	cp -r $(FFI_DIR)kotlin/main/kotlin/breez_sdk_spark langs/android/lib/src/main/kotlin/
 	cd langs/android && ./gradlew assemble

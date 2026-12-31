@@ -4,7 +4,9 @@ The SDK can send and receive USDC and USDT between a Spark wallet and several su
 
 The send flow is documented on the [Sending payments](./send_payment.md#usdc-usdt) page; the receive flow on the [Receiving payments](./receive_payment.md#usdc-usdt) page. This page covers shared concepts: providers, lifecycle, retry safety, and limitations.
 
-Routes listed by {{#name get_cross_chain_routes}} with an unset {{#name delivery_method}} are the ones this wallet sends from or receives into. Setting it to {{#enum DeliveryMethod::Lightning}} lists the routes funded or paid out over Lightning by someone else, used by the [Cash App bridges](./cash_app.md).
+{{#name get_cross_chain_routes}} lists the routes this wallet sends from or receives into, with its {{#name delivery_method}} left unset.
+
+To have a payer on another chain or on Lightning pay a recipient directly, with no funds moving through the SDK, use a [bridging client](./bridging.md). It lists its own routes with {{#name get_routes}}, and also runs the [Cash App bridges](./cash_app.md).
 
 ## Supported address formats
 
@@ -33,19 +35,22 @@ The SDK detects three address families from format alone. A bare address parses 
 
 URIs let the recipient encode chain, token contract, and amount alongside the address. Unknown query parameters are ignored.
 
-- **EVM** — [EIP-681](https://eips.ethereum.org/EIPS/eip-681). Native send or ERC-20 transfer; the optional `@<chain_id>` suffix is the EIP-681 chain identifier (e.g. `8453` for Base):
+- **EVM**: [EIP-681](https://eips.ethereum.org/EIPS/eip-681). Native send or ERC-20 transfer; the optional `@<chain_id>` suffix is the EIP-681 chain identifier (e.g. `8453` for Base), and the optional `pay-` prefix after `ethereum:` is accepted. `value=` and `uint256=` are in base units (wei for a native send) and may use scientific notation, so `value=2.014e18` is 2,014,000,000,000,000,000 wei (2.014 ETH). Without them, `amount=`, which EIP-681 doesn't define but wallets such as Edge and Ledger Live write, is read as a decimal number of the asset, as on Solana, so `amount=0.5` is 0.5 ETH:
   ```
   ethereum:<addr>[@<chain_id>]?value=<wei>
   ethereum:<contract>[@<chain_id>]/transfer?address=<to>&uint256=<amount>
+  ethereum:<addr>[@<chain_id>]?amount=<amount>
   ```
-- **Solana** — Solana Pay-style. `spl-token=` carries the SPL mint when the destination is an SPL token rather than native SOL:
+- **Solana**: a [Solana Pay](https://github.com/solana-foundation/pay/blob/main/typescript/packages/solana-pay/spec/SPEC.md) transfer request. `spl-token=` carries the SPL mint when the destination is an SPL token rather than native SOL. `amount=` is a decimal number of the asset, so `amount=0.01` with the USDC mint asks for 0.01 USDC:
   ```
   solana:<addr>?amount=<amount>&spl-token=<mint>
   ```
-- **Tron** — TRC-20 destinations carry the contract on `token=`:
+- **Tron**: TRC-20 destinations carry the contract on `token=`. `amount=` is a decimal number of the asset, as on Solana:
   ```
   tron:<addr>?amount=<amount>&token=<contract>
   ```
+
+The parsed {{#name amount}} says which unit the URI used: {{#enum CrossChainAmount::BaseUnits}} for an EIP-681 `value=` or `uint256=`, and {{#enum CrossChainAmount::Decimal}} for an `amount=`, kept as the URI writes it (`"5.50"`) so you can show it. Don't convert it to send it. Pass the details to {{#name get_cross_chain_routes}} instead: each route for the token the URI names carries the amount in its own base units in {{#name CrossChainRoutePair.requested_amount}}, rounded up to the route's {{#name CrossChainRoutePair.decimals}}. Leave the amount unset when preparing the payment to deliver it (see [Sending USDC/USDT](./send_payment.md#usdc-usdt)). A native-coin amount, such as SOL or ETH, sets no {{#name CrossChainRoutePair.requested_amount}}, since routes deliver USD stablecoins. {{#name parse}} rejects a URI whose amount is malformed, including an EIP-681 amount that isn't a whole number of base units. It also rejects a Solana Pay request with `reference=` or `memo=`, which Solana Pay requires the payment to carry: a payment made through a provider can't carry them, so the shop that made the link would never detect it.
 
 URIs whose recipient address doesn't match the scheme's address family (e.g. a `solana:` URI carrying an EVM address) are not recognized as cross-chain. Unknown schemes are not recognized as cross-chain either — they may still be classified by another input type if the format matches.
 
@@ -70,13 +75,15 @@ Each entry in {{#name CrossChainRoutePair.accepted_assets}} carries an optional 
 
 Bounds are per asset rather than per route, because the same external endpoint can carry a dust floor when moved as sats and none when moved as a token. Either denomination can be absent, and a provider may publish none at all, so treat a missing bound as "no published limit" rather than as zero.
 
+On a send of BTC to USDC or USDT, {{#name min_usd_cents}} and {{#name max_usd_cents}} bound the amount delivered. With {{#enum FeePolicy::FeesExcluded}}, the minimum is the smallest amount the recipient can receive. With {{#enum FeePolicy::FeesIncluded}}, the payment must also cover the route's fees, which on some routes are a dollar or more.
+
 Validate the amount against the bounds before preparing the payment. A route can enforce a tighter bound than it publishes, so an amount inside the published band can still be rejected at prepare.
 
 A rejected amount surfaces as {{#enum SdkError::CrossChainAmountOutOfRange}}, carrying {{#name too_small}} for the direction and the published bound in whichever denominations the provider publishes.
 
 A route the provider won't serve surfaces as {{#enum SdkError::CrossChainRouteUnavailable}}. {{#name temporary}} indicates that a route is currently unavailable and the same request may succeed later, rather than requiring another route.
 
-When {{#name cross_chain_config}} is unset, every cross-chain call, including {{#name get_cross_chain_routes}}, fails with {{#enum SdkError::CrossChainDisabled}}. Enable it as described in [USDC/USDT configuration](./config.md#usdc-usdt).
+When {{#name cross_chain_config}} is unset, every cross-chain call, including {{#name get_cross_chain_routes}}, fails with {{#enum SdkError::CrossChainDisabled}}. Enable it as described in [USDC/USDT configuration](./config.md#usdc-usdt). A [bridging client](./bridging.md) doesn't need it.
 
 ## Slippage
 
@@ -92,7 +99,7 @@ Values outside 10 to 500 are rejected at both config validation and per-request 
 
 ## Target overpay
 
-On {{#enum CrossChainFeeMode::FeesExcluded}} sends and receives the SDK pads the user's target amount by {{#name target_overpay_bps}} so the realized delivery lands at or above target despite provider slippage.
+On sends with {{#enum FeePolicy::FeesExcluded}} and receives with {{#enum CrossChainFeeMode::FeesExcluded}}, the SDK pads the user's target amount by {{#name target_overpay_bps}} so the realized delivery lands at or above target despite provider slippage.
 
 Resolution at prepare/receive time:
 
@@ -100,7 +107,7 @@ Resolution at prepare/receive time:
 2. Otherwise, the SDK falls back to {{#name default_target_overpay_bps}} on {{#name CrossChainConfig}}.
 3. Otherwise, the built-in default of 15 bps is used.
 
-Values outside 0 to 500 are rejected at both config validation and per-request validation. {{#enum CrossChainFeeMode::FeesIncluded}} requests ignore this field.
+Values outside 0 to 500 are rejected at both config validation and per-request validation. Sends with {{#enum FeePolicy::FeesIncluded}} and receives with {{#enum CrossChainFeeMode::FeesIncluded}} ignore this field.
 
 ## Partner fees
 
@@ -116,16 +123,19 @@ The Spark-side transfer and the external cross-chain leg have distinct status fi
 | {{#name conversion_info.status}}                      | The provider-driven cross-chain leg                                         |
 | {{#name conversion_info.delivered_amount}}            | Final amount delivered to the recipient, set when terminal                  |
 | {{#name conversion_info.external_tx_hash}}            | Transaction on the non-Spark chain: the delivery, or the funding deposit    |
+| {{#name conversion_info.refund_tx_hash}}              | Transaction that refunded the payer, set once refunded                      |
 
 The cross-chain status walks one of:
 
 - **{{#enum ConversionStatus::Pending}}**: deposit/transfer submitted, provider working on the cross-chain leg.
 - **{{#enum ConversionStatus::Completed}}**: provider reports the order terminal-successful; {{#name delivered_amount}} is set, and {{#name external_tx_hash}} identifies the transaction on the non-Spark chain: the delivery on a send, the funding deposit on a receive. Boltz-provider conversions leave the hash unset.
 - **{{#enum ConversionStatus::RefundNeeded}}**: the cross-chain leg was rejected after deposit (typically because the realized rate exceeded {{#name max_slippage_bps}}); the deposit is awaiting refund. *(send only)*
-- **{{#enum ConversionStatus::Refunded}}**: the funds have been refunded back to the wallet.
+- **{{#enum ConversionStatus::Refunded}}**: the provider refunded the payer: the amount sent on a send, the sender's deposit on a receive. {{#name refund_tx_hash}} identifies the refund transaction when the provider reports one.
 - **{{#enum ConversionStatus::Failed}}**: terminal failure with no refund pending.
 
-A background monitor runs while the SDK is active and reconciles non-terminal payments by polling the provider. When it changes the conversion info of a payment that was already reported, the SDK emits {{#enum SdkEvent::PaymentMetadataUpdated}} with the updated payment. On a receive, the inbound payment carries its {{#name conversion_info}} from its first event. The delivered amount and the deposit transaction follow in that event once the provider confirms the order.
+A background monitor runs while the SDK is active and reconciles non-terminal payments by polling the provider. When it changes the conversion info of a payment that was already reported, the SDK emits {{#enum SdkEvent::PaymentMetadataUpdated}} with the updated payment. On a receive, the inbound payment carries its {{#name conversion_info}} from its first event, with the same {{#name quote_id}} as the {{#name cross_chain_info}} returned for the receive. The delivered amount and the deposit transaction follow in that event once the provider confirms the order.
+
+If a payment's cross-chain leg stays {{#enum ConversionStatus::Pending}} or fails without a refund, see [USDC/USDT orders](./reporting_an_issue.md#usdc-usdt-orders).
 
 ## Send
 
@@ -173,6 +183,25 @@ To force a specific destination, build a {{#name SparkAsset}} variant: {{#enum S
 
 The receive prepare response carries an {{#name expires_at}} timestamp. The SDK does not gate on it: Orchestra reprices late deposits at the live rate. The receive monitor keeps probing for the deposit for 24 hours past {{#name expires_at}} before locally closing the row as unfunded; late deposits inside that window still link correctly.
 
+### Paying from Solana
+
+On Solana, the deposit address is a wallet address, not a token account. Each quote has its own, so it holds no USDC or USDT token account yet.
+
+Most wallet apps, such as Phantom, create the token account when sending, so a payer using one needs no extra step. A transaction built in code must create the deposit address's associated token account for the route's mint (e.g. with `createAssociatedTokenAccountIdempotentInstruction` from `@solana/spl-token`), then transfer to that account. A transfer to the deposit address itself fails, and no funds move. Creating the account costs the payer a small rent deposit (at most about 0.002 SOL).
+
+EVM and Tron deposits need no extra step, since token balances live in the token contract.
+
+### Refunds and failures
+
+If the provider can't complete a receive, for example because the deposit is below the route's minimum, it fails the order or refunds the deposit. A refund goes to the {{#name refund_address}} on {{#enum ReceivePaymentMethod::CrossChain}}: the payer's address on the route's chain, which can't be a token contract. Without one, the provider refunds to the address the deposit came from, but only when that is safe.
+
+<div class="warning">
+<h4>Developer note</h4>
+A refund address is required when the payer sends from an exchange. Exchanges send from shared addresses, which the provider never refunds to, so without one a deposit it can't deliver waits for manual recovery. It is also advised for deposits from BSC and Tron. Ask the payer for an address they control on the route's chain.
+</div>
+
+Either way nothing arrives over Spark, so the SDK records a receive {{#name Payment}} with status {{#enum PaymentStatus::Failed}} and emits {{#enum SdkEvent::PaymentFailed}}. Its amount is what the quote expected to deliver. A receive into a token is recorded as a token payment with an empty {{#name tx_hash}}, since no token transaction took place. The payment's {{#name conversion_info}} carries the receive's {{#name quote_id}}, the deposit in {{#name asset_amount_in}} and {{#name external_tx_hash}}, and the status {{#enum ConversionStatus::Refunded}} or {{#enum ConversionStatus::Failed}}. A refund also carries its {{#name refund_tx_hash}}.
+
 ## Limitations
 
 - **Mainnet only.** Cross-chain providers operate against live external networks; there is no testnet equivalent in the SDK today.
@@ -183,9 +212,8 @@ The receive prepare response carries an {{#name expires_at}} timestamp. The SDK 
 
 | Chain family | Asset | Chains |
 | ------------ | ----- | ------ |
-| EVM    | USDC | Arbitrum One, Avalanche, Base, BSC, Codex, Ethereum, HyperEVM, Ink, Linea, Monad, Optimism, Plume, Polygon PoS, Sei, Sonic, Tempo, Unichain, World Chain, XDC |
+| EVM    | USDC | Arbitrum One, Avalanche, Base, BSC, Codex, Ethereum, HyperCore (send only), HyperEVM, Ink, Linea, Monad, Optimism, Plume, Polygon PoS, Sei, Sonic, Tempo, Unichain, World Chain, XDC |
 | EVM    | USDT | Arbitrum One, Berachain, BSC, Conflux eSpace, Corn, Ethereum, Flare, Hedera, HyperEVM, Ink, Mantle, MegaETH, Monad, Morph, Optimism, Plasma, Polygon PoS, Rootstock, Sei, Stable, Tempo, Unichain, XLayer |
 | Solana | USDC | |
 | Solana | USDT | |
 | Tron   | USDT | |
-

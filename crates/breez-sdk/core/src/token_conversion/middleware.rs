@@ -4,12 +4,36 @@
 //! (send sats→Flashnet, receive tokens). These child events are internal plumbing
 //! and should not reach external listeners. Internal listeners (like
 //! `ClientSyncListener`) bypass middleware and still see them.
+//!
+//! The one exception is a completed self-transfer's received leg: it is the
+//! payment the user sees, so its events reach listeners like any incoming
+//! payment's.
 
 use tracing::info;
 
-use crate::events::{EventMiddleware, SdkEvent};
+use crate::{
+    ConversionInfo, ConversionPurpose, ConversionStatus, Payment, PaymentType,
+    events::{EventMiddleware, SdkEvent},
+    utils::conversions::extract_conversion_info,
+};
 
 pub struct TokenConversionMiddleware;
+
+/// Whether this is a completed self-transfer's received leg. Its conversion
+/// info names the purpose, which is what lets a listener tell it apart from a
+/// payment someone sent. A refund stays suppressed like any other conversion
+/// leg.
+fn is_reported_self_transfer(payment: &Payment) -> bool {
+    payment.payment_type == PaymentType::Receive
+        && matches!(
+            extract_conversion_info(payment.details.clone()),
+            Some(ConversionInfo::Amm {
+                purpose: Some(ConversionPurpose::SelfTransfer),
+                status: ConversionStatus::Completed,
+                ..
+            })
+        )
+}
 
 #[macros::async_trait]
 impl EventMiddleware for TokenConversionMiddleware {
@@ -19,7 +43,7 @@ impl EventMiddleware for TokenConversionMiddleware {
             | SdkEvent::PaymentPending { payment }
             | SdkEvent::PaymentFailed { payment }
             | SdkEvent::PaymentMetadataUpdated { payment }
-                if payment.is_conversion_child() =>
+                if payment.is_conversion_child() && !is_reported_self_transfer(payment) =>
             {
                 info!(
                     "Suppressing {} event for conversion child payment {}",
@@ -33,62 +57,4 @@ impl EventMiddleware for TokenConversionMiddleware {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ConversionInfo, ConversionStatus, Payment, PaymentDetails, PaymentMethod, PaymentStatus,
-        PaymentType,
-    };
-    use macros::async_test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    fn spark_payment(conversion_info: Option<ConversionInfo>) -> Payment {
-        Payment {
-            id: "p1".to_string(),
-            payment_type: PaymentType::Receive,
-            status: PaymentStatus::Completed,
-            amount: 1_000,
-            fees: 0,
-            timestamp: 100,
-            method: PaymentMethod::Spark,
-            details: Some(PaymentDetails::Spark {
-                invoice_details: None,
-                htlc_details: None,
-                conversion_info,
-            }),
-            conversion_details: None,
-        }
-    }
-
-    fn amm_info() -> ConversionInfo {
-        ConversionInfo::Amm {
-            pool_id: "pool_1".to_string(),
-            conversion_id: "conv_1".to_string(),
-            status: ConversionStatus::Completed,
-            fee: None,
-            purpose: None,
-            amount_adjustment: None,
-            degradation: None,
-        }
-    }
-
-    #[async_test_all]
-    async fn metadata_update_of_a_conversion_child_is_suppressed() {
-        let event = SdkEvent::PaymentMetadataUpdated {
-            payment: spark_payment(Some(amm_info())),
-        };
-
-        assert!(TokenConversionMiddleware.process(event).await.is_none());
-    }
-
-    #[async_test_all]
-    async fn metadata_update_of_a_regular_payment_passes_through() {
-        let event = SdkEvent::PaymentMetadataUpdated {
-            payment: spark_payment(None),
-        };
-
-        assert!(TokenConversionMiddleware.process(event).await.is_some());
-    }
-}
+mod tests;

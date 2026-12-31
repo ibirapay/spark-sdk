@@ -13,7 +13,7 @@ use bitcoin::secp256k1::{PublicKey, SecretKey, ecdsa, schnorr};
 use frost_secp256k1_tr::{Identifier, round1::SigningCommitments, round2::SignatureShare};
 use serde::{Deserialize, Serialize};
 
-use super::SignerError;
+use super::{FrostAdaptor, SignerError};
 use crate::services::TransferId;
 use crate::tree::{TreeNode, TreeNodeId};
 
@@ -146,8 +146,8 @@ pub struct FrostJob {
     pub verifying_key: PublicKey,
     /// Per-operator round-1 commitments fetched from the coordinator.
     pub operator_commitments: BTreeMap<Identifier, SigningCommitments>,
-    /// Optional adaptor public key (atomic-swap flows).
-    pub adaptor_public_key: Option<PublicKey>,
+    /// Set for an adaptor signature (atomic-swap flows).
+    pub adaptor: Option<FrostAdaptor>,
 }
 
 /// The user-side FROST share plus the nonce commitment it was bound to, ready
@@ -174,10 +174,9 @@ pub struct PreparedFrostNonce {
 
 // ─── prepare_transfer ─────────────────────────────────────────────────────
 
-/// A single leaf being sent in an outbound transfer. The signer derives the new
-/// (post-transfer) leaf key from `new_leaf_id`: a freshly generated id supplied
-/// per send, so the new key is a deterministic HD derivation (a key-addressed
-/// signer backend cannot use a random key).
+/// A single leaf being sent in an outbound transfer. The signer generates the
+/// new (post-transfer) leaf key. `new_leaf_id` is a fresh id supplied per send,
+/// for signer backends that address keys by derivation.
 #[derive(Debug, Clone)]
 pub struct TransferLeafInput {
     pub node: TreeNode,
@@ -487,6 +486,11 @@ pub trait SparkSigner: Send + Sync + 'static {
         ))
     }
 
+    /// Whether [`sign_frost`](Self::sign_frost) can sign jobs whose
+    /// [`FrostAdaptor::v2`] is set. Callers only request version 2 adaptor
+    /// signing from a signer that supports it.
+    fn supports_adaptor_v2(&self) -> bool;
+
     /// Returns the static-deposit public key at `index`. The wallet hands this
     /// to the operators to derive a static-deposit address. Analogous to
     /// [`get_public_key_for_leaf`](Self::get_public_key_for_leaf).
@@ -635,24 +639,4 @@ pub trait SparkSigner: Send + Sync + 'static {
 }
 
 #[cfg(test)]
-mod tests {
-    use macros::test_all;
-
-    use super::{FrostDerivation, LeafSigningKey};
-    use crate::tree::TreeNodeId;
-
-    #[test_all]
-    fn a_leaf_signing_key_signs_as_the_leaf_key_of_the_id_it_derives_from() {
-        let derived_from = TreeNodeId::generate();
-        let key = LeafSigningKey {
-            derived_from: derived_from.clone(),
-        };
-
-        assert_eq!(
-            FrostDerivation::from(&key),
-            FrostDerivation::SigningLeaf {
-                leaf_id: derived_from
-            }
-        );
-    }
-}
+mod tests;

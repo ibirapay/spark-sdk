@@ -164,7 +164,8 @@ func GetSparkStatus() error {
 	request := breez_sdk_spark.GetSparkStatusRequest{}
 	sparkStatus, err := breez_sdk_spark.GetSparkStatus(request)
 	if err != nil {
-		return err
+		log.Printf("Could not check the Spark status: %v", err)
+		return nil
 	}
 
 	switch sparkStatus.Status {
@@ -189,6 +190,8 @@ func GetSparkStatus() error {
 // ANCHOR: disconnect
 func Disconnect(sdk *breez_sdk_spark.BreezSdk) {
 	sdk.Disconnect()
+	// Frees the SDK's native memory now instead of when it is garbage collected.
+	sdk.Destroy()
 }
 
 // ANCHOR_END: disconnect

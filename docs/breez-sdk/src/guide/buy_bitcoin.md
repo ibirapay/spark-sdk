@@ -1,6 +1,6 @@
 # Buying Bitcoin
 
-The Breez SDK allows users to purchase Bitcoin through external providers. Two providers are currently supported: **MoonPay** and **CashApp**. The user is directed to a provider URL in their browser (or the CashApp app) to complete the purchase, and the funds are deposited directly into their wallet. Buying Bitcoin is only available on mainnet.
+The Breez SDK allows users to purchase Bitcoin through external providers. Three providers are currently supported: **MoonPay**, **CashApp** and **Mt Pelerin**. The user is directed to a provider URL in their browser (or the CashApp app) to complete the purchase, and the funds are deposited directly into their wallet. Buying Bitcoin is only available on mainnet.
 
 ## MoonPay
 
@@ -20,7 +20,7 @@ The {{#name amount}} is in USD at 6 decimals, so `1_000_000` is $1. By default t
 
 {{#tabs buying_bitcoin:buy-bitcoin-cross-chain}}
 
-The response's {{#name cross_chain_info}} describes the quote. Use it to show the user how much USDC MoonPay buys ({{#name deposit_amount}}), what they can expect to receive ({{#name expected_received_amount}} in {{#name destination_asset}}), and the conversion fee ({{#name service_fee_amount}}). MoonPay's own fees are shown in its checkout.
+The response's {{#name cross_chain_info}} describes the quote. Use it to show the user how much USDC MoonPay buys ({{#name deposit_amount}}), what they can expect to receive ({{#name expected_received_amount}} in {{#name destination_asset}}), and the conversion fee ({{#name service_fee_amount}}). MoonPay's own fees are shown in its checkout. The incoming payment's {{#name conversion_info}} carries the same {{#name quote_id}}, so it can be matched to the purchase.
 
 These figures are estimates. The amount is a prefill the user can change in MoonPay, and a purchase completed after the quote expires is converted at the live rate. See [Quote expiry](./cross_chain.md#quote-expiry-1). MoonPay also enforces its own minimum order, which the user sees in the checkout.
 
@@ -35,11 +35,24 @@ MoonPay supports Apple Pay and Google Pay, but these payment methods will not wo
 
 ## CashApp
 
-CashApp uses **Lightning (bolt11 invoices)** to receive purchased funds. The caller specifies the amount in satoshis; the SDK generates a bolt11 invoice for that amount and returns a CashApp deep link (`cash.app/launch/lightning/...`) that opens CashApp so the user can complete payment.
+CashApp pays a **Lightning (bolt11) invoice** for the purchase. The caller specifies the amount in satoshis the wallet receives; the SDK gets a bolt11 invoice from a conversion provider and returns a CashApp deep link (`cash.app/launch/lightning/...`) that opens CashApp so the user can complete payment. The invoice asks for that amount plus the provider's fee. Once paid, the provider delivers the funds to the wallet over Spark. If it can't, it refunds the payment to the wallet's [Lightning address](./receive_lnurl_pay.md) when one is registered. The response's {{#name cross_chain_info}} holds the invoice amount ({{#name deposit_amount}}), the amount the wallet receives ({{#name expected_received_amount}}) and the fee ({{#name service_fee_amount}}).
+
+<div class="warning">
+<h4>Approval required</h4>
+Buying Bitcoin through CashApp is available to approved partners only. To request approval, email <a href="mailto:contact@breez.technology">contact@breez.technology</a> with your API key's email address and a description of your product.
+</div>
+
+<div class="warning">
+<h4>CashApp link paused</h4>
+
+CashApp has temporarily paused its `cash.app/launch/lightning` link. Until it is back, don't open the returned {{#name url}} or render it as a QR code. Show the Lightning invoice instead, as a QR code to scan in CashApp or as text to paste there. The invoice is the {{#name deposit_address}} of the response's {{#name cross_chain_info}}.
+</div>
 
 <div class="warning">
 <h4>Developer note</h4>
 The amount is <strong>required</strong>. With an amountless invoice, Cash App only lets the payer fund from their existing Cash App BTC balance. When the invoice carries an amount, Cash App opens up funding via fiat balance and debit card.
+
+CashApp needs [background tasks](./config.md#background-tasks-enabled), which track the order until its funds arrive. With {{#name background_tasks_enabled}} set to `false`, as in the [multi-user server configuration](./server_mode.md), {{#name buy_bitcoin}} returns an error for CashApp.
 </div>
 
 To initiate a Bitcoin purchase via CashApp:
@@ -51,7 +64,13 @@ The returned URL is a CashApp universal link (`https://cash.app/launch/lightning
 ### Recommended UX
 
 1. Collect a non-zero amount before calling {{#name buy_bitcoin}}.
-2. On mobile, redirect to the returned URL. On desktop, render it as a QR code and dismiss when {{#enum SdkEvent::PaymentSucceeded}} fires for the invoice.
+2. On mobile, redirect to the returned URL. On desktop, render it as a QR code and dismiss it once the purchase arrives.
+
+### Detecting the payment
+
+The purchase arrives as an incoming Spark payment, not as a payment of the returned invoice. Its {{#name conversion_info}} is an {{#enum ConversionInfo::Orchestra}} whose {{#name quote_id}} is the {{#name quote_id}} of the response's {{#name cross_chain_info}}. The {{#enum SdkEvent::PaymentSucceeded}} event carrying that payment means the purchase was received. A later {{#enum SdkEvent::PaymentMetadataUpdated}} adds the delivered amount once the provider confirms the order. See [Status lifecycle](./cross_chain.md#status-lifecycle).
+
+If the provider can't deliver, a {{#enum SdkEvent::PaymentFailed}} event reports a failed payment whose {{#name conversion_info}} carries the same {{#name quote_id}}. A refund to the Lightning address arrives separately, as its own incoming payment. See [Refunds and failures](./cross_chain.md#refunds-and-failures).
 
 ### Popup blockers on the web
 
@@ -85,3 +104,18 @@ if (newTab) {
 | **Android (native)** | Universal link triggers CashApp if installed | Open via `Intent` or <a href="https://developer.chrome.com/docs/android/custom-tabs" target="_blank">Chrome Custom Tabs</a> |
 
 **CashApp availability:** US and UK only (excluding New York State for Bitcoin/Lightning features). CashApp handles region restrictions on their end, so no client-side gating is needed.
+
+## Mt Pelerin
+
+Mt Pelerin sells Bitcoin for fiat and delivers it over Lightning to the wallet's [Lightning address](./receive_lnurl_pay.md), so the wallet needs a registered address: without one, {{#name buy_bitcoin}} returns an error. The SDK returns a URL to open in a browser, where the user completes the purchase. The purchase arrives as an incoming Lightning payment.
+
+The amount is required, and the app sets it on one side of the trade. With {{#enum MtPelerinAmount::Destination}}, the app sets the sats Mt Pelerin sends to the wallet. With {{#enum MtPelerinAmount::Source}}, the app sets the fiat the user pays, in whole units of one of the currencies Mt Pelerin sells bitcoin for: AUD, CAD, CHF, CZK, DKK, EUR, GBP, HKD, HUF, JPY, MXN, NOK, NZD, PLN, SEK, SGD, USD or ZAR. For a zero amount or any other currency, {{#name buy_bitcoin}} returns an error. Mt Pelerin works out the other side of the trade, and the user can still change the amount in Mt Pelerin's widget. Card, Apple Pay and Google Pay payments only take CHF, EUR, GBP and USD.
+
+{{#tabs buying_bitcoin:buy-bitcoin-mtpelerin}}
+
+Mt Pelerin only delivers to an address whose owner has proven they control it. The URL carries that proof: a signature by the wallet's identity key, which the Lightning address server confirms to Mt Pelerin. The user therefore doesn't have to prove ownership inside Mt Pelerin. Mt Pelerin learns the wallet's identity public key from the proof.
+
+<div class="warning">
+<h4>Domain approval required</h4>
+Mt Pelerin accepts the proof only for Lightning addresses on domains it has approved. To request approval for your domain, email <a href="mailto:contact@breez.technology">contact@breez.technology</a>.
+</div>

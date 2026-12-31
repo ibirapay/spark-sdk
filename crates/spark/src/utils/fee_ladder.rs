@@ -47,6 +47,7 @@ pub fn ladder_fees(value: u64, vsize: u64, script_pubkey: &Script) -> Vec<u64> {
 
     #[allow(clippy::cast_precision_loss)]
     let auto_step = (ceiling as f64 / floor as f64).powf(1.0 / (LADDER_MAX_RUNGS - 1) as f64);
+    #[expect(clippy::cast_precision_loss)]
     let step = auto_step.max(MIN_STEP_NUMERATOR as f64 / MIN_STEP_DENOMINATOR as f64);
 
     let mut fees = vec![floor];
@@ -168,147 +169,14 @@ pub fn direct_node_ladder_txs(
     ladder_fees(parent_value, signed_key_path_vsize(&probe), script_pubkey)
         .into_iter()
         .map(|fee| {
-            direct_node_ladder_rung_tx(direct_node_tx, script_pubkey.clone(), parent_value - fee)
+            direct_node_ladder_rung_tx(
+                direct_node_tx,
+                script_pubkey.clone(),
+                parent_value.saturating_sub(fee),
+            )
         })
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use bitcoin::{Txid, hashes::Hash};
-
-    use super::*;
-
-    fn p2tr_script() -> ScriptBuf {
-        let mut bytes = vec![0x51, 0x20];
-        bytes.extend_from_slice(&[7u8; 32]);
-        ScriptBuf::from_bytes(bytes)
-    }
-
-    fn dust() -> u64 {
-        p2tr_script().minimal_non_dust().to_sat()
-    }
-
-    fn fees(value: u64, vsize: u64) -> Vec<u64> {
-        ladder_fees(value, vsize, &p2tr_script())
-    }
-
-    /// A refund without an anchor: one output paying `value` to the receiver.
-    fn anchorless_refund(value: u64) -> Transaction {
-        Transaction {
-            version: Version::non_standard(3),
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::from_byte_array([1; 32]),
-                    vout: 0,
-                },
-                sequence: Sequence(1 << 30 | 1900),
-                ..Default::default()
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: p2tr_script(),
-            }],
-        }
-    }
-
-    fn assert_valid_ladder(fees: &[u64], value: u64, vsize: u64) {
-        assert!(!fees.is_empty() && fees.len() <= LADDER_MAX_RUNGS);
-        assert!(fees[0] >= vsize);
-        assert_eq!(*fees.last().unwrap(), value - dust());
-        for pair in fees.windows(2) {
-            assert!(
-                pair[1] * 100 >= pair[0] * 125,
-                "{} after {}",
-                pair[1],
-                pair[0]
-            );
-        }
-    }
-
-    #[test]
-    fn a_ladder_runs_from_the_relay_floor_to_dust() {
-        for value in [1_000, 5_000, 38_000, 100_000, 1_000_000, 100_000_000] {
-            assert_valid_ladder(&fees(value, 222), value, 222);
-        }
-    }
-
-    #[test]
-    fn a_large_output_still_reaches_dust_within_the_rung_limit() {
-        let value = 21_000_000 * 100_000_000;
-        let ladder = fees(value, 222);
-        assert_eq!(ladder.len(), LADDER_MAX_RUNGS);
-        assert_valid_ladder(&ladder, value, 222);
-    }
-
-    #[test]
-    fn a_small_output_gets_fewer_rungs() {
-        let ladder = fees(5_000, 222);
-        assert!(ladder.len() < LADDER_MAX_RUNGS);
-        assert_valid_ladder(&ladder, 5_000, 222);
-    }
-
-    #[test]
-    fn an_output_just_above_the_floor_gets_only_the_top_rung() {
-        assert_eq!(fees(600, 222), vec![270]);
-    }
-
-    #[test]
-    fn an_output_that_cannot_fund_the_floor_gets_no_ladder() {
-        assert!(fees(551, 222).is_empty());
-        assert!(fees(300, 222).is_empty());
-        assert!(fees(10_000, 0).is_empty());
-        assert_eq!(fees(552, 222), vec![222]);
-    }
-
-    #[test]
-    fn a_refund_rung_spends_the_refund_and_pays_the_same_script() {
-        let refund = anchorless_refund(10_000);
-        let rung = refund_rung_tx(&refund, 9_000);
-        assert_eq!(rung.version, Version::non_standard(3));
-        assert_eq!(rung.lock_time, LockTime::ZERO);
-        assert_eq!(rung.input.len(), 1);
-        assert_eq!(rung.input[0].previous_output.txid, refund.compute_txid());
-        assert_eq!(rung.input[0].previous_output.vout, 0);
-        assert_eq!(rung.input[0].sequence, Sequence(0xffff_fffd));
-        assert_eq!(rung.output.len(), 1);
-        assert_eq!(rung.output[0].script_pubkey, refund.output[0].script_pubkey);
-        assert_eq!(rung.output[0].value, Amount::from_sat(9_000));
-    }
-
-    #[test]
-    fn a_refund_ladder_prices_the_refund_and_the_rung() {
-        let refund = anchorless_refund(100_000);
-        let rung_vsize = signed_key_path_vsize(&refund_rung_tx(&refund, 100_000));
-        assert_eq!(rung_vsize, signed_key_path_vsize(&refund));
-        let ladder = refund_ladder_fees(&refund);
-        assert_valid_ladder(&ladder, 100_000, rung_vsize * 2);
-        assert_eq!(ladder[0], rung_vsize * 2);
-    }
-
-    #[test]
-    fn direct_node_ladder_rungs_copy_the_direct_tx_and_vary_only_the_value() {
-        let direct = anchorless_refund(50_000);
-        let script = p2tr_script();
-        let rungs = direct_node_ladder_txs(&direct, &script, 50_000);
-        assert!(!rungs.is_empty());
-        for rung in &rungs {
-            assert_eq!(rung.version, direct.version);
-            assert_eq!(rung.lock_time, LockTime::ZERO);
-            assert_eq!(rung.input.len(), 1);
-            assert_eq!(
-                rung.input[0].previous_output,
-                direct.input[0].previous_output
-            );
-            assert_eq!(rung.input[0].sequence, direct.input[0].sequence);
-            assert_eq!(rung.output.len(), 1);
-            assert_eq!(rung.output[0].script_pubkey, script);
-        }
-        let fees: Vec<u64> = rungs
-            .iter()
-            .map(|rung| 50_000 - rung.output[0].value.to_sat())
-            .collect();
-        assert_valid_ladder(&fees, 50_000, signed_key_path_vsize(&rungs[0]));
-    }
-}
+mod tests;

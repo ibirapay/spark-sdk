@@ -1,32 +1,75 @@
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_log::{AsLog, LogTracer};
+use tracing_subscriber::{
+    Registry,
+    filter::{LevelFilter, Targets},
+    layer::SubscriberExt,
+    reload,
+};
 use wasm_bindgen::prelude::*;
 
+// Every request and response type the wrappers name.
+#[allow(clippy::wildcard_imports)]
+use crate::models::{chain_service::RecommendedFees, *};
 use crate::{
     error::WasmResult,
     event::{EventListener, WasmEventListener},
     issuer::TokenIssuer,
     logger::{Logger, WasmTracingLayer},
-    models::{chain_service::RecommendedFees, *},
+    persist::pool::{JsPool, end_owned_pool},
     sdk_builder::SdkBuilder,
 };
 
 #[wasm_bindgen]
 pub struct BreezSdk {
     pub(crate) sdk: Rc<breez_sdk_spark::BreezSdk>,
+    /// The `MySQL` pool the builder opened for this SDK, ended on disconnect.
+    /// A pool from a shared context is never ended here.
+    pub(crate) owned_pool: Cell<Option<JsPool>>,
 }
 
+thread_local! {
+    // The installed subscriber's filter. A later `initLogging` reloads it,
+    // since a global subscriber can be installed only once.
+    static LOG_FILTER: std::cell::RefCell<Option<reload::Handle<Targets, Registry>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets the logger that receives the SDK's log entries, and their filter in
+/// `RUST_LOG` syntax. Calling it again replaces both.
 #[wasm_bindgen(js_name = "initLogging")]
+// Async so that JavaScript keeps receiving a Promise.
+#[allow(clippy::unused_async)]
 pub async fn init_logging(logger: Logger, filter: Option<String>) -> WasmResult<()> {
-    crate::logger::WASM_LOGGER.set(Some(logger));
-
     let filter = breez_sdk_spark::sdk_log_filter(filter.as_deref());
-    let subscriber = tracing_subscriber::registry()
-        .with(filter)
-        .with(WasmTracingLayer {});
-
-    subscriber.try_init()?;
+    let mut log_bridge_error = None;
+    if let Some(handle) = LOG_FILTER.with_borrow(Clone::clone) {
+        handle
+            .reload(filter)
+            .map_err(|e| breez_sdk_spark::SdkError::Generic(e.to_string()))?;
+    } else {
+        let (filter, handle) = reload::Layer::new(filter);
+        let subscriber = tracing_subscriber::registry()
+            .with(filter)
+            .with(WasmTracingLayer {});
+        tracing::subscriber::set_global_default(subscriber).map_err(|_| {
+            breez_sdk_spark::SdkError::Generic(
+                "Another global tracing subscriber is already installed".to_string(),
+            )
+        })?;
+        LOG_FILTER.set(Some(handle));
+        // Forwards records of the `log` crate, which fails when the module
+        // already has a `log` logger. Logging works without it.
+        log_bridge_error = LogTracer::builder()
+            .with_max_level(LevelFilter::current().as_log())
+            .init()
+            .err();
+    }
+    crate::logger::WASM_LOGGER.set(Some(logger));
+    if let Some(e) = log_bridge_error {
+        tracing::warn!("Not forwarding `log` records: {e}");
+    }
 
     Ok(())
 }
@@ -221,7 +264,11 @@ impl BreezSdk {
 
     #[wasm_bindgen(js_name = "disconnect")]
     pub async fn disconnect(&self) -> WasmResult<()> {
-        Ok(self.sdk.disconnect().await?)
+        self.sdk.disconnect().await?;
+        if let Some(pool) = self.owned_pool.take() {
+            end_owned_pool(pool).await;
+        }
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = "parse")]
@@ -311,6 +358,14 @@ impl BreezSdk {
         request: ClaimHtlcPaymentRequest,
     ) -> WasmResult<ClaimHtlcPaymentResponse> {
         Ok(self.sdk.claim_htlc_payment(request.into()).await?.into())
+    }
+
+    #[wasm_bindgen(js_name = "fetchHtlcPayments")]
+    pub async fn fetch_htlc_payments(
+        &self,
+        request: FetchHtlcPaymentsRequest,
+    ) -> WasmResult<FetchHtlcPaymentsResponse> {
+        Ok(self.sdk.fetch_htlc_payments(request.into()).await?.into())
     }
 
     #[wasm_bindgen(js_name = "prepareSendPayment")]
@@ -517,6 +572,18 @@ impl BreezSdk {
         Ok(self.sdk.get_payment(request.into()).await?.into())
     }
 
+    #[wasm_bindgen(js_name = "fetchLightningSendStatus")]
+    pub async fn fetch_lightning_send_status(
+        &self,
+        request: FetchLightningSendStatusRequest,
+    ) -> WasmResult<FetchLightningSendStatusResponse> {
+        Ok(self
+            .sdk
+            .fetch_lightning_send_status(request.into())
+            .await?
+            .into())
+    }
+
     #[wasm_bindgen(js_name = "claimDeposit")]
     pub async fn claim_deposit(
         &self,
@@ -574,7 +641,7 @@ impl BreezSdk {
             .sdk
             .get_lightning_address()
             .await?
-            .map(|resp| resp.into()))
+            .map(std::convert::Into::into))
     }
 
     #[wasm_bindgen(js_name = "registerLightningAddress")]
@@ -705,7 +772,7 @@ impl BreezSdk {
         Ok(self.sdk.buy_bitcoin(request.into()).await?.into())
     }
 
-    /// @deprecated Use `bridgeFromCashApp`.
+    /// @deprecated Use `bridgeFromCashApp` on the client from `getBridgingClient`.
     #[wasm_bindgen(js_name = "preparePaymentLink")]
     pub async fn prepare_payment_link(
         &self,
@@ -714,6 +781,7 @@ impl BreezSdk {
         Ok(self.sdk.prepare_payment_link(request.into()).await?.into())
     }
 
+    /// @deprecated Use `bridgeFromCashApp` on the client from `getBridgingClient`.
     #[wasm_bindgen(js_name = "bridgeFromCashApp")]
     pub async fn bridge_from_cash_app(
         &self,
@@ -722,12 +790,20 @@ impl BreezSdk {
         Ok(self.sdk.bridge_from_cash_app(request.into()).await?.into())
     }
 
+    /// @deprecated Use `bridgeToCashApp` on the client from `getBridgingClient`.
     #[wasm_bindgen(js_name = "bridgeToCashApp")]
     pub async fn bridge_to_cash_app(
         &self,
         request: BridgeToCashAppRequest,
     ) -> WasmResult<BridgeToCashAppResponse> {
         Ok(self.sdk.bridge_to_cash_app(request.into()).await?.into())
+    }
+
+    #[wasm_bindgen(js_name = "getBridgingClient")]
+    pub fn get_bridging_client(&self) -> WasmResult<crate::bridging::BridgingClient> {
+        Ok(crate::bridging::BridgingClient {
+            inner: self.sdk.get_bridging_client()?,
+        })
     }
 
     #[wasm_bindgen(js_name = "registerWebhook")]

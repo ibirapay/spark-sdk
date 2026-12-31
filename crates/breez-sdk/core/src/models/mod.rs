@@ -48,7 +48,7 @@ pub const DEFAULT_EXTERNAL_INPUT_PARSERS: &[(&str, &str, &str)] = &[
 
 /// Represents the seed for wallet generation, either as a mnemonic phrase with an optional
 /// passphrase or as raw entropy bytes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Seed {
     /// A BIP-39 mnemonic phrase with an optional passphrase.
@@ -60,6 +60,19 @@ pub enum Seed {
     },
     /// Raw entropy bytes.
     Entropy(Vec<u8>),
+}
+
+impl fmt::Debug for Seed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Seed::Mnemonic { passphrase, .. } => f
+                .debug_struct("Mnemonic")
+                .field("mnemonic", &"<redacted>")
+                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Seed::Entropy(_) => f.debug_tuple("Entropy").field(&"<redacted>").finish(),
+        }
+    }
 }
 
 impl Seed {
@@ -167,7 +180,10 @@ pub enum PaymentStatus {
 impl PaymentStatus {
     /// Returns true if the payment status is final (either Completed or Failed)
     pub fn is_final(&self) -> bool {
-        matches!(self, PaymentStatus::Completed | PaymentStatus::Failed)
+        match self {
+            PaymentStatus::Completed | PaymentStatus::Failed => true,
+            PaymentStatus::Pending => false,
+        }
     }
 }
 
@@ -238,7 +254,8 @@ impl FromStr for PaymentMethod {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Payment {
-    /// Unique identifier for the payment
+    /// Unique identifier for the payment. A second payment of the same invoice has a
+    /// different id.
     pub id: String,
     /// Type of payment (send or receive)
     pub payment_type: PaymentType,
@@ -290,7 +307,8 @@ impl Payment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ConversionDetails {
-    /// Overall status of the conversion (persisted in storage)
+    /// Overall status of the conversion. On a send, it follows the cross-chain
+    /// step until that step finishes.
     pub status: ConversionStatus,
     /// Ordered list of conversion steps. For sends: [AMM, cross-chain].
     /// For receives: [cross-chain, AMM]. Rebuilt on retrieval, not persisted.
@@ -302,7 +320,8 @@ pub struct ConversionDetails {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ConversionProvider {
-    /// AMM (Flashnet pool) conversion between token and BTC on Spark
+    /// AMM conversion between a token and BTC on Spark, on Flashnet's pools
+    /// directly or through Flashnet Orchestra
     Amm,
     /// Orchestra cross-chain conversion
     Orchestra,
@@ -382,7 +401,13 @@ pub struct Conversion {
 #[cfg(feature = "uniffi")]
 uniffi::custom_type!(u128, String, {
     remote,
-    try_lift: |val| val.parse::<u128>().map_err(uniffi::deps::anyhow::Error::msg),
+    // An `SdkError` here reaches the caller as that error rather than as an
+    // internal one, when the function returns `SdkError`.
+    try_lift: |val| val.parse::<u128>().map_err(|e| {
+        uniffi::deps::anyhow::Error::new(crate::SdkError::InvalidInput(format!(
+            "Invalid amount '{val}': {e}"
+        )))
+    }),
     lower: |obj| obj.to_string(),
 });
 
@@ -401,7 +426,7 @@ pub enum PaymentDetails {
         conversion_info: Option<ConversionInfo>,
     },
     Token {
-        metadata: TokenMetadata,
+        metadata: PaymentTokenMetadata,
         tx_hash: String,
         tx_type: TokenTransactionType,
         /// The invoice details if the payment fulfilled a spark invoice
@@ -439,6 +464,10 @@ pub enum PaymentDetails {
     },
     Withdraw {
         tx_id: String,
+        /// The index of the withdrawal transaction's output that pays the
+        /// destination address.
+        vout: u32,
+        destination_address: String,
     },
     Deposit {
         tx_id: String,
@@ -615,7 +644,7 @@ impl FromStr for Network {
 /// Not supported on WASM, where the browser owns connection setup and exposes
 /// no proxy control. In Node, route the SDK by installing a proxy dispatcher
 /// on the global `fetch` instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(macros::RedactedDebug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ProxyConfig {
     /// Proxy host. An IP address, or a name resolvable locally: reaching the
@@ -627,6 +656,7 @@ pub struct ProxyConfig {
     #[cfg_attr(feature = "uniffi", uniffi(default = None))]
     pub username: Option<String>,
     #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    #[redact]
     pub password: Option<String>,
 }
 
@@ -710,10 +740,11 @@ impl ProxyConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(macros::RedactedDebug, Clone)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Config {
+    #[redact]
     pub api_key: Option<String>,
     pub network: Network,
     pub sync_interval_secs: u32,
@@ -882,6 +913,34 @@ pub struct CrossChainConfig {
     pub default_target_overpay_bps: Option<u32>,
 }
 
+impl CrossChainConfig {
+    pub(crate) fn validate(&self) -> Result<(), SdkError> {
+        if let Some(bps) = self.default_slippage_bps
+            && !(crate::cross_chain::MIN_CROSS_CHAIN_SLIPPAGE_BPS
+                ..=crate::cross_chain::MAX_CROSS_CHAIN_SLIPPAGE_BPS)
+                .contains(&bps)
+        {
+            return Err(SdkError::InvalidInput(format!(
+                "Default cross-chain slippage must be between {} and {} basis points, but got {bps}.",
+                crate::cross_chain::MIN_CROSS_CHAIN_SLIPPAGE_BPS,
+                crate::cross_chain::MAX_CROSS_CHAIN_SLIPPAGE_BPS,
+            )));
+        }
+        if let Some(bps) = self.default_target_overpay_bps
+            && !(crate::cross_chain::MIN_TARGET_OVERPAY_BPS
+                ..=crate::cross_chain::MAX_TARGET_OVERPAY_BPS)
+                .contains(&bps)
+        {
+            return Err(SdkError::InvalidInput(format!(
+                "Default cross-chain target-overpay must be between {} and {} basis points, but got {bps}.",
+                crate::cross_chain::MIN_TARGET_OVERPAY_BPS,
+                crate::cross_chain::MAX_TARGET_OVERPAY_BPS,
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for leaf optimization.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -993,7 +1052,8 @@ pub struct StableBalanceConfig {
 
     /// Maximum slippage in basis points (1/100 of a percent).
     ///
-    /// Defaults to 10 bps (0.1%) if not set.
+    /// Defaults to 10 bps (0.1%) if not set. On mainnet it must be at least
+    /// 10 bps.
     #[cfg_attr(feature = "uniffi", uniffi(default = None))]
     pub max_slippage_bps: Option<u32>,
 }
@@ -1162,6 +1222,18 @@ impl Config {
                 ));
             }
 
+            // Mainnet converts through Orchestra, which refuses a tighter
+            // tolerance, so every conversion would fail.
+            if let Some(bps) = sb.max_slippage_bps
+                && matches!(self.network, Network::Mainnet)
+                && bps < crate::token_conversion::MIN_SLIPPAGE_BPS
+            {
+                return Err(SdkError::InvalidInput(format!(
+                    "max_slippage_bps must be at least {} on mainnet",
+                    crate::token_conversion::MIN_SLIPPAGE_BPS
+                )));
+            }
+
             if let Some(default_label) = &sb.default_active_label
                 && !seen_labels.contains(default_label)
             {
@@ -1181,28 +1253,7 @@ impl Config {
                     self.network,
                 )));
             }
-            if let Some(bps) = cc.default_slippage_bps
-                && !(crate::cross_chain::MIN_CROSS_CHAIN_SLIPPAGE_BPS
-                    ..=crate::cross_chain::MAX_CROSS_CHAIN_SLIPPAGE_BPS)
-                    .contains(&bps)
-            {
-                return Err(SdkError::InvalidInput(format!(
-                    "Default cross-chain slippage must be between {} and {} basis points, but got {bps}.",
-                    crate::cross_chain::MIN_CROSS_CHAIN_SLIPPAGE_BPS,
-                    crate::cross_chain::MAX_CROSS_CHAIN_SLIPPAGE_BPS,
-                )));
-            }
-            if let Some(bps) = cc.default_target_overpay_bps
-                && !(crate::cross_chain::MIN_TARGET_OVERPAY_BPS
-                    ..=crate::cross_chain::MAX_TARGET_OVERPAY_BPS)
-                    .contains(&bps)
-            {
-                return Err(SdkError::InvalidInput(format!(
-                    "Default cross-chain target-overpay must be between {} and {} basis points, but got {bps}.",
-                    crate::cross_chain::MIN_TARGET_OVERPAY_BPS,
-                    crate::cross_chain::MAX_TARGET_OVERPAY_BPS,
-                )));
-            }
+            cc.validate()?;
         }
 
         Ok(())
@@ -1247,55 +1298,155 @@ impl Config {
     }
 }
 
-/// The most a deposit claim may cost.
-///
-/// `Rate` and `NetworkRecommended` can add a share of the deposit amount,
-/// `proportional_ppm` in parts per million (100 ppm is 0.01%), to allow for a
-/// provider fee that grows with the deposit. It applies to every claim, early
-/// ones included. Unset adds nothing.
+/// The most a deposit claim may cost: an on-chain part plus an optional fixed
+/// amount and an optional share of the deposit amount.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "StoredMaxFee", into = "StoredMaxFee")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct MaxFee {
+    pub onchain: MaxOnchainFee,
+    /// A share of the deposit amount added on top of the on-chain part, in parts
+    /// per million (100 ppm is 0.01%), to allow for a provider fee that grows
+    /// with the deposit. It applies to every claim, early ones included. Unset
+    /// adds nothing.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub proportional_ppm: Option<u32>,
+    /// A fixed number of sats added on top of the on-chain part, to allow for a
+    /// flat provider fee. It applies to every claim, early ones included. Unset
+    /// adds nothing.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub fixed_sats: Option<u64>,
+}
+
+/// The on-chain part of a [`MaxFee`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
-pub enum MaxFee {
-    /// An absolute cap on the total fee, in sats, whatever the deposit amount.
+pub enum MaxOnchainFee {
+    /// A fixed amount in sats.
     Fixed { amount: u64 },
-    /// A fee rate in sats per vbyte, plus the optional share of the deposit.
+    /// A fee rate in sats per vbyte.
+    Rate { sat_per_vbyte: u64 },
+    /// The fastest recommended fee rate at the time of the claim plus a leeway in
+    /// sats per vbyte.
+    NetworkRecommended { leeway_sat_per_vbyte: u64 },
+}
+
+/// How a [`MaxFee`] is persisted: one variant per on-chain kind, each carrying the
+/// proportional and fixed parts. Ceilings stored before the split are in this shape, so
+/// keeping it lets them load as they are.
+#[derive(Serialize, Deserialize)]
+enum StoredMaxFee {
+    Fixed {
+        amount: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proportional_ppm: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_sats: Option<u64>,
+    },
     Rate {
         sat_per_vbyte: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         proportional_ppm: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_sats: Option<u64>,
     },
-    /// The fastest recommended fee rate at the time of the claim plus a leeway in
-    /// sats per vbyte, plus the optional share of the deposit.
     NetworkRecommended {
         leeway_sat_per_vbyte: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         proportional_ppm: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_sats: Option<u64>,
     },
 }
 
+impl From<StoredMaxFee> for MaxFee {
+    fn from(stored: StoredMaxFee) -> Self {
+        let (onchain, proportional_ppm, fixed_sats) = match stored {
+            StoredMaxFee::Fixed {
+                amount,
+                proportional_ppm,
+                fixed_sats,
+            } => (
+                MaxOnchainFee::Fixed { amount },
+                proportional_ppm,
+                fixed_sats,
+            ),
+            StoredMaxFee::Rate {
+                sat_per_vbyte,
+                proportional_ppm,
+                fixed_sats,
+            } => (
+                MaxOnchainFee::Rate { sat_per_vbyte },
+                proportional_ppm,
+                fixed_sats,
+            ),
+            StoredMaxFee::NetworkRecommended {
+                leeway_sat_per_vbyte,
+                proportional_ppm,
+                fixed_sats,
+            } => (
+                MaxOnchainFee::NetworkRecommended {
+                    leeway_sat_per_vbyte,
+                },
+                proportional_ppm,
+                fixed_sats,
+            ),
+        };
+        MaxFee {
+            onchain,
+            proportional_ppm,
+            fixed_sats,
+        }
+    }
+}
+
+impl From<MaxFee> for StoredMaxFee {
+    fn from(max_fee: MaxFee) -> Self {
+        let proportional_ppm = max_fee.proportional_ppm;
+        let fixed_sats = max_fee.fixed_sats;
+        match max_fee.onchain {
+            MaxOnchainFee::Fixed { amount } => StoredMaxFee::Fixed {
+                amount,
+                proportional_ppm,
+                fixed_sats,
+            },
+            MaxOnchainFee::Rate { sat_per_vbyte } => StoredMaxFee::Rate {
+                sat_per_vbyte,
+                proportional_ppm,
+                fixed_sats,
+            },
+            MaxOnchainFee::NetworkRecommended {
+                leeway_sat_per_vbyte,
+            } => StoredMaxFee::NetworkRecommended {
+                leeway_sat_per_vbyte,
+                proportional_ppm,
+                fixed_sats,
+            },
+        }
+    }
+}
+
 impl MaxFee {
+    /// The fixed number of sats allowed on top of the on-chain part.
+    pub(crate) fn fixed_sats(&self) -> u64 {
+        self.fixed_sats.unwrap_or(0)
+    }
+
     /// The share of the deposit amount allowed on top of the on-chain part, in
     /// parts per million.
     pub(crate) fn proportional_ppm(&self) -> u32 {
-        match self {
-            MaxFee::Fixed { .. } => 0,
-            MaxFee::Rate {
-                proportional_ppm, ..
-            }
-            | MaxFee::NetworkRecommended {
-                proportional_ppm, ..
-            } => proportional_ppm.unwrap_or(0),
-        }
+        self.proportional_ppm.unwrap_or(0)
     }
 
     /// The on-chain part of the ceiling, priced at the current fee market.
     pub(crate) async fn to_fee(&self, fee_market: &FeeMarket<'_>) -> Result<Fee, SdkError> {
-        match self {
-            MaxFee::Fixed { amount } => Ok(Fee::Fixed { amount: *amount }),
-            MaxFee::Rate { sat_per_vbyte, .. } => Ok(Fee::Rate {
+        match &self.onchain {
+            MaxOnchainFee::Fixed { amount } => Ok(Fee::Fixed { amount: *amount }),
+            MaxOnchainFee::Rate { sat_per_vbyte } => Ok(Fee::Rate {
                 sat_per_vbyte: *sat_per_vbyte,
             }),
-            MaxFee::NetworkRecommended {
+            MaxOnchainFee::NetworkRecommended {
                 leeway_sat_per_vbyte,
-                ..
             } => {
                 let recommended_fees = fee_market.recommended_fees().await?;
                 let max_fee_rate = recommended_fees
@@ -1568,16 +1719,27 @@ pub enum BuyBitcoinRequest {
         redirect_url: Option<String>,
     },
     /// `CashApp`: Pay via the Lightning Network.
-    /// Generates a bolt11 invoice for the given amount and returns a
-    /// `cash.app` deep link. Only available on mainnet.
+    /// Returns a `cash.app` deep link to a bolt11 invoice. A conversion
+    /// provider delivers the payment to the wallet over Spark, and the payer
+    /// pays its fee on top of the amount. Only available on mainnet.
     ///
     /// The amount is required. With an amountless invoice, Cash App only
     /// lets the payer fund from their existing Cash App BTC balance. With
     /// a fixed-amount invoice, Cash App opens up funding via fiat balance
     /// and debit card.
     CashApp {
-        /// Amount in satoshis for the Lightning invoice. Must be non-zero.
+        /// Amount in satoshis the wallet receives. Must be non-zero.
         amount_sats: u64,
+    },
+    /// Mt Pelerin: Fiat purchase delivered over Lightning to the wallet's
+    /// Lightning address, which must be registered. Only available on
+    /// mainnet. The URL carries a signature by the wallet's identity key
+    /// that proves the wallet owns the address, so Mt Pelerin learns the
+    /// wallet's identity public key.
+    MtPelerin {
+        /// The amount to prefill the purchase with, on one side of the
+        /// trade. The user can change it in Mt Pelerin's widget.
+        amount: MtPelerinAmount,
     },
 }
 
@@ -1617,13 +1779,33 @@ impl Default for MoonpayDelivery {
     }
 }
 
+/// One side of a Mt Pelerin purchase, to prefill. Mt Pelerin works out the
+/// other side from its exchange rate and fees.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum MtPelerinAmount {
+    /// The sats Mt Pelerin sends to the wallet's Lightning address. Must be
+    /// non-zero.
+    Destination { amount_sats: u64 },
+    /// The fiat the user pays.
+    Source {
+        /// Amount in whole units of `currency`, so `100` with `EUR` is
+        /// 100 EUR. Must be non-zero.
+        amount: u64,
+        /// Code of a currency Mt Pelerin sells bitcoin for, such as `EUR`, in
+        /// any letter case. For any other code, `buy_bitcoin` returns an error.
+        currency: String,
+    },
+}
+
 /// Response containing a URL to complete the Bitcoin purchase
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct BuyBitcoinResponse {
     /// The URL to open in a browser to complete the purchase
     pub url: String,
-    /// The conversion quote, populated only for cross-chain delivery.
+    /// The conversion quote, populated for cross-chain delivery and for
+    /// `CashApp`, whose purchase is delivered through a conversion provider.
     pub cross_chain_info: Option<crate::cross_chain::CrossChainReceiveInfo>,
 }
 
@@ -1631,17 +1813,18 @@ pub struct BuyBitcoinResponse {
 #[derive(Debug, Clone, Serialize, Default)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RefundPendingConversionsResponse {
-    /// Conversions successfully refunded this pass.
+    /// Conversions recorded as refunded this pass.
     pub refunded: u32,
-    /// Conversions not clawed back this pass: held back by a safety window, or
-    /// found to have executed after all. Only the former are retried.
+    /// Conversions not refunded this pass: found delivered, or still in
+    /// progress. Those still in progress are retried.
     pub skipped: u32,
-    /// Conversions whose clawback did not complete this pass (rejected or
-    /// errored; funds not returned). The next pass will retry them.
+    /// Conversions that failed without their funds coming back, or whose pass
+    /// errored. The next pass retries them.
     pub failed: u32,
 }
 
-/// **Deprecated.** Use [`BridgeFromCashAppRequest`].
+/// **Deprecated.** Use `CreateBridgeRequest` with the bridging client's
+/// `bridge_from_cash_app`.
 ///
 /// Request for a payment link that sends USDC/USDT to an external-chain
 /// recipient, funded by Cash App over Lightning.
@@ -1673,7 +1856,8 @@ pub struct PreparePaymentLinkRequest {
     pub max_slippage_bps: Option<u32>,
 }
 
-/// **Deprecated.** Use [`BridgeFromCashAppResponse`].
+/// **Deprecated.** Use `CreateBridgeResponse`, from the bridging client's
+/// `bridge_from_cash_app`.
 ///
 /// Response to a [`PreparePaymentLinkRequest`]. Mirrors `BuyBitcoinResponse`
 /// (a payable `url`) plus the quote so the caller can display the expected
@@ -1703,6 +1887,9 @@ pub struct PreparePaymentLinkResponse {
     pub expires_at: String,
 }
 
+/// **Deprecated.** Use `CreateBridgeRequest` with the bridging client's
+/// `bridge_from_cash_app`.
+///
 /// Request to bridge from Cash App to USDC/USDT on an external chain.
 ///
 /// The payer pays the returned URL in Cash App over Lightning, and the
@@ -1732,6 +1919,9 @@ pub struct BridgeFromCashAppRequest {
     pub max_slippage_bps: Option<u32>,
 }
 
+/// **Deprecated.** Use `CreateBridgeResponse`, from the bridging client's
+/// `bridge_from_cash_app`.
+///
 /// Response to a [`BridgeFromCashAppRequest`]: the URL to pay plus the quote,
 /// so the caller can display the expected delivery and fees.
 #[derive(Debug, Clone, Serialize)]
@@ -1791,6 +1981,9 @@ impl From<BridgeFromCashAppResponse> for PreparePaymentLinkResponse {
     }
 }
 
+/// **Deprecated.** Use `CreateBridgeRequest` with the bridging client's
+/// `bridge_to_cash_app`.
+///
 /// Request to bridge USDC/USDT from an external chain to a Cash App user.
 ///
 /// The payer deposits the stablecoin to the returned address, and the
@@ -1824,6 +2017,9 @@ pub struct BridgeToCashAppRequest {
     pub max_slippage_bps: Option<u32>,
 }
 
+/// **Deprecated.** Use `CreateBridgeResponse`, from the bridging client's
+/// `bridge_to_cash_app`.
+///
 /// Response to a [`BridgeToCashAppRequest`].
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
@@ -1838,13 +2034,16 @@ pub struct BridgeToCashAppResponse {
 
 impl std::fmt::Display for MaxFee {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            MaxFee::Fixed { amount } => write!(f, "Fixed: {amount}")?,
-            MaxFee::Rate { sat_per_vbyte, .. } => write!(f, "Rate: {sat_per_vbyte}")?,
-            MaxFee::NetworkRecommended {
+        match &self.onchain {
+            MaxOnchainFee::Fixed { amount } => write!(f, "Fixed: {amount}")?,
+            MaxOnchainFee::Rate { sat_per_vbyte } => write!(f, "Rate: {sat_per_vbyte}")?,
+            MaxOnchainFee::NetworkRecommended {
                 leeway_sat_per_vbyte,
-                ..
             } => write!(f, "NetworkRecommended: {leeway_sat_per_vbyte}")?,
+        }
+        match self.fixed_sats() {
+            0 => {}
+            sats => write!(f, " + {sats} sats")?,
         }
         match self.proportional_ppm() {
             0 => Ok(()),
@@ -1853,10 +2052,11 @@ impl std::fmt::Display for MaxFee {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(macros::RedactedDebug, Clone)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Credentials {
     pub username: String,
+    #[redact]
     pub password: String,
 }
 
@@ -1865,7 +2065,9 @@ pub struct Credentials {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct GetInfoRequest {
     /// When `Some(true)`, and `background_tasks_enabled` is `true`, the call
-    /// waits for the initial Full sync to complete before returning.
+    /// waits for the initial Full sync to complete before returning. The sync
+    /// can fail to reach the network: `last_sync_error` in the response says
+    /// whether it did.
     ///
     /// When `background_tasks_enabled` is `false`, setting this to `Some(true)`
     /// is rejected with an invalid-input error. There is no background sync to
@@ -1891,6 +2093,24 @@ pub struct GetInfoResponse {
     /// total includes funds too small to be worth recovering at the fee rate
     /// you choose.
     pub recoverable_funds_sats: u64,
+    /// Why the latest sync could not refresh the balances, which may then be
+    /// out of date. Unset once a sync succeeds. It is not persisted, so it is
+    /// also unset after each `connect` until the first sync ends.
+    pub last_sync_error: Option<SyncError>,
+    /// When a sync last refreshed the balances, in seconds since the Unix
+    /// epoch. Unset until a sync succeeds with this storage.
+    pub last_synced_at: Option<u64>,
+}
+
+/// Why a sync could not refresh the balances. Each message is for logs, not
+/// for display.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum SyncError {
+    /// The network could not be reached, or is temporarily too busy to answer.
+    Network { message: String },
+    /// Any other failure.
+    Generic { message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1912,6 +2132,39 @@ pub struct TokenMetadata {
     pub decimals: u32,
     pub max_supply: u128,
     pub is_freezable: bool,
+    /// Arbitrary data the issuer attached when creating the token, such as an icon or a JSON
+    /// description. Unset when the issuer attached none.
+    pub extra_metadata: Option<Vec<u8>>,
+}
+
+/// Metadata of the token a payment moved. The token's extra metadata is available from
+/// `get_tokens_metadata`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct PaymentTokenMetadata {
+    pub identifier: String,
+    /// Hex representation of the issuer public key
+    pub issuer_public_key: String,
+    pub name: String,
+    pub ticker: String,
+    /// Number of decimals the token uses
+    pub decimals: u32,
+    pub max_supply: u128,
+    pub is_freezable: bool,
+}
+
+impl From<TokenMetadata> for PaymentTokenMetadata {
+    fn from(value: TokenMetadata) -> Self {
+        Self {
+            identifier: value.identifier,
+            issuer_public_key: value.issuer_public_key,
+            name: value.name,
+            ticker: value.ticker,
+            decimals: value.decimals,
+            max_supply: value.max_supply,
+            is_freezable: value.is_freezable,
+        }
+    }
 }
 
 /// Request to sync the wallet with the Spark network
@@ -1922,9 +2175,28 @@ pub struct SyncWalletRequest {}
 /// Response from synchronizing the wallet
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct SyncWalletResponse {}
+pub struct SyncWalletResponse {
+    /// Why the sync could not refresh the balances, which may then be out of
+    /// date. Unset when it succeeded.
+    pub last_sync_error: Option<SyncError>,
+    /// When a sync last refreshed the balances, in seconds since the Unix
+    /// epoch. Unset until a sync succeeds with this storage.
+    pub last_synced_at: Option<u64>,
+}
 
-#[derive(Debug, Clone, Serialize)]
+/// What a BOLT11 invoice carries as its description.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum Bolt11InvoiceDescription {
+    /// A text description, shown to the payer.
+    Memo { memo: String },
+    /// The hex-encoded SHA-256 (32 bytes) of a description the payer gets
+    /// elsewhere. For an LNURL-pay (LUD-06) invoice, the SHA-256 of the
+    /// metadata sent to the payer.
+    Hash { hash: String },
+}
+
+#[derive(Clone, Serialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ReceivePaymentMethod {
     SparkAddress,
@@ -1948,17 +2220,27 @@ pub enum ReceivePaymentMethod {
         new_address: Option<bool>,
     },
     Bolt11Invoice {
-        description: String,
+        description: Bolt11InvoiceDescription,
         amount_sats: Option<u64>,
         /// The expiry of the invoice as a duration in seconds
         expiry_secs: Option<u32>,
         /// If set, creates a HODL invoice with this payment hash (hex-encoded).
         /// The payer's HTLC will be held until the preimage is provided via
-        /// `claim_htlc_payment` or the HTLC expires.
+        /// `claim_htlc_payment` or the HTLC expires. `amount_sats` is the least this
+        /// wallet claims for the payment hash, unless the claim sets another minimum or
+        /// runs with other storage. The highest amount counts when several invoices
+        /// share a payment hash.
         payment_hash: Option<String>,
         /// Spark identity public key that will receive the payment.
         /// If absent, the connected wallet's identity public key is used.
         receiver_identity_public_key: Option<String>,
+        /// If set, creates an invoice for the hash of this preimage (hex-encoded)
+        /// instead of one the SDK generates. The SSP settles the payment without
+        /// the receiver, and the payer learns the preimage. Use a random value
+        /// below the secp256k1 group order, and a new one for each invoice. The
+        /// invoice never includes a Spark address. Set at most one of this and
+        /// `payment_hash`.
+        preimage: Option<String>,
     },
     CrossChain {
         /// The selected cross-chain route in the receive direction.
@@ -1991,7 +2273,73 @@ pub enum ReceivePaymentMethod {
         /// then the built-in default (15 bps). Ignored when `fee_mode`
         /// is `FeesIncluded`.
         target_overpay_bps: Option<u32>,
+        /// The payer's address on the route's chain, where the provider returns
+        /// a deposit it can't deliver. Required when the payer sends from an
+        /// exchange, and advised for BSC and Tron: unset, the provider refunds
+        /// the sending address only when that is safe, and otherwise holds the
+        /// deposit for manual recovery. Must not be a token contract.
+        refund_address: Option<String>,
     },
+}
+
+impl fmt::Debug for ReceivePaymentMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReceivePaymentMethod::SparkAddress => f.write_str("SparkAddress"),
+            ReceivePaymentMethod::SparkInvoice {
+                amount,
+                token_identifier,
+                expiry_time,
+                description,
+                sender_public_key,
+            } => f
+                .debug_struct("SparkInvoice")
+                .field("amount", amount)
+                .field("token_identifier", token_identifier)
+                .field("expiry_time", expiry_time)
+                .field("description", description)
+                .field("sender_public_key", sender_public_key)
+                .finish(),
+            ReceivePaymentMethod::BitcoinAddress { new_address } => f
+                .debug_struct("BitcoinAddress")
+                .field("new_address", new_address)
+                .finish(),
+            ReceivePaymentMethod::Bolt11Invoice {
+                description,
+                amount_sats,
+                expiry_secs,
+                payment_hash,
+                receiver_identity_public_key,
+                preimage,
+            } => f
+                .debug_struct("Bolt11Invoice")
+                .field("description", description)
+                .field("amount_sats", amount_sats)
+                .field("expiry_secs", expiry_secs)
+                .field("payment_hash", payment_hash)
+                .field("receiver_identity_public_key", receiver_identity_public_key)
+                .field("preimage", &preimage.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            ReceivePaymentMethod::CrossChain {
+                route,
+                amount,
+                destination,
+                fee_mode,
+                max_slippage_bps,
+                target_overpay_bps,
+                refund_address,
+            } => f
+                .debug_struct("CrossChain")
+                .field("route", route)
+                .field("amount", amount)
+                .field("destination", destination)
+                .field("fee_mode", fee_mode)
+                .field("max_slippage_bps", max_slippage_bps)
+                .field("target_overpay_bps", target_overpay_bps)
+                .field("refund_address", refund_address)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2004,6 +2352,9 @@ pub enum SendPaymentMethod {
     Bolt11Invoice {
         invoice_details: Bolt11InvoiceDetails,
         spark_transfer_fee_sats: Option<u64>,
+        /// The fee in sats to pay the invoice over Lightning. On an amountless
+        /// invoice paid with a conversion, the fee paid can be higher, at the
+        /// same rate on the sats the conversion delivers.
         lightning_fee_sats: u64,
     }, // should be replaced with the parsed invoice
     SparkAddress {
@@ -2030,14 +2381,15 @@ pub enum SendPaymentMethod {
         route: CrossChainRoutePair,
         /// Raw destination address (e.g. `0xabc...`).
         recipient_address: String,
-        /// Amount routed to the provider, in the route's source-asset units
-        /// (Boltz invoice sats; Orchestra deposit sats/token). On the
-        /// token-conversion path (both `FeesIncluded` and `FeesExcluded`)
-        /// the dispatcher overrides this with the wallet-side token debit
-        /// when the source token and destination asset form a USD-stable pair.
+        /// Amount routed to the provider. It is in token base units when the
+        /// request named a token (the wallet-side token debit, also when a
+        /// conversion to sats funds the send) or when the response's
+        /// `token_identifier` is set, and in sats otherwise.
         amount_in: u128,
         /// `amount_in` expressed in the cross-chain (destination) asset's
-        /// base units, via the same rate the SDK used at prepare time.
+        /// base units, via the same rate the SDK used at prepare time. When
+        /// that asset isn't a USD stablecoin the SDK has no rate for it, and
+        /// this equals `estimated_out`.
         asset_amount_in: u128,
         /// Estimated recipient amount in cross-chain asset base units.
         estimated_out: u128,
@@ -2045,7 +2397,8 @@ pub enum SendPaymentMethod {
         /// Covers provider spread + bridge/gas + DEX slippage. On the
         /// token-conversion path it also rolls in the LN routing budget; on
         /// the direct path that budget lives separately in
-        /// `source_transfer_fee_sats`.
+        /// `source_transfer_fee_sats`. Zero when the cross-chain asset isn't
+        /// a USD stablecoin.
         fee_amount: u128,
         /// Provider service fee, including the partner fee when one is set, in
         /// `service_fee_asset` base units.
@@ -2164,7 +2517,7 @@ pub struct LnurlPayRequest {
     pub prepare_response: PrepareLnurlPayResponse,
     /// If set, providing the same idempotency key for multiple requests will ensure that only one
     /// payment is made. If an idempotency key is re-used, the same payment will be returned.
-    /// The idempotency key must be a valid UUID.
+    /// The idempotency key must be a valid UUID. The payment's id is the idempotency key.
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
     pub idempotency_key: Option<String>,
 }
@@ -2245,11 +2598,9 @@ impl LnurlPayInfo {
         };
 
         for arr in metadata {
-            if arr.len() != 2 {
-                continue;
-            }
-            if let (Some(key), Some(value)) = (arr[0].as_str(), arr[1].as_str())
-                && key == "text/plain"
+            if let [key, value] = arr.as_slice()
+                && key.as_str() == Some("text/plain")
+                && let Some(value) = value.as_str()
             {
                 return Some(value.to_string());
             }
@@ -2291,13 +2642,17 @@ pub enum OnchainConfirmationSpeed {
 /// The payment destination. Either a raw string (bolt11, spark address, BIP-21,
 /// cross-chain URI, etc.) that is parsed internally, or a structured
 /// cross-chain destination with explicit chain + asset selection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum PaymentRequest {
     /// Unparsed user input string (bolt11, spark address, BIP-21, cross-chain URI, etc.)
     Input { input: String },
     /// Cross-chain send with a selected route from `get_cross_chain_routes()`.
-    /// Amount comes from `PrepareSendPaymentRequest.amount`, not here.
+    /// Amount comes from `PrepareSendPaymentRequest.amount`, or when that is
+    /// unset, from the route's `requested_amount`, which the SDK converts to
+    /// the asset paid with. The route must come from a listing for this
+    /// recipient, since its `requested_amount` is theirs.
     CrossChain {
         address: String,
         route: CrossChainRoutePair,
@@ -2445,13 +2800,16 @@ pub struct BuildUnsignedTransferPackageRequest {
 pub struct PrepareSendPaymentRequest {
     pub payment_request: PaymentRequest,
     /// The amount to send.
-    /// Optional for payment requests with embedded amounts (e.g., Spark/Bolt11 invoices with amounts).
+    /// Optional for payment requests with embedded amounts (e.g., Spark/Bolt11 invoices with amounts),
+    /// and for cross-chain routes with a `requested_amount`, which the payment then delivers.
     /// Required for Spark addresses, Bitcoin addresses, and amountless invoices.
     /// Denominated in satoshis for Bitcoin payments, or token base units for token payments.
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
     pub amount: Option<u128>,
     /// Optional token identifier for token payments.
     /// Absence indicates that the payment is a Bitcoin payment.
+    /// A token amount sent to a Bitcoin address with `FeesExcluded` needs sats
+    /// already in the wallet to pay the on-chain fee.
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
     pub token_identifier: Option<String>,
     /// If provided, the payment will include a conversion step before sending the payment
@@ -2460,10 +2818,13 @@ pub struct PrepareSendPaymentRequest {
     /// How fees are handled. See [`FeePolicy`]. Defaults to `FeesExcluded`.
     ///
     /// Ignored on cross-chain AMM-conversion sends (whether the conversion was
-    /// explicitly requested or auto-injected by stable balance) — fees come
+    /// explicitly requested or auto-injected by stable balance): fees come
     /// out of the converted sats. Bolt11 and Bitcoin AMM-conversion sends
-    /// still respect this field by sizing the conversion to cover fees. The
-    /// prepare response's `fee_policy` reflects what was actually applied.
+    /// respect this field: the conversion covers the amount, plus the fees
+    /// with `FeesExcluded`. The prepare response's `fee_policy` reflects what
+    /// was actually applied. A token amount (`amount` with `token_identifier`
+    /// set) sent to an amountless Bolt11 invoice with `FeesExcluded` needs sats
+    /// already in the wallet to pay the Lightning fee.
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
     pub fee_policy: Option<FeePolicy>,
 }
@@ -2476,9 +2837,13 @@ pub struct PrepareSendPaymentResponse {
     /// (including token-to-Bitcoin conversions), or token base units for token payments.
     /// When a conversion is present, the input amount is in
     /// `conversion_estimate.amount_in`.
+    /// A USDC/USDT send requested in sats that the sats balance can't cover
+    /// is paid in the Stable Balance token when the route accepts it: the
+    /// amount is then in that token's base units, as `token_identifier` shows.
     pub amount: u128,
     /// Optional token identifier for token payments.
     /// Absence indicates that the payment is a Bitcoin payment.
+    /// Can name the Stable Balance token for a USDC/USDT send requested in sats.
     pub token_identifier: Option<String>,
     /// When set, the payment will include a conversion step before sending the payment
     pub conversion_estimate: Option<ConversionEstimate>,
@@ -2528,7 +2893,7 @@ pub struct SendPaymentRequest {
     /// and cross-chain sends).
     /// If set, providing the same idempotency key for multiple requests will ensure that only one
     /// payment is made. If an idempotency key is re-used, the same payment will be returned.
-    /// The idempotency key must be a valid UUID.
+    /// The idempotency key must be a valid UUID. The payment's id is the idempotency key.
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
     pub idempotency_key: Option<String>,
 }
@@ -2749,6 +3114,33 @@ pub struct GetPaymentRequest {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct GetPaymentResponse {
     pub payment: Payment,
+}
+
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FetchLightningSendStatusRequest {
+    /// The Bolt11 invoice to look up
+    pub invoice: String,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FetchLightningSendStatusResponse {
+    /// The status of this wallet's Lightning payments of the invoice: completed if one completed,
+    /// pending if one is in flight, failed if every one was returned. Unset when there is none.
+    /// A payment made by a direct Spark transfer to the invoice's Spark address is not found, so
+    /// unset does not mean the invoice is unpaid.
+    pub status: Option<PaymentStatus>,
+    /// The hex-encoded preimage that proves the payment, set when the status is completed
+    pub preimage: Option<String>,
+}
+
+impl fmt::Debug for FetchLightningSendStatusResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchLightningSendStatusResponse")
+            .field("status", &self.status)
+            .field("preimage", &self.preimage.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[cfg_attr(feature = "uniffi", uniffi::export(callback_interface))]
@@ -2997,11 +3389,51 @@ pub struct UpdateUserSettingsRequest {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ClaimHtlcPaymentRequest {
     pub preimage: String,
+    /// The ID of the payment to claim. When set, the claim fails unless the claimable HTLC
+    /// with the preimage's payment hash is this payment. A payment hash can be reused once
+    /// an earlier HTLC locked to it was returned.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub transfer_id: Option<String>,
+    /// The least this wallet has to get from the HTLC, in sats. The claim fails if it gets
+    /// less, and the preimage is not revealed. When unset, the amount of the HODL invoice is
+    /// used if this wallet created one for itself, with the storage it runs with now.
+    /// Without such an amount, an HTLC of any amount is claimed.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub min_amount_sats: Option<u64>,
 }
 
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ClaimHtlcPaymentResponse {
     pub payment: Payment,
+}
+
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FetchHtlcPaymentsRequest {
+    /// The hex-encoded payment hash to look up
+    pub payment_hash: String,
+}
+
+/// A payment locked to a payment hash, as the Spark operators report it.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct HtlcPayment {
+    /// The payment ID, the same one the payment list uses
+    pub id: String,
+    pub payment_type: PaymentType,
+    /// For a receive, what this wallet gets. For a send, everything the HTLC locks, which on
+    /// Lightning includes the fees.
+    pub amount_sats: u64,
+    /// When the HTLC was created, as a unix timestamp in seconds
+    pub timestamp: u64,
+    pub htlc_details: SparkHtlcDetails,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct FetchHtlcPaymentsResponse {
+    /// The payments this wallet sent or received that are locked to the payment hash, newest
+    /// first. Claimed and returned ones are included.
+    pub payments: Vec<HtlcPayment>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -3010,6 +3442,9 @@ pub struct LnurlReceiveMetadata {
     pub nostr_zap_request: Option<String>,
     pub nostr_zap_receipt: Option<String>,
     pub sender_comment: Option<String>,
+    /// The Lightning address the payment was received on. Unset for some payments received
+    /// before the LNURL server recorded addresses.
+    pub lightning_address: Option<String>,
 }
 
 /// Mode of a manually-triggered optimization run.
@@ -3148,12 +3583,13 @@ pub struct Webhook {
 }
 
 /// Request to register a new webhook.
-#[derive(Debug, Clone)]
+#[derive(macros::RedactedDebug, Clone)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RegisterWebhookRequest {
     /// The URL that will receive webhook notifications.
     pub url: String,
     /// A secret used for HMAC-SHA256 signature verification of webhook payloads.
+    #[redact]
     pub secret: String,
     /// The event types to subscribe to.
     pub event_types: Vec<WebhookEventType>,
@@ -3235,11 +3671,26 @@ pub enum CpfpFundingKind {
     },
 }
 
+/// How funding UTXOs pay a unilateral exit's CPFP children.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum CpfpFundingStrategy {
+    /// One UTXO per branch. Each child after the first spends the change of the
+    /// one before it, so a child's inputs depend on the fee rate of every child
+    /// above it.
+    #[default]
+    PerBranch,
+    /// One UTXO per fee-bumped transaction. No child spends another's output,
+    /// so each can be signed at any fee rate without knowing the others. Each
+    /// child's change stays on the funding script rather than being swept.
+    PerNode,
+}
+
 /// Which leaves to recover. `All` and `RecoverableOnly` take a leaf only when
 /// what is left of its funds exceeds what recovering it costs. That cost leaves
-/// out the shared fan-out fee, so funding several unilateral exits from one UTXO
-/// adds `fanout_fee_sats` on top: compare `recoverable_value_sats` with
-/// `total_fee_sats`, or fund one UTXO per branch to avoid the fan-out.
+/// out the shared fan-out fee, which you also pay when you fund several
+/// `funding.per_branch` entries from one UTXO: compare `recoverable_value_sats`
+/// with `total_fee_sats`, or fund one UTXO per entry to avoid the fan-out.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ExitLeafSelection {
@@ -3287,13 +3738,14 @@ pub enum ExitTransactionStatus {
     Unverified,
 }
 
-/// How much to fund one branch of the exit to avoid a fan-out.
+/// How much one funding UTXO must hold to avoid a fan-out: for a branch of the
+/// exit, or under `CpfpFundingStrategy::PerNode` for one transaction of it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct PerBranchFunding {
     /// The leaf whose branch this funds.
     pub leaf_id: String,
-    /// Fund a UTXO of at least this many satoshis for this branch.
+    /// Fund a UTXO of at least this many satoshis.
     pub funding_sats: u64,
 }
 
@@ -3420,6 +3872,10 @@ pub struct PrepareRecoverFundsRequest {
     /// transaction of a unilateral exit in the quote has a CPFP child.
     #[cfg_attr(feature = "uniffi", uniffi(default = None))]
     pub funding_kind: Option<CpfpFundingKind>,
+    /// How the funding UTXOs pay a unilateral exit's CPFP children. Unset funds
+    /// one UTXO per branch.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub funding_strategy: Option<CpfpFundingStrategy>,
     /// The Bitcoin address the recovered funds are sent to.
     pub destination: String,
     pub selection: ExitLeafSelection,
@@ -3445,8 +3901,8 @@ pub struct PrepareRecoverFundsResponse {
     pub cooperative_fee_sats: u64,
     /// Paid by the CPFP children, from your funding UTXOs.
     pub cpfp_fee_sats: u64,
-    /// Paid by the fan-out, from your funding UTXO. Funding one UTXO per branch
-    /// (`funding.per_branch`) avoids it.
+    /// Paid by the fan-out, from your funding UTXO. Funding one UTXO per
+    /// `funding.per_branch` entry avoids it.
     pub fanout_fee_sats: u64,
     /// Paid from the unilateral leaves' own value before the sweep: each leaf's
     /// value less what its refund passes to the sweep. The output of a direct
@@ -3472,11 +3928,16 @@ pub struct PrepareRecoverFundsResponse {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RecoveryFunding {
     /// Fund a single UTXO of at least this many satoshis, which a fan-out
-    /// splits over the branches.
+    /// splits over the `per_branch` entries.
     pub single_utxo_sats: u64,
-    /// To skip the fan-out, fund one UTXO per branch of at least the given
-    /// amount.
+    /// To skip the fan-out, fund one UTXO per entry of at least its amount, in
+    /// any order. An entry is a branch, or under `CpfpFundingStrategy::PerNode`
+    /// one transaction of a branch, so a leaf can have several.
     pub per_branch: Vec<PerBranchFunding>,
+    /// The strategy the amounts were computed for, which `recover_funds` builds
+    /// with.
+    #[serde(default)]
+    pub strategy: CpfpFundingStrategy,
 }
 
 /// A leaf the selection covers that `prepare_recover_funds` leaves out of the
@@ -3503,6 +3964,10 @@ pub enum SkippedLeafReason {
     /// The SDK could not look up where the leaf's funds are. It looks again the
     /// next time you prepare.
     Unverified,
+    /// The SDK needs data from the Spark operators to find the leaf's funds,
+    /// and could not reach them or they were too busy. It tries again the next
+    /// time you prepare.
+    OperatorsUnavailable,
     /// No recovery can be built for the leaf as it stands. `message` says why.
     NotRecoverable { message: String },
 }
@@ -3535,7 +4000,7 @@ pub enum RecoveryMethod {
 pub struct RecoverFundsRequest {
     pub prepared: PrepareRecoverFundsResponse,
     /// UTXOs that meet the quote's `funding`: one of at least `single_utxo_sats`,
-    /// or one per branch. Not needed when the quote has no `funding`.
+    /// or one per `per_branch` entry. Not needed when the quote has no `funding`.
     #[cfg_attr(feature = "uniffi", uniffi(default = []))]
     pub funding_inputs: Vec<CpfpInput>,
 }
@@ -3610,8 +4075,10 @@ pub enum RecoveryTxKind {
     /// operators. Pays its fee from the leaf's value: no CPFP child, no
     /// dependencies, no timelock.
     Cooperative,
-    /// Splits the caller's funding into one output per branch. Present only
-    /// when the funding couldn't be matched one-to-one to branches.
+    /// Splits the caller's funding into one output per `funding.per_branch`
+    /// entry: per branch, or under `CpfpFundingStrategy::PerNode` per
+    /// transaction. Present only when the funding couldn't be matched
+    /// one-to-one to the entries.
     FanOut,
     /// A tree node transaction (root, intermediate, or leaf node).
     Node,
@@ -3665,164 +4132,4 @@ pub enum RecoveryRedoReason {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ConversionStatus, PaymentMethod};
-    use macros::test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    #[test_all]
-    fn payment_link_types_map_to_bridge_from_cash_app() {
-        let route = crate::CrossChainRoutePair {
-            provider: crate::CrossChainProvider::Orchestra,
-            chain: "base".to_string(),
-            chain_id: None,
-            asset: "USDC".to_string(),
-            contract_address: None,
-            decimals: 6,
-            exact_out_eligible: false,
-            accepted_assets: Vec::new(),
-            delivery_methods: Vec::new(),
-        };
-        let request: BridgeFromCashAppRequest = PreparePaymentLinkRequest {
-            address: "0xabc".to_string(),
-            route: route.clone(),
-            amount: 1_000_000,
-            fee_policy: Some(FeePolicy::FeesIncluded),
-            max_slippage_bps: Some(50),
-        }
-        .into();
-        assert_eq!(request.address, "0xabc");
-        assert_eq!(request.route, route);
-        assert_eq!(request.amount, 1_000_000);
-        assert_eq!(request.fee_policy, Some(FeePolicy::FeesIncluded));
-        assert_eq!(request.max_slippage_bps, Some(50));
-
-        let response: PreparePaymentLinkResponse = BridgeFromCashAppResponse {
-            url: "https://cash.app/launch/lightning/lnbc1".to_string(),
-            amount_sats: 1_500,
-            estimated_out: 990_000,
-            asset: "USDC".to_string(),
-            service_fee_amount: 10_000,
-            service_fee_asset: Some("USDC".to_string()),
-            service_fee_asset_decimals: Some(6),
-            expires_at: 1_791_374_400,
-        }
-        .into();
-        assert_eq!(response.url, "https://cash.app/launch/lightning/lnbc1");
-        assert_eq!(response.amount_sats, 1_500);
-        assert_eq!(response.estimated_out, 990_000);
-        assert_eq!(response.asset, "USDC");
-        assert_eq!(response.service_fee_amount, 10_000);
-        assert_eq!(response.service_fee_asset.as_deref(), Some("USDC"));
-        assert_eq!(response.service_fee_asset_decimals, Some(6));
-        assert_eq!(response.expires_at, "2026-10-07T12:00:00Z");
-    }
-
-    fn spark_payment(conversion_info: Option<ConversionInfo>) -> Payment {
-        Payment {
-            id: "pmt".to_string(),
-            payment_type: PaymentType::Receive,
-            status: PaymentStatus::Completed,
-            amount: 1_000,
-            fees: 0,
-            timestamp: 0,
-            method: PaymentMethod::Spark,
-            details: Some(PaymentDetails::Spark {
-                invoice_details: None,
-                htlc_details: None,
-                conversion_info,
-            }),
-            conversion_details: None,
-        }
-    }
-
-    fn amm_info() -> ConversionInfo {
-        ConversionInfo::Amm {
-            pool_id: "pool".to_string(),
-            conversion_id: "conv".to_string(),
-            status: ConversionStatus::Completed,
-            fee: None,
-            purpose: None,
-            amount_adjustment: None,
-            degradation: None,
-        }
-    }
-
-    fn orchestra_info() -> ConversionInfo {
-        ConversionInfo::Orchestra {
-            order_id: "ord".to_string(),
-            quote_id: "q".to_string(),
-            read_token: None,
-            chain: "base".to_string(),
-            chain_id: Some("8453".to_string()),
-            asset: "USDC".to_string(),
-            recipient_address: "sp1rcv".to_string(),
-            asset_amount_in: Some(1_000_000),
-            estimated_out: 990_000,
-            delivered_amount: Some(990_000),
-            external_tx_hash: None,
-            status: ConversionStatus::Completed,
-            fee_amount: Some(10_000),
-            service_fee_amount: None,
-            service_fee_asset: None,
-            service_fee_asset_decimals: None,
-            asset_decimals: 6,
-            asset_contract: None,
-        }
-    }
-
-    #[test_all]
-    fn only_amm_legs_are_conversion_children() {
-        // The AMM settles a conversion as its own payments, and those are the
-        // ones the event middleware keeps to itself.
-        assert!(spark_payment(Some(amm_info())).is_conversion_child());
-
-        // A cross-chain conversion annotates the payment the user made or
-        // received. Treating it as a child would swallow its events, which on
-        // receive is the only signal the funds arrived.
-        assert!(!spark_payment(Some(orchestra_info())).is_conversion_child());
-
-        assert!(!spark_payment(None).is_conversion_child());
-    }
-
-    #[test_all]
-    fn claim_error_stored_with_a_fee_and_rate_still_loads() {
-        let stored = r#"{"MaxDepositClaimFeeExceeded":{"tx":"tx","vout":1,
-            "max_fee":{"Rate":{"sat_per_vbyte":2}},"required_fee_sats":500,
-            "required_fee_rate_sat_per_vbyte":6}}"#;
-        let error: crate::DepositClaimError = serde_json::from_str(stored).unwrap();
-        assert_eq!(
-            error,
-            crate::DepositClaimError::MaxDepositClaimFeeExceeded {
-                tx: "tx".to_string(),
-                vout: 1,
-                max_fee_sats: None,
-                required_fee_sats: 500,
-            }
-        );
-    }
-
-    #[test_all]
-    fn max_fee_stored_without_a_proportional_part_still_loads() {
-        let rate: MaxFee = serde_json::from_str(r#"{"Rate":{"sat_per_vbyte":12}}"#).unwrap();
-        assert_eq!(
-            rate,
-            MaxFee::Rate {
-                sat_per_vbyte: 12,
-                proportional_ppm: None,
-            }
-        );
-        let recommended: MaxFee =
-            serde_json::from_str(r#"{"NetworkRecommended":{"leeway_sat_per_vbyte":3}}"#).unwrap();
-        assert_eq!(
-            recommended,
-            MaxFee::NetworkRecommended {
-                leeway_sat_per_vbyte: 3,
-                proportional_ppm: None,
-            }
-        );
-    }
-}
+mod tests;

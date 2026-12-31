@@ -9,7 +9,7 @@ use crate::{
     sdk::BreezSdk,
     sdk::payments::conversion,
     token_conversion::{ConversionAmount, TokenConversionResponse},
-    utils::token::map_and_persist_token_transaction,
+    utils::{payments::store_sent_payment, token::map_and_persist_token_transaction},
 };
 
 pub(super) async fn send(
@@ -39,7 +39,7 @@ pub(super) async fn send(
     };
 
     // Insert the payment into storage to make it immediately available for listing
-    sdk.storage.apply_payment_update(payment.clone()).await?;
+    store_sent_payment(&sdk.storage, &payment).await;
 
     Ok(SendPaymentResponse { payment })
 }
@@ -53,6 +53,7 @@ pub(in crate::sdk::payments) async fn convert_token(
     conversion_options: &ConversionOptions,
     spark_invoice_details: &SparkInvoiceDetails,
     conversion_amount: ConversionAmount,
+    approved_amount_in: Option<u128>,
     token_identifier: Option<&String>,
 ) -> Result<(TokenConversionResponse, ConversionPurpose), SdkError> {
     let purpose = conversion::conversion_purpose_for_identity(
@@ -60,7 +61,7 @@ pub(in crate::sdk::payments) async fn convert_token(
         &spark_invoice_details.identity_public_key,
         spark_invoice_details.invoice.clone(),
     );
-    let response = sdk
+    let result = sdk
         .token_converter
         .convert(
             sdk.event_emitter.clone(),
@@ -68,8 +69,10 @@ pub(in crate::sdk::payments) async fn convert_token(
             &purpose,
             token_identifier,
             conversion_amount,
+            approved_amount_in,
             None,
         )
-        .await?;
+        .await;
+    let response = result?;
     Ok((response, purpose))
 }

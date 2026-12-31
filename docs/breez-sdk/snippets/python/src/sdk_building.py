@@ -1,6 +1,7 @@
 import logging
 import typing
 from breez_sdk_spark import (
+    Bolt11InvoiceDescription,
     BreezSdk,
     Config,
     default_config,
@@ -11,12 +12,14 @@ from breez_sdk_spark import (
     default_storage,
     postgres_storage,
     mysql_storage,
+    new_shared_sdk_context,
     Network,
     PaymentIdUpdate,
     ProvisionalPayment,
     ReceivePaymentMethod,
     ReceivePaymentRequest,
     SdkBuilder,
+    SdkContextConfig,
     Seed,
     Session,
     SessionStore,
@@ -102,11 +105,11 @@ class EncryptingSessionStore(SessionStore):
 
     async def get_session(self, service_identity_key: str) -> Session:
         session = await self.inner.get_session(service_identity_key)
-        # Decrypt session.token here before returning it.
+        # Decrypt session.token and session.refresh_token here before returning it.
         return session
 
     async def set_session(self, service_identity_key: str, session: Session) -> None:
-        # Encrypt session.token here before persisting it.
+        # Encrypt session.token and session.refresh_token here before persisting it.
         await self.inner.set_session(service_identity_key, session)
 
 
@@ -222,11 +225,25 @@ async def init_sdk_server():
     config.api_key = "<breez api key>"
 
     try:
-        # Typically server-mode SDKs are built per request and share
-        # infrastructure (DB pool, REST chain service, SSP/Connection Manager)
-        # across instances. Pass the shared resources via the builder.
+        # At startup, create one shared SDK context. It holds the PostgreSQL
+        # (or MySQL) pool that every wallet's SDK uses, the SSP HTTP client and
+        # the gRPC channels to the Spark operators. See the "Customizing the
+        # SDK" page for the other shared resources, such as a REST chain service.
+        postgres_config = default_postgres_storage_config(
+            connection_string="host=localhost user=postgres dbname=spark"
+        )
+        sdk_context = await new_shared_sdk_context(
+            config=SdkContextConfig(
+                network=config.network,
+                api_key=config.api_key,
+                storage=postgres_storage(config=postgres_config),
+            )
+        )
+
+        # Per request, build the SDK from the shared context. The storage comes
+        # from the context, so do not set one on the builder.
         builder = SdkBuilder(config=config, seed=seed)
-        await builder.with_default_storage(storage_dir="./.data")
+        await builder.with_shared_context(context=sdk_context)
         sdk = await builder.build()
         return sdk
     except Exception as error:
@@ -278,11 +295,12 @@ async def server_mode_request_handler(sdk: BreezSdk):
     # need a defensive sync. Call sync_wallet only from webhook handlers or
     # reconciliation jobs that need to observe an external state change.
     payment_method = ReceivePaymentMethod.BOLT11_INVOICE(
-        description="<invoice description>",
+        description=Bolt11InvoiceDescription.MEMO(memo="<invoice description>"),
         amount_sats=5_000,
         expiry_secs=3600,
         payment_hash=None,
         receiver_identity_public_key=None,
+        preimage=None,
     )
     response = await sdk.receive_payment(
         request=ReceivePaymentRequest(payment_method=payment_method)

@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use crate::{
-    ConversionEstimate, ConversionOptions, ConversionPurpose, ConversionType, FeePolicy,
-    SendPaymentMethod, WaitForPaymentIdentifier,
+    ConversionEstimate, ConversionOptions, ConversionPurpose, ConversionType, FeePolicy, Payment,
+    PaymentDetails, PaymentStatus, PaymentType, SendPaymentMethod, Storage,
+    WaitForPaymentIdentifier,
     error::SdkError,
     models::{ConversionStatus, SendPaymentRequest, SendPaymentResponse},
     persist::PaymentMetadata,
@@ -39,13 +42,19 @@ async fn get_conversion_options_for_payment(
 pub(super) async fn estimate_conversion(
     sdk: &BreezSdk,
     request_options: Option<&ConversionOptions>,
+    purpose: &ConversionPurpose,
     token_identifier: Option<&String>,
     conversion_amount: ConversionAmount,
 ) -> Result<Option<ConversionEstimate>, SdkError> {
     match conversion_amount {
-        ConversionAmount::AmountIn(_) => sdk
+        ConversionAmount::AmountIn(_) | ConversionAmount::AmountInWithMinOut { .. } => sdk
             .token_converter
-            .validate(request_options, token_identifier, conversion_amount)
+            .validate(
+                request_options,
+                purpose,
+                token_identifier,
+                conversion_amount,
+            )
             .await
             .map_err(Into::into),
         ConversionAmount::MinAmountOut(amount) => {
@@ -53,7 +62,12 @@ pub(super) async fn estimate_conversion(
                 get_conversion_options_for_payment(sdk, request_options, token_identifier, amount)
                     .await?;
             sdk.token_converter
-                .validate(options.as_ref(), token_identifier, conversion_amount)
+                .validate(
+                    options.as_ref(),
+                    purpose,
+                    token_identifier,
+                    conversion_amount,
+                )
                 .await
                 .map_err(Into::into)
         }
@@ -117,6 +131,7 @@ async fn is_send_all(
 pub(in crate::sdk) async fn estimate_sats_from_token_conversion(
     sdk: &BreezSdk,
     conversion_options: &ConversionOptions,
+    purpose: &ConversionPurpose,
     token_identifier: Option<&String>,
     amount: u128,
     fee_policy: FeePolicy,
@@ -146,6 +161,7 @@ pub(in crate::sdk) async fn estimate_sats_from_token_conversion(
         let estimate = estimate_conversion(
             sdk,
             Some(conversion_options),
+            purpose,
             token_identifier,
             ConversionAmount::AmountIn(amount),
         )
@@ -156,6 +172,7 @@ pub(in crate::sdk) async fn estimate_sats_from_token_conversion(
         let estimate = estimate_conversion(
             sdk,
             Some(conversion_options),
+            purpose,
             token_identifier,
             ConversionAmount::MinAmountOut(amount),
         )
@@ -187,6 +204,7 @@ pub(in crate::sdk) async fn estimate_sats_from_token_conversion(
 pub(super) async fn resolve_send_amount_with_conversion_estimate(
     sdk: &BreezSdk,
     conversion_options: Option<&ConversionOptions>,
+    purpose: &ConversionPurpose,
     token_identifier: Option<&String>,
     amount: u128,
     fee_policy: FeePolicy,
@@ -198,9 +216,15 @@ pub(super) async fn resolve_send_amount_with_conversion_estimate(
     if let Some(opts) = conversion_options
         && is_token_denominated(Some(amount), Some(opts), token_identifier)
     {
-        let (estimated_sats, conversion_estimate) =
-            estimate_sats_from_token_conversion(sdk, opts, token_identifier, amount, fee_policy)
-                .await?;
+        let (estimated_sats, conversion_estimate) = estimate_sats_from_token_conversion(
+            sdk,
+            opts,
+            purpose,
+            token_identifier,
+            amount,
+            fee_policy,
+        )
+        .await?;
         if conversion_estimate.is_none() {
             return Err(SdkError::InvalidInput(
                 "Token conversion is not available for the requested token and amount".to_string(),
@@ -214,6 +238,7 @@ pub(super) async fn resolve_send_amount_with_conversion_estimate(
     let estimate = estimate_conversion(
         sdk,
         conversion_options,
+        purpose,
         token_identifier,
         ConversionAmount::MinAmountOut(amount),
     )
@@ -246,10 +271,7 @@ pub(super) async fn convert_token_send_payment_internal(
             .await;
     }
 
-    // Step 2: Early-link conversion children (self-transfer only)
-    pre_link_conversion_children(sdk, &conversion_response, &conversion_purpose).await?;
-
-    // Step 3: Trigger sync, wait for conversion, then send
+    // Step 2: Trigger sync, wait for conversion, then send
     complete_conversion_and_send(
         sdk,
         conversion_options,
@@ -272,8 +294,9 @@ pub(super) async fn convert_token_send_payment_internal(
 ///
 /// Chooses the conversion direction based on whether the prepare used `AmountIn`
 /// (user specified token amount, `amount == estimate.amount_out`) or `MinAmountOut`
-/// (user specified sats). For `MinAmountOut`, the per-payment-method paths expand to
-/// `MinAmountOut(amount + fees)` so the converter delivers enough to cover the send.
+/// (user specified sats). For `MinAmountOut`, the per-payment-method paths add the
+/// fees to the amount so the converter delivers enough to cover the send, unless the
+/// send takes the fees out of the amount.
 async fn execute_pre_send_conversion(
     sdk: &BreezSdk,
     conversion_options: &ConversionOptions,
@@ -291,24 +314,11 @@ async fn execute_pre_send_conversion(
         ConversionType::FromBitcoin => request.prepare_response.token_identifier.clone(),
     };
 
-    // AmountIn vs MinAmountOut at convert time (see uses_amount_in for the invariant).
-    let uses_amount_in = uses_amount_in(
+    let (conversion_amount, approved_amount_in, uses_amount_in) = pre_send_conversion(
         amount,
         request.prepare_response.conversion_estimate.as_ref(),
-    );
-    let conversion_amount = if uses_amount_in {
-        let token_amount = request
-            .prepare_response
-            .conversion_estimate
-            .as_ref()
-            .map(|e| e.amount_in)
-            .ok_or(SdkError::InvalidInput(
-                "Conversion estimate required for token conversion".to_string(),
-            ))?;
-        ConversionAmount::AmountIn(token_amount)
-    } else {
-        ConversionAmount::MinAmountOut(amount)
-    };
+    )?;
+    let held_sats = checked_held_sats(sdk, request, uses_amount_in).await?;
 
     match &request.prepare_response.payment_method {
         SendPaymentMethod::SparkAddress { address, .. } => {
@@ -317,6 +327,7 @@ async fn execute_pre_send_conversion(
                 conversion_options,
                 address,
                 conversion_amount,
+                approved_amount_in,
                 from_token_identifier.as_ref(),
             )
             .await?;
@@ -331,6 +342,7 @@ async fn execute_pre_send_conversion(
                 conversion_options,
                 spark_invoice_details,
                 conversion_amount,
+                approved_amount_in,
                 from_token_identifier.as_ref(),
             )
             .await?;
@@ -351,6 +363,8 @@ async fn execute_pre_send_conversion(
                 request,
                 from_token_identifier.as_ref(),
                 conversion_amount,
+                held_sats,
+                approved_amount_in,
             )
             .await?;
             Ok((response, purpose, uses_amount_in))
@@ -364,6 +378,7 @@ async fn execute_pre_send_conversion(
                 request,
                 from_token_identifier.as_ref(),
                 conversion_amount,
+                approved_amount_in,
             )
             .await?;
             Ok((response, purpose, uses_amount_in))
@@ -375,11 +390,32 @@ async fn execute_pre_send_conversion(
                 &request.prepare_response.payment_method,
                 from_token_identifier.as_ref(),
                 conversion_amount,
+                approved_amount_in,
             )
             .await?;
             Ok((response, purpose, uses_amount_in))
         }
     }
+}
+
+/// The [`held_sats`] of an `AmountIn` send, refusing it when they left the
+/// balance after prepare. Runs before the conversion, which cannot be undone.
+async fn checked_held_sats(
+    sdk: &BreezSdk,
+    request: &SendPaymentRequest,
+    uses_amount_in: bool,
+) -> Result<u128, SdkError> {
+    if !uses_amount_in {
+        return Ok(0);
+    }
+    let held = held_sats(
+        request.prepare_response.amount,
+        request.prepare_response.conversion_estimate.as_ref(),
+    );
+    if held > 0 {
+        ensure_held_sats_remain(held, sdk.spark_wallet.get_balance().await?)?;
+    }
+    Ok(held)
 }
 
 /// The token a send-with-conversion swaps against, whichever direction it runs.
@@ -395,29 +431,6 @@ fn conversion_token_identifier(
     }
 }
 
-/// Links conversion child payments to their parent to hide them from `list_payments`.
-///
-/// Only self-transfers are linked immediately (parent is the conversion receive, known upfront).
-/// All other cases are deferred until after the actual send completes.
-async fn pre_link_conversion_children(
-    sdk: &BreezSdk,
-    conversion_response: &TokenConversionResponse,
-    conversion_purpose: &ConversionPurpose,
-) -> Result<(), SdkError> {
-    if *conversion_purpose == ConversionPurpose::SelfTransfer {
-        sdk.storage
-            .insert_payment_metadata(
-                conversion_response.sent_payment_id.clone(),
-                PaymentMetadata {
-                    parent_payment_id: Some(conversion_response.received_payment_id.clone()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-    }
-    Ok(())
-}
-
 /// Waits for conversion to complete, then sends the actual payment.
 ///
 /// For self-transfers, returns immediately after conversion completes.
@@ -427,7 +440,10 @@ async fn pre_link_conversion_children(
 /// conversion output (representing any existing sat balance included at prepare time).
 /// If `caller_amount_override` is provided (e.g. from the LNURL flow which handles
 /// its own fee logic), it takes precedence over the computed override.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a finished conversion and the send it pays for"
+)]
 async fn complete_conversion_and_send(
     sdk: &BreezSdk,
     conversion_options: &ConversionOptions,
@@ -450,10 +466,33 @@ async fn complete_conversion_and_send(
         .map_err(|e| {
             SdkError::Generic(format!("Timeout waiting for conversion to complete: {e}"))
         })?;
+    check_conversion_delivery(
+        &payment,
+        conversion_response.delivery_invoice.as_deref(),
+        &conversion_options.conversion_type,
+    )?;
 
-    // For self-transfers, suppress the event and return
+    // For self-transfers, suppress the event and return the received leg with
+    // its conversion details
     if *conversion_purpose == ConversionPurpose::SelfTransfer {
         *suppress_payment_event = true;
+        // The conversion has run, so failing to derive its details degrades the
+        // response rather than failing the send, which a caller could retry.
+        let payment = match get_payment_with_conversion_details(
+            payment.id.clone(),
+            sdk.storage.clone(),
+        )
+        .await
+        {
+            Ok(payment) => payment,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to derive conversion details for payment {}: {e:?}",
+                    payment.id
+                );
+                payment
+            }
+        };
         return Ok(SendPaymentResponse { payment });
     }
 
@@ -498,41 +537,128 @@ async fn complete_conversion_and_send(
     // Now send the actual payment
     let response = Box::pin(send::send_internal(sdk, request, amount_override)).await?;
 
-    // Link conversion children to the send payment (deferred linking)
-    sdk.storage
-        .insert_payment_metadata(
-            conversion_response.sent_payment_id.clone(),
-            PaymentMetadata {
-                parent_payment_id: Some(response.payment.id.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    sdk.storage
-        .insert_payment_metadata(
-            conversion_response.received_payment_id.clone(),
-            PaymentMetadata {
-                parent_payment_id: Some(response.payment.id.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
+    Ok(record_conversion_send(&sdk.storage, conversion_response, response).await)
+}
 
-    // Persist Completed status on the actual send payment
-    sdk.storage
-        .insert_payment_metadata(
-            response.payment.id.clone(),
+/// Links the conversion to the send it paid for and returns the send with its
+/// conversion details. The payment has gone out, so a storage failure degrades
+/// the response rather than failing the send, which a caller could retry and
+/// pay twice.
+async fn record_conversion_send(
+    storage: &Arc<dyn Storage>,
+    conversion_response: &TokenConversionResponse,
+    response: SendPaymentResponse,
+) -> SendPaymentResponse {
+    link_conversion_to_send(storage, conversion_response, &response.payment.id).await;
+    match get_payment_with_conversion_details(response.payment.id.clone(), Arc::clone(storage))
+        .await
+    {
+        Ok(payment) => SendPaymentResponse { payment },
+        Err(e) => {
+            tracing::warn!(
+                "Failed to derive conversion details for payment {}: {e:?}",
+                response.payment.id
+            );
+            response
+        }
+    }
+}
+
+/// Links both conversion legs to the send they paid for and marks the send's
+/// conversion completed. A failure is logged, not returned, and stops the
+/// writes after it: a send marked completed with one leg linked would pair
+/// itself with that leg as the conversion.
+async fn link_conversion_to_send(
+    storage: &Arc<dyn Storage>,
+    conversion_response: &TokenConversionResponse,
+    send_payment_id: &str,
+) {
+    let child = PaymentMetadata {
+        parent_payment_id: Some(send_payment_id.to_string()),
+        ..Default::default()
+    };
+    let metadata = [
+        (conversion_response.sent_payment_id.clone(), child.clone()),
+        (conversion_response.received_payment_id.clone(), child),
+        (
+            send_payment_id.to_string(),
             PaymentMetadata {
                 conversion_status: Some(ConversionStatus::Completed),
                 ..Default::default()
             },
-        )
-        .await?;
+        ),
+    ];
+    for (payment_id, metadata) in metadata {
+        if let Err(e) = storage
+            .insert_payment_metadata(payment_id.clone(), metadata)
+            .await
+        {
+            tracing::warn!("Failed to store conversion metadata for payment {payment_id}: {e:?}");
+            return;
+        }
+    }
+}
 
-    // Fetch the updated payment with conversion details
-    get_payment_with_conversion_details(response.payment.id, sdk.storage.clone())
-        .await
-        .map(|payment| SendPaymentResponse { payment })
+/// Refuses a payment that is not the completed delivery of this conversion.
+///
+/// Orchestra names the delivery, and the send that follows pays out its amount.
+/// Only the delivery can pay the invoice created for the conversion, so a match
+/// means the amount came in for this send.
+fn check_conversion_delivery(
+    payment: &Payment,
+    delivery_invoice: Option<&str>,
+    conversion_type: &ConversionType,
+) -> Result<(), SdkError> {
+    let paid_invoice = match (conversion_type, &payment.details) {
+        (
+            ConversionType::ToBitcoin { .. },
+            Some(PaymentDetails::Spark {
+                invoice_details, ..
+            }),
+        )
+        | (
+            ConversionType::FromBitcoin,
+            Some(PaymentDetails::Token {
+                invoice_details, ..
+            }),
+        ) => invoice_details.as_ref().map(|i| i.invoice.as_str()),
+        _ => None,
+    };
+    if paid_invoice.is_some()
+        && paid_invoice == delivery_invoice
+        && payment.payment_type == PaymentType::Receive
+        && payment.status == PaymentStatus::Completed
+    {
+        return Ok(());
+    }
+    Err(SdkError::Generic(format!(
+        "The conversion was paid for, but {} is not its completed delivery, so the payment was not sent. Check the balance before trying again.",
+        payment.id
+    )))
+}
+
+/// The conversion to run at send time, the input approved for it, and whether
+/// it is `AmountIn`.
+///
+/// `AmountIn` runs the prepared input itself. `MinAmountOut` derives its input
+/// again from the pool's current terms, so it is held to the prepared one.
+fn pre_send_conversion(
+    amount: u128,
+    conversion_estimate: Option<&ConversionEstimate>,
+) -> Result<(ConversionAmount, Option<u128>, bool), SdkError> {
+    let estimate = conversion_estimate.ok_or(SdkError::InvalidInput(
+        "Conversion estimate required for token conversion".to_string(),
+    ))?;
+    // AmountIn vs MinAmountOut at convert time (see uses_amount_in for the invariant).
+    if uses_amount_in(amount, Some(estimate)) {
+        Ok((ConversionAmount::AmountIn(estimate.amount_in), None, true))
+    } else {
+        Ok((
+            ConversionAmount::MinAmountOut(amount),
+            Some(estimate.amount_in),
+            false,
+        ))
+    }
 }
 
 /// Returns whether the conversion options request a token→sats conversion.
@@ -613,10 +739,32 @@ pub(super) fn is_token_denominated(
 ///
 /// At prepare time the `AmountIn` path derives `amount` from `estimate.amount_out`
 /// (plus any existing sat balance), so `amount >= amount_out`. The `MinAmountOut`
-/// path guarantees `amount_out >= amount` (strictly greater when there's slack).
-/// With no estimate the send isn't a conversion.
-fn uses_amount_in(amount: u128, conversion_estimate: Option<&ConversionEstimate>) -> bool {
-    conversion_estimate.is_some_and(|e| amount >= e.amount_out)
+/// path guarantees `amount_out >= amount`. Only a `ToBitcoin` estimate can be
+/// `AmountIn`: a `FromBitcoin` one is rounded to the token's cent, so its
+/// `amount_out` can equal `amount`. With no estimate the send isn't a conversion.
+pub(in crate::sdk) fn uses_amount_in(
+    amount: u128,
+    conversion_estimate: Option<&ConversionEstimate>,
+) -> bool {
+    conversion_estimate.is_some_and(|e| {
+        matches!(e.options.conversion_type, ConversionType::ToBitcoin { .. })
+            && amount >= e.amount_out
+    })
+}
+
+/// The sats a send-all prepare added to the conversion's estimated output. Zero
+/// for an `AmountIn` send that isn't a send-all.
+fn held_sats(prepared_amount: u128, conversion_estimate: Option<&ConversionEstimate>) -> u128 {
+    conversion_estimate.map_or(0, |e| prepared_amount.saturating_sub(e.amount_out))
+}
+
+fn ensure_held_sats_remain(held_sats: u128, balance_sats: u64) -> Result<(), SdkError> {
+    if u128::from(balance_sats) < held_sats {
+        return Err(SdkError::InsufficientFunds {
+            token_identifier: None,
+        });
+    }
+    Ok(())
 }
 
 /// Computes the amount override for the actual send after a token conversion.
@@ -649,285 +797,4 @@ fn compute_amount_override(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        compute_amount_override, conversion_purpose_for_identity, is_to_bitcoin,
-        is_token_denominated, response_token_identifier, uses_amount_in,
-    };
-    use crate::{ConversionEstimate, ConversionOptions, ConversionPurpose, ConversionType};
-    use macros::test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    fn estimate_with_amount_out(amount_out: u128) -> ConversionEstimate {
-        ConversionEstimate {
-            options: ConversionOptions {
-                conversion_type: ConversionType::ToBitcoin {
-                    from_token_identifier: "token123".to_string(),
-                },
-                max_slippage_bps: None,
-                completion_timeout_secs: None,
-            },
-            amount_in: 0,
-            amount_out,
-            fee: 0,
-            amount_adjustment: None,
-        }
-    }
-
-    fn from_bitcoin_estimate() -> ConversionEstimate {
-        ConversionEstimate {
-            options: ConversionOptions {
-                conversion_type: ConversionType::FromBitcoin,
-                max_slippage_bps: None,
-                completion_timeout_secs: None,
-            },
-            amount_in: 0,
-            amount_out: 0,
-            fee: 0,
-            amount_adjustment: None,
-        }
-    }
-
-    fn to_bitcoin_options() -> ConversionOptions {
-        ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "token123".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        }
-    }
-
-    fn from_bitcoin_options() -> ConversionOptions {
-        ConversionOptions {
-            conversion_type: ConversionType::FromBitcoin,
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        }
-    }
-
-    // ============ is_to_bitcoin ============
-
-    #[test_all]
-    fn test_is_to_bitcoin_yes() {
-        assert!(is_to_bitcoin(Some(&to_bitcoin_options())));
-    }
-
-    #[test_all]
-    fn test_is_to_bitcoin_from_bitcoin() {
-        assert!(!is_to_bitcoin(Some(&from_bitcoin_options())));
-    }
-
-    #[test_all]
-    fn test_is_to_bitcoin_no_options() {
-        assert!(!is_to_bitcoin(None));
-    }
-
-    // ============ is_token_denominated ============
-
-    // ---- Happy path ----
-
-    #[test_all]
-    fn test_is_token_denominated_all_set() {
-        // amount + token_id + ToBitcoin → token-denominated.
-        let token_id = "token123".to_string();
-        assert!(is_token_denominated(
-            Some(1000),
-            Some(&to_bitcoin_options()),
-            Some(&token_id)
-        ));
-    }
-
-    // ---- Missing inputs ----
-
-    #[test_all]
-    fn test_is_token_denominated_no_amount() {
-        // No amount → never token-denominated (the user can't have given token units).
-        let token_id = "token123".to_string();
-        assert!(!is_token_denominated(
-            None,
-            Some(&to_bitcoin_options()),
-            Some(&token_id)
-        ));
-    }
-
-    #[test_all]
-    fn test_is_token_denominated_no_token_identifier() {
-        // Without `token_identifier` the user's `amount` is in sats, not tokens —
-        // the conversion (if any) just sources the sats. That's the sats-denominated
-        // path, even with `ToBitcoin` options set.
-        assert!(!is_token_denominated(
-            Some(1000),
-            Some(&to_bitcoin_options()),
-            None
-        ));
-    }
-
-    #[test_all]
-    fn test_is_token_denominated_no_conversion_options() {
-        let token_id = "token123".to_string();
-        assert!(!is_token_denominated(Some(1000), None, Some(&token_id)));
-    }
-
-    // ---- Wrong conversion direction ----
-
-    #[test_all]
-    fn test_is_token_denominated_from_bitcoin_is_sats_denominated() {
-        // FromBitcoin (sats → tokens) is the sats-denominated path.
-        let token_id = "token123".to_string();
-        assert!(!is_token_denominated(
-            Some(1000),
-            Some(&from_bitcoin_options()),
-            Some(&token_id)
-        ));
-    }
-
-    // ============ uses_amount_in ============
-
-    #[test_all]
-    fn test_uses_amount_in_none_estimate() {
-        assert!(!uses_amount_in(1000, None));
-    }
-
-    #[test_all]
-    fn test_uses_amount_in_amount_ge_output() {
-        // amount >= amount_out → AmountIn path.
-        let estimate = estimate_with_amount_out(800);
-        assert!(uses_amount_in(800, Some(&estimate)));
-        assert!(uses_amount_in(1000, Some(&estimate)));
-    }
-
-    #[test_all]
-    fn test_uses_amount_in_amount_lt_output() {
-        // amount < amount_out → MinAmountOut path.
-        let estimate = estimate_with_amount_out(800);
-        assert!(!uses_amount_in(799, Some(&estimate)));
-    }
-
-    // ============ compute_amount_override ============
-
-    // ---- Caller override takes precedence ----
-
-    #[test_all]
-    fn test_compute_amount_override_caller_override_wins() {
-        // Caller override takes precedence regardless of the other inputs.
-        assert_eq!(
-            compute_amount_override(Some(1234), true, 5000, 4000, 4200),
-            Some(1234)
-        );
-        assert_eq!(
-            compute_amount_override(Some(1234), false, 0, 0, 0),
-            Some(1234)
-        );
-    }
-
-    // ---- MinAmountOut: no override needed ----
-
-    #[test_all]
-    fn test_compute_amount_override_min_amount_out_no_override() {
-        // MinAmountOut conversion (uses_amount_in = false) → no override.
-        assert_eq!(compute_amount_override(None, false, 1000, 800, 900), None);
-    }
-
-    // ---- AmountIn: actual sats + sats_change ----
-
-    #[test_all]
-    fn test_compute_amount_override_amount_in_no_change() {
-        // AmountIn, non-send-all: prepared_amount == estimated_out → sats_change 0,
-        // override is the actual converted sats.
-        assert_eq!(
-            compute_amount_override(None, true, 800, 800, 790),
-            Some(790)
-        );
-    }
-
-    #[test_all]
-    fn test_compute_amount_override_amount_in_send_all() {
-        // AmountIn, send-all: prepared_amount (1200) > estimated_out (800) →
-        // sats_change 400 added to actual converted sats (810) → 1210.
-        assert_eq!(
-            compute_amount_override(None, true, 1200, 800, 810),
-            Some(1210)
-        );
-    }
-
-    // ---- Defensive: saturation/overflow paths ----
-
-    #[test_all]
-    fn test_compute_amount_override_estimated_out_exceeds_prepared() {
-        // Defensive: if the estimate somehow exceeds the prepared amount,
-        // sats_change saturates to 0 (no underflow) → override is the converted sats.
-        assert_eq!(
-            compute_amount_override(None, true, 700, 800, 790),
-            Some(790)
-        );
-    }
-
-    #[test_all]
-    fn test_compute_amount_override_prepared_amount_exceeds_u64() {
-        // prepared_amount > u64::MAX → the u64 conversion fails and sats_change
-        // defaults to 0, so the override is just the converted sats.
-        let prepared = u128::from(u64::MAX) + 1;
-        assert_eq!(
-            compute_amount_override(None, true, prepared, 0, 500),
-            Some(500)
-        );
-    }
-
-    // ============ response_token_identifier ============
-
-    #[test_all]
-    fn test_response_token_identifier_to_bitcoin_clears() {
-        // ToBitcoin conversion outputs sats, so the response token_identifier
-        // is cleared regardless of the input token identifier.
-        let estimate = estimate_with_amount_out(1000);
-        assert_eq!(
-            response_token_identifier(Some(&estimate), Some("token123".to_string())),
-            None
-        );
-    }
-
-    #[test_all]
-    fn test_response_token_identifier_from_bitcoin_preserves() {
-        // FromBitcoin conversion outputs tokens — preserve the input token identifier.
-        let estimate = from_bitcoin_estimate();
-        assert_eq!(
-            response_token_identifier(Some(&estimate), Some("token123".to_string())),
-            Some("token123".to_string())
-        );
-    }
-
-    #[test_all]
-    fn test_response_token_identifier_no_estimate_preserves() {
-        // No conversion — pass through the input token identifier.
-        assert_eq!(
-            response_token_identifier(None, Some("token123".to_string())),
-            Some("token123".to_string())
-        );
-        assert_eq!(response_token_identifier(None, None), None);
-    }
-
-    // ============ conversion_purpose_for_identity ============
-
-    #[test_all]
-    fn test_conversion_purpose_self_transfer() {
-        // Target == own → SelfTransfer.
-        let purpose = conversion_purpose_for_identity("pubkey_a", "pubkey_a", "dest".to_string());
-        assert!(matches!(purpose, ConversionPurpose::SelfTransfer));
-    }
-
-    #[test_all]
-    fn test_conversion_purpose_ongoing_payment() {
-        // Target != own → OngoingPayment with the destination payment_request.
-        let purpose =
-            conversion_purpose_for_identity("pubkey_a", "pubkey_b", "destination".to_string());
-        match purpose {
-            ConversionPurpose::OngoingPayment { payment_request } => {
-                assert_eq!(payment_request, "destination");
-            }
-            _ => panic!("Expected OngoingPayment"),
-        }
-    }
-}
+mod tests;

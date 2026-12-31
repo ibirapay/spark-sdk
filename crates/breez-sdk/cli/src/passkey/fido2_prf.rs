@@ -192,6 +192,8 @@ impl Fido2PrfProvider {
         let cache = Arc::clone(&self.cache);
         let transformed_salt = Self::transform_salt(salt.as_bytes());
 
+        // A blocking USB exchange, in a native-only tool.
+        #[expect(clippy::disallowed_methods)]
         tokio::task::spawn_blocking(move || {
             let pin = Self::get_pin(&cache)?;
             match Self::get_assertion_with_prf(&rp_id, transformed_salt, &pin) {
@@ -225,6 +227,7 @@ impl PrfProvider for Fido2PrfProvider {
         Ok(DeriveSeedsOutput {
             seeds,
             credential_id: None,
+            user_id: None,
         })
     }
 
@@ -263,33 +266,4 @@ fn map_fido2_error(e: impl std::fmt::Display, context: &str) -> PrfProviderError
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_salt_transformation() {
-        // Test that our salt transformation matches the WebAuthn PRF spec
-        // actualSalt = SHA-256("WebAuthn PRF" || 0x00 || developerSalt)
-        let salt = b"test-salt";
-        let transformed = Fido2PrfProvider::transform_salt(salt);
-
-        // Verify it's 32 bytes
-        assert_eq!(transformed.len(), 32);
-
-        // Manually compute expected value
-        let mut expected_input = b"WebAuthn PRF".to_vec();
-        expected_input.push(0x00);
-        expected_input.extend_from_slice(salt);
-        let expected = sha256::Hash::hash(&expected_input).to_byte_array();
-
-        assert_eq!(transformed, expected);
-    }
-
-    #[test]
-    fn test_different_salts_produce_different_outputs() {
-        let salt1 = Fido2PrfProvider::transform_salt(b"wallet-1");
-        let salt2 = Fido2PrfProvider::transform_salt(b"wallet-2");
-
-        assert_ne!(salt1, salt2);
-    }
-}
+mod tests;

@@ -15,9 +15,25 @@ use crate::{
 use super::OperatorError;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(try_from = "OperatorPoolConfigData")]
 pub struct OperatorPoolConfig {
     coordinator_index: usize,
     operators: Vec<OperatorConfig>,
+}
+
+/// The serialized form, read through `OperatorPoolConfig::new` so a config file is checked too.
+#[derive(Deserialize)]
+struct OperatorPoolConfigData {
+    coordinator_index: usize,
+    operators: Vec<OperatorConfig>,
+}
+
+impl TryFrom<OperatorPoolConfigData> for OperatorPoolConfig {
+    type Error = OperatorError;
+
+    fn try_from(data: OperatorPoolConfigData) -> Result<Self, Self::Error> {
+        Self::new(data.coordinator_index, data.operators)
+    }
 }
 
 impl OperatorPoolConfig {
@@ -43,8 +59,9 @@ impl OperatorPoolConfig {
     }
 
     /// Returns the coordinator operator.
+    #[expect(clippy::indexing_slicing, reason = "`new` checks the index")]
     pub fn get_coordinator(&self) -> &OperatorConfig {
-        self.operators.get(self.coordinator_index).unwrap()
+        &self.operators[self.coordinator_index]
     }
 
     /// Returns an iterator over all operators, including the coordinator.
@@ -66,9 +83,10 @@ impl OperatorPoolConfig {
 
     /// Sets the user agent for all operators in the pool.
     #[must_use]
+    #[expect(clippy::needless_pass_by_value)]
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
         for operator in &mut self.operators {
-            operator.user_agent = user_agent.clone();
+            operator.user_agent.clone_from(&user_agent);
         }
         self
     }
@@ -140,8 +158,12 @@ impl OperatorPool {
         })
     }
     /// Returns the coordinator operator.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`connect` copies the index `OperatorPoolConfig` checked"
+    )]
     pub fn get_coordinator(&self) -> &Operator {
-        self.operators.get(self.coordinator_index).unwrap()
+        &self.operators[self.coordinator_index]
     }
 
     /// Returns an iterator over all operators, including the coordinator.
@@ -176,3 +198,6 @@ impl OperatorPool {
         self.operators.len()
     }
 }
+
+#[cfg(test)]
+mod tests;

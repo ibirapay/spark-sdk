@@ -1,4 +1,6 @@
-use spark::{operator::rpc::is_temporary_code, services::ServiceError};
+use spark::{
+    operator::rpc::is_temporary_code, services::ServiceError, token::TokenOutputServiceError,
+};
 use thiserror::Error;
 
 #[derive(Error, Debug, Clone)]
@@ -18,6 +20,9 @@ pub enum SparkWalletError {
 
     #[error("Invalid address: {0}")]
     InvalidAddress(String),
+
+    #[error("Silent payment addresses are not supported for {0}")]
+    SilentPaymentAddressNotSupported(&'static str),
 
     #[error("Invalid output index")]
     InvalidOutputIndex,
@@ -142,57 +147,33 @@ impl SparkWalletError {
         match self {
             SparkWalletError::OperatorRpcError(error)
             | SparkWalletError::ServiceError(ServiceError::ServiceConnectionError(error))
-            | SparkWalletError::TreeServiceError(spark::tree::TreeServiceError::RpcError(error)) => {
-                error.is_unavailable()
-            }
+            | SparkWalletError::TreeServiceError(spark::tree::TreeServiceError::RpcError(error))
+            | SparkWalletError::TokenOutputServiceError(
+                TokenOutputServiceError::RpcError(error)
+                | TokenOutputServiceError::ServiceError(ServiceError::ServiceConnectionError(error)),
+            ) => error.is_unavailable(),
             SparkWalletError::ServiceError(ServiceError::RequestError(status)) => {
                 is_temporary_code(status.code())
             }
             _ => false,
         }
     }
+
+    /// Whether the service provider could not be reached, or failed on its side,
+    /// so the request may or may not have been handled. A status the provider
+    /// returned for the request itself, such as a 400, is not unavailability.
+    pub fn is_service_provider_unavailable(&self) -> bool {
+        use spark::ssp::ServiceProviderError;
+        matches!(
+            self,
+            SparkWalletError::SspError(ServiceProviderError::Network { code, .. })
+                | SparkWalletError::ServiceError(ServiceError::ServiceProviderError(
+                    ServiceProviderError::Network { code, .. },
+                ))
+                if code.is_none_or(|code| matches!(code, 408 | 429 | 500..=599))
+        )
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use spark::operator::rpc::OperatorRpcError;
-    use tonic::{Code, Status};
-
-    use super::*;
-
-    fn operator_status(code: Code) -> SparkWalletError {
-        SparkWalletError::ServiceError(ServiceError::ServiceConnectionError(Box::new(
-            OperatorRpcError::Connection(Box::new(Status::new(code, "operator"))),
-        )))
-    }
-
-    #[test]
-    fn unreachable_or_busy_operators_are_unavailable() {
-        for code in [
-            Code::Unavailable,
-            Code::DeadlineExceeded,
-            Code::ResourceExhausted,
-            Code::Aborted,
-        ] {
-            assert!(operator_status(code).is_operator_unavailable(), "{code:?}");
-        }
-        let transport = SparkWalletError::from(OperatorRpcError::Transport("refused".to_string()));
-        assert!(transport.is_operator_unavailable());
-    }
-
-    #[test]
-    fn a_refusal_is_not_unavailability() {
-        for code in [
-            Code::FailedPrecondition,
-            Code::InvalidArgument,
-            Code::NotFound,
-            Code::PermissionDenied,
-            Code::Internal,
-        ] {
-            assert!(!operator_status(code).is_operator_unavailable(), "{code:?}");
-        }
-        assert!(
-            !SparkWalletError::ValidationError("invalid".to_string()).is_operator_unavailable()
-        );
-    }
-}
+mod tests;

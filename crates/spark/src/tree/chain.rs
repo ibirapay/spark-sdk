@@ -15,12 +15,12 @@ fn walk_ancestors(leaf: &TreeNode, nodes: &HashMap<TreeNodeId, TreeNode>) -> Vec
     let mut ancestors = Vec::new();
     let mut visited: HashSet<TreeNodeId> = HashSet::new();
     let mut current = leaf.parent_node_id.clone();
-    while let Some(id) = current {
+    while let Some(id) = current.take() {
         if !visited.insert(id.clone()) {
             break;
         }
         let Some(node) = nodes.get(&id) else { break };
-        current = node.parent_node_id.clone();
+        current.clone_from(&node.parent_node_id);
         ancestors.push(node.clone());
     }
     ancestors
@@ -73,6 +73,7 @@ pub fn chain_reaches_root(leaf: &TreeNode, ancestors: &[TreeNode]) -> bool {
 /// requested leaf with its chain. A leaf id absent from `nodes` is skipped, and a
 /// chain that hits a gap comes back with what it reached; [`chain_backs_exit`] is
 /// what decides whether that is enough.
+#[expect(clippy::implicit_hasher)]
 pub fn assemble_exit_chains(
     nodes: &HashMap<TreeNodeId, TreeNode>,
     leaf_ids: &[TreeNodeId],
@@ -88,37 +89,4 @@ pub fn assemble_exit_chains(
 }
 
 #[cfg(test)]
-mod tests {
-    use macros::test_all;
-
-    use super::*;
-    use crate::tree::TreeNodeStatus;
-    use crate::tree::tests::create_test_node_with_parent;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    #[test_all]
-    fn test_chain_reaches_root() {
-        let node = |id, parent| create_test_node_with_parent(id, parent, TreeNodeStatus::Available);
-
-        let leaf = node("leaf", Some("mid"));
-        let mid = node("mid", Some("root"));
-        let root = node("root", None);
-
-        assert!(chain_reaches_root(&leaf, &[mid.clone(), root.clone()]));
-        // What a zero-timelock renewal rebuilds when it resolved no ancestors:
-        // the new parent alone, stopping short of a root.
-        assert!(!chain_reaches_root(&leaf, std::slice::from_ref(&mid)));
-        // The root is there but the link to it is not.
-        assert!(!chain_reaches_root(&leaf, &[root]));
-        assert!(!chain_reaches_root(&leaf, &[]));
-        // A leaf that is itself a root needs none.
-        assert!(chain_reaches_root(&node("solo", None), &[]));
-        // A cycle terminates rather than spinning.
-        assert!(!chain_reaches_root(
-            &leaf,
-            &[mid, node("root", Some("mid"))]
-        ));
-    }
-}
+mod tests;

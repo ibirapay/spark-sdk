@@ -98,7 +98,7 @@ impl SessionStore for EncryptingSessionStore {
         service_identity_key: PublicKey,
     ) -> Result<Session, SessionStoreError> {
         let session = self.inner.get_session(service_identity_key).await?;
-        // Decrypt session.token here before returning it.
+        // Decrypt session.token and session.refresh_token here before returning it.
         Ok(session)
     }
 
@@ -107,7 +107,7 @@ impl SessionStore for EncryptingSessionStore {
         service_identity_key: PublicKey,
         session: Session,
     ) -> Result<(), SessionStoreError> {
-        // Encrypt session.token here before persisting it.
+        // Encrypt session.token and session.refresh_token here before persisting it.
         self.inner.set_session(service_identity_key, session).await
     }
 }
@@ -223,12 +223,23 @@ pub(crate) async fn init_sdk_server() -> Result<BreezSdk> {
     let mut config = default_server_config(Network::Mainnet);
     config.api_key = Some("<breez api key>".to_string());
 
-    // Typically server-mode SDKs are built per request and share infrastructure
-    // (DB pool, REST chain service, SSP/Connection Manager) across instances.
-    // Pass the shared resources via the builder; see the "Customizing the SDK"
-    // page for each component.
+    // At startup, create one shared SDK context. It holds the PostgreSQL (or
+    // MySQL) pool that every wallet's SDK uses, the SSP HTTP client and the
+    // gRPC channels to the Spark operators. See the "Customizing the SDK" page
+    // for the other shared resources, such as a REST chain service.
+    let postgres_config =
+        default_postgres_storage_config("host=localhost user=postgres dbname=spark".to_string());
+    let sdk_context = new_shared_sdk_context(SdkContextConfig {
+        api_key: config.api_key.clone(),
+        storage: Some(postgres_storage(postgres_config)?),
+        ..SdkContextConfig::new(config.network)
+    })
+    .await?;
+
+    // Per request, build the SDK from the shared context. The storage comes
+    // from the context, so do not set one on the builder.
     let sdk = SdkBuilder::new(config, seed)
-        .with_default_storage("./.data".to_string())
+        .with_shared_context(sdk_context)
         .build()
         .await?;
     // ANCHOR_END: init-sdk-server
@@ -282,11 +293,14 @@ pub(crate) async fn server_mode_request_handler(sdk: &BreezSdk) -> Result<String
     let response = sdk
         .receive_payment(ReceivePaymentRequest {
             payment_method: ReceivePaymentMethod::Bolt11Invoice {
-                description: "<invoice description>".to_string(),
+                description: Bolt11InvoiceDescription::Memo {
+                    memo: "<invoice description>".to_string(),
+                },
                 amount_sats: Some(5_000),
                 expiry_secs: Some(3600),
                 payment_hash: None,
                 receiver_identity_public_key: None,
+                preimage: None,
             },
         })
         .await?;

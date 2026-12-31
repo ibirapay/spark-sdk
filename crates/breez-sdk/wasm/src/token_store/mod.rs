@@ -1,12 +1,13 @@
-#[cfg(all(test, not(feature = "browser-tests")))]
+#[cfg(test)]
+#[cfg(not(feature = "browser-tests"))]
 mod tests;
 
 use macros::async_trait;
 use platform_utils::time::{Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use spark_wallet::{
-    GetTokenOutputsFilter, ReservationTarget, SelectionStrategy, TokenMetadata, TokenOutput,
-    TokenOutputServiceError, TokenOutputStore, TokenOutputWithPrevOut, TokenOutputs,
+    GetTokenOutputsFilter, ReservationTarget, SelectionStrategy, StoreInstant, TokenMetadata,
+    TokenOutput, TokenOutputServiceError, TokenOutputStore, TokenOutputWithPrevOut, TokenOutputs,
     TokenOutputsPerStatus, TokenOutputsReservation, TokenOutputsReservationId,
     TokenReservationPurpose,
 };
@@ -53,17 +54,17 @@ fn get_detailed_js_error(js_error: &JsValue) -> String {
         let error = js_sys::Error::from(js_error.clone());
         let message = error.message();
         let name = error.name();
-        return format!("JavaScript error: {} - {}", name, message);
+        return format!("JavaScript error: {name} - {message}");
     }
 
     if let Some(error_str) = js_error.as_string() {
-        return format!("JavaScript error: {}", error_str);
+        return format!("JavaScript error: {error_str}");
     }
 
     if let Ok(json_str) = js_sys::JSON::stringify(js_error)
         && let Some(json) = json_str.as_string()
     {
-        return format!("JavaScript error object: {}", json);
+        return format!("JavaScript error object: {json}");
     }
 
     "JavaScript token store operation failed (Unknown error type)".to_string()
@@ -86,6 +87,7 @@ struct WasmTokenMetadata {
     max_supply: String,
     is_freezable: bool,
     creation_entity_public_key: Option<String>,
+    extra_metadata: Option<Vec<u8>>,
 }
 
 impl From<&TokenMetadata> for WasmTokenMetadata {
@@ -99,6 +101,7 @@ impl From<&TokenMetadata> for WasmTokenMetadata {
             max_supply: m.max_supply.to_string(),
             is_freezable: m.is_freezable,
             creation_entity_public_key: m.creation_entity_public_key.map(|pk| pk.to_string()),
+            extra_metadata: m.extra_metadata.clone(),
         }
     }
 }
@@ -119,6 +122,7 @@ impl TryFrom<WasmTokenMetadata> for TokenMetadata {
                 .creation_entity_public_key
                 .map(|s| s.parse().map_err(map_parse_err))
                 .transpose()?,
+            extra_metadata: w.extra_metadata,
         })
     }
 }
@@ -326,17 +330,18 @@ enum WasmReservationTarget {
 
 #[async_trait]
 impl TokenOutputStore for WasmTokenStore {
-    #[allow(clippy::cast_possible_truncation)]
     async fn set_tokens_outputs(
         &self,
         token_outputs: &TokenOutputs,
-        refresh_started_at: SystemTime,
+        refresh_started_at: StoreInstant,
     ) -> Result<(), TokenOutputServiceError> {
         let wasm_outputs: WasmTokenOutputs = token_outputs.into();
         let js_value = serde_wasm_bindgen::to_value(&wasm_outputs)
             .map_err(|e| TokenOutputServiceError::Generic(e.to_string()))?;
         // Convert SystemTime to milliseconds since epoch for JS
+        #[allow(clippy::cast_precision_loss)]
         let refresh_started_at_ms = refresh_started_at
+            .to_system_time()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as f64;
@@ -467,7 +472,6 @@ impl TokenOutputStore for WasmTokenStore {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     async fn reserve_token_outputs(
         &self,
         targets: &[(String, ReservationTarget)],
@@ -482,9 +486,9 @@ impl TokenOutputStore for WasmTokenStore {
                     ReservationTarget::MinTotalValue(v) => WasmReservationTarget::MinTotalValue {
                         value: v.to_string(),
                     },
-                    ReservationTarget::MaxOutputCount(c) => {
-                        WasmReservationTarget::MaxOutputCount { value: *c as u32 }
-                    }
+                    ReservationTarget::MaxOutputCount(c) => WasmReservationTarget::MaxOutputCount {
+                        value: u32::try_from(*c).unwrap_or(u32::MAX),
+                    },
                 };
                 (token_id.clone(), wasm_target)
             })
@@ -546,9 +550,9 @@ impl TokenOutputStore for WasmTokenStore {
                     ReservationTarget::MinTotalValue(v) => WasmReservationTarget::MinTotalValue {
                         value: v.to_string(),
                     },
-                    ReservationTarget::MaxOutputCount(c) => {
-                        WasmReservationTarget::MaxOutputCount { value: *c as u32 }
-                    }
+                    ReservationTarget::MaxOutputCount(c) => WasmReservationTarget::MaxOutputCount {
+                        value: u32::try_from(*c).unwrap_or(u32::MAX),
+                    },
                 };
                 (token_id.clone(), wasm_target)
             })
@@ -647,7 +651,7 @@ impl TokenOutputStore for WasmTokenStore {
         Ok(())
     }
 
-    async fn now(&self) -> Result<SystemTime, TokenOutputServiceError> {
+    async fn read_clock(&self) -> Result<SystemTime, TokenOutputServiceError> {
         let promise = self.token_store.now().map_err(js_error_to_token_error)?;
         let result = JsFuture::from(promise)
             .await
@@ -655,8 +659,11 @@ impl TokenOutputStore for WasmTokenStore {
         let ms = result.as_f64().ok_or_else(|| {
             TokenOutputServiceError::Generic("now() did not return a number".to_string())
         })?;
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         let duration = std::time::Duration::from_millis(ms as u64);
-        Ok(SystemTime::UNIX_EPOCH + duration)
+        SystemTime::UNIX_EPOCH
+            .checked_add(duration)
+            .ok_or_else(|| TokenOutputServiceError::Generic("now() is out of range".to_string()))
     }
 }
 

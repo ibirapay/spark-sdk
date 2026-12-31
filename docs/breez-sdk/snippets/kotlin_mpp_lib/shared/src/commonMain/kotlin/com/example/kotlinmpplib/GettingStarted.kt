@@ -176,7 +176,7 @@ class GettingStarted {
 
             // Log.v("Breez", "Last updated: ${sparkStatus.lastUpdated}")
         } catch (e: Exception) {
-            // handle error
+            // Log.v("Breez", "Could not check the Spark status: ${e.message}")
         }
     }
     // ANCHOR_END: spark-status
@@ -185,6 +185,8 @@ class GettingStarted {
     suspend fun disconnect(sdk: BreezSdk)  {
         try {
             sdk.disconnect()
+            // Frees the SDK's native memory now instead of when it is garbage collected.
+            sdk.close()
         } catch (e: Exception) {
             // handle error
         }

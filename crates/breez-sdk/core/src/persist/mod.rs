@@ -22,6 +22,7 @@ compile_error!(
 
 use std::{collections::HashMap, sync::Arc};
 
+use bitcoin::hashes::sha256;
 use macros::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -37,13 +38,18 @@ use crate::{
 
 const ACCOUNT_INFO_KEY: &str = "account_info";
 const LAST_SYNC_TIME_KEY: &str = "last_sync_time";
+const LAST_SYNCED_AT_KEY: &str = "last_synced_at";
 pub(crate) const LIGHTNING_ADDRESS_KEY: &str = "lightning_address";
 const LNURL_METADATA_UPDATED_AFTER_KEY: &str = "lnurl_metadata_updated_after";
 const SYNC_OFFSET_KEY: &str = "sync_offset";
 const TX_CACHE_KEY: &str = "tx_cache";
 // Note: the key "static_deposit_address" may still exist in storage from older versions.
-const TOKEN_METADATA_KEY_PREFIX: &str = "token_metadata_";
+// Versioned: entries under the unversioned "token_metadata_" prefix lack `extra_metadata`.
+const TOKEN_METADATA_KEY_PREFIX: &str = "token_metadata_v2_";
 const PAYMENT_METADATA_KEY_PREFIX: &str = "payment_metadata";
+const CONVERSION_DELIVERY_INVOICE_KEY_PREFIX: &str = "conversion_delivery_invoice";
+const CONVERSION_DELIVERY_METADATA_KEY_PREFIX: &str = "conversion_delivery_metadata";
+const CONVERSIONS_IN_FLIGHT_KEY: &str = "conversions_in_flight";
 const PUBLISHED_PACKAGE_KEY_PREFIX: &str = "published_package_";
 const SPARK_PRIVATE_MODE_INITIALIZED_KEY: &str = "spark_private_mode_initialized";
 const FLASHNET_REWARDS_DELEGATION_KEY: &str = "flashnet_rewards_delegation";
@@ -52,6 +58,9 @@ const PENDING_CONVERSIONS_KEY: &str = "pending_conversions";
 const PENDING_LIGHTNING_SENDS_KEY: &str = "pending_lightning_sends";
 const CONVERSION_BACKOFF_KEY: &str = "conversion_backoff";
 const RECOVERABLE_FUNDS_KEY: &str = "recoverable_funds";
+/// The longest key every storage accepts: `MySQL` keeps it in a `VARCHAR(255)`.
+const MAX_SETTINGS_KEY_LEN: usize = 255;
+const HODL_INVOICE_AMOUNT_KEY_PREFIX: &str = "hodl_invoice_amount";
 
 /// Wrapper stored in the cache that carries context about whether the value
 /// was written as part of a recovery or a client-initiated change.
@@ -198,6 +207,7 @@ pub struct SetLnurlMetadataItem {
     pub sender_comment: Option<String>,
     pub nostr_zap_request: Option<String>,
     pub nostr_zap_receipt: Option<String>,
+    pub lightning_address: Option<String>,
 }
 
 impl From<lnurl_models::ListMetadataMetadata> for SetLnurlMetadataItem {
@@ -207,6 +217,7 @@ impl From<lnurl_models::ListMetadataMetadata> for SetLnurlMetadataItem {
             sender_comment: value.sender_comment,
             nostr_zap_request: value.nostr_zap_request,
             nostr_zap_receipt: value.nostr_zap_receipt,
+            lightning_address: value.lightning_address,
         }
     }
 }
@@ -254,10 +265,39 @@ pub enum ConversionFilter {
     AmmRefundNeeded,
     /// Orchestra orders that have not yet reached a terminal state.
     OrchestraPending,
-    /// Boltz reverse swaps that have not yet reached a terminal state. Lives on
-    /// the Lightning leg (the hold-invoice pay), so it is selected via the
-    /// [`StoragePaymentDetailsFilter::Lightning`] filter.
-    BoltzPending,
+    /// AMM conversion legs that have not settled: `Pending` or
+    /// `RefundNeeded`. Unlike the other filters it also lists nested
+    /// payments, since a conversion's legs usually sit under the payment
+    /// they serve.
+    AmmUnsettled,
+}
+
+#[cfg(any(
+    feature = "sqlite",
+    feature = "postgres",
+    feature = "mysql",
+    feature = "db-storage-api"
+))]
+impl StorageListPaymentsRequest {
+    /// Whether nested payments are listed too, which only the
+    /// [`ConversionFilter::AmmUnsettled`] filter asks for.
+    pub(crate) fn includes_nested(&self) -> bool {
+        self.payment_details_filter.iter().flatten().any(|filter| {
+            matches!(
+                filter,
+                StoragePaymentDetailsFilter::Spark {
+                    conversion_filter: Some(ConversionFilter::AmmUnsettled),
+                    ..
+                } | StoragePaymentDetailsFilter::Token {
+                    conversion_filter: Some(ConversionFilter::AmmUnsettled),
+                    ..
+                } | StoragePaymentDetailsFilter::Lightning {
+                    conversion_filter: Some(ConversionFilter::AmmUnsettled),
+                    ..
+                }
+            )
+        })
+    }
 }
 
 /// Storage-internal variant of [`PaymentDetailsFilter`].
@@ -351,6 +391,10 @@ pub struct StorageListPaymentsRequest {
     pub asset_filter: Option<AssetFilter>,
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
     pub payment_details_filter: Option<Vec<StoragePaymentDetailsFilter>>,
+    /// Only payments whose own conversion status, the one stored with their
+    /// metadata, is one of these. Unset, the status is not filtered on.
+    #[cfg_attr(feature = "uniffi", uniffi(default=None))]
+    pub conversion_status_filter: Option<Vec<ConversionStatus>>,
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
     pub from_timestamp: Option<u64>,
     #[cfg_attr(feature = "uniffi", uniffi(default=None))]
@@ -372,6 +416,7 @@ impl From<ListPaymentsRequest> for StorageListPaymentsRequest {
             payment_details_filter: request
                 .payment_details_filter
                 .map(|filters| filters.into_iter().map(Into::into).collect()),
+            conversion_status_filter: None,
             from_timestamp: request.from_timestamp,
             to_timestamp: request.to_timestamp,
             offset: request.offset,
@@ -421,6 +466,28 @@ pub struct PaymentMetadata {
     pub conversion_info: Option<ConversionInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversion_status: Option<ConversionStatus>,
+}
+
+/// What to do with an incoming payment, given the status already stored.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaymentUpdate {
+    /// Leave the stored row: a final status is never replaced by another.
+    Skip,
+    /// Write the payment. `emit` is whether it is new or its status changed.
+    Write { emit: bool },
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub(crate) fn payment_update(
+    stored: Option<PaymentStatus>,
+    incoming: PaymentStatus,
+) -> PaymentUpdate {
+    match stored {
+        Some(stored) if stored == incoming => PaymentUpdate::Write { emit: false },
+        Some(stored) if stored.is_final() => PaymentUpdate::Skip,
+        None | Some(_) => PaymentUpdate::Write { emit: true },
+    }
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
@@ -495,6 +562,15 @@ pub trait Storage: Send + Sync {
     async fn get_cached_item(&self, key: String) -> Result<Option<String>, StorageError>;
     async fn set_cached_item(&self, key: String, value: String) -> Result<(), StorageError>;
     /// Lists payments with optional filters and pagination
+    ///
+    /// Leaves out payments nested under another (with a parent payment id),
+    /// unless a payment details filter asks for
+    /// [`ConversionFilter::AmmUnsettled`]: then nested payments are listed too.
+    ///
+    /// Payments are ordered by timestamp, then by id in the same direction, so a
+    /// page boundary never splits payments that share a timestamp differently.
+    /// `offset` and `limit` count only the payments this call lists, as SQL
+    /// applies `OFFSET` after `WHERE`.
     ///
     /// # Arguments
     ///
@@ -727,6 +803,35 @@ pub(crate) struct ObjectCacheRepository {
     storage: Arc<dyn Storage>,
 }
 
+fn hodl_invoice_amount_key(payment_hash: &sha256::Hash) -> String {
+    format!("{HODL_INVOICE_AMOUNT_KEY_PREFIX}-{payment_hash}")
+}
+
+fn conversion_delivery_metadata_key(invoice: &str) -> String {
+    use bitcoin::hashes::Hash;
+    format!(
+        "{CONVERSION_DELIVERY_METADATA_KEY_PREFIX}-{}",
+        sha256::Hash::hash(invoice.as_bytes())
+    )
+}
+
+/// The key a payment's pending metadata is cached under, and an older key it
+/// may still be under. A BOLT11 invoice can make the key longer than a `MySQL`
+/// settings key allows, so a long identifier goes in as its SHA-256. The other
+/// storages can hold a record an older SDK saved under the whole identifier.
+fn payment_metadata_keys(identifier: &str) -> (String, Option<String>) {
+    use bitcoin::hashes::{Hash, sha256};
+    let key = format!("{PAYMENT_METADATA_KEY_PREFIX}-{identifier}");
+    if key.len() <= MAX_SETTINGS_KEY_LEN {
+        return (key, None);
+    }
+    let hashed_key = format!(
+        "{PAYMENT_METADATA_KEY_PREFIX}-{}",
+        sha256::Hash::hash(identifier.as_bytes())
+    );
+    (hashed_key, Some(key))
+}
+
 impl ObjectCacheRepository {
     pub(crate) fn new(storage: Arc<dyn Storage>) -> Self {
         ObjectCacheRepository { storage }
@@ -815,6 +920,43 @@ impl ObjectCacheRepository {
             Some(value) => Ok(Some(serde_json::from_str(&value)?)),
             None => Ok(None),
         }
+    }
+
+    /// Keeps the highest amount saved for a payment hash, because an earlier
+    /// invoice for that hash may still be payable.
+    pub(crate) async fn save_hodl_invoice_amount(
+        &self,
+        payment_hash: &sha256::Hash,
+        amount_sats: u64,
+    ) -> Result<(), StorageError> {
+        let kept = self.fetch_hodl_invoice_amount(payment_hash).await?;
+        let highest = kept.map_or(amount_sats, |kept| kept.max(amount_sats));
+        self.storage
+            .set_cached_item(hodl_invoice_amount_key(payment_hash), highest.to_string())
+            .await
+    }
+
+    pub(crate) async fn fetch_hodl_invoice_amount(
+        &self,
+        payment_hash: &sha256::Hash,
+    ) -> Result<Option<u64>, StorageError> {
+        let value = self
+            .storage
+            .get_cached_item(hodl_invoice_amount_key(payment_hash))
+            .await?;
+        match value {
+            Some(value) => Ok(Some(serde_json::from_str(&value)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn delete_hodl_invoice_amount(
+        &self,
+        payment_hash: &sha256::Hash,
+    ) -> Result<(), StorageError> {
+        self.storage
+            .delete_cached_item(hodl_invoice_amount_key(payment_hash))
+            .await
     }
 
     pub(crate) async fn save_tx(&self, txid: &str, value: &CachedTx) -> Result<(), StorageError> {
@@ -932,11 +1074,9 @@ impl ObjectCacheRepository {
         identifier: &str,
         value: &PaymentMetadata,
     ) -> Result<(), StorageError> {
+        let (key, _) = payment_metadata_keys(identifier);
         self.storage
-            .set_cached_item(
-                format!("{PAYMENT_METADATA_KEY_PREFIX}-{identifier}"),
-                serde_json::to_string(value)?,
-            )
+            .set_cached_item(key, serde_json::to_string(value)?)
             .await?;
         Ok(())
     }
@@ -945,10 +1085,13 @@ impl ObjectCacheRepository {
         &self,
         identifier: &str,
     ) -> Result<Option<PaymentMetadata>, StorageError> {
-        let value = self
-            .storage
-            .get_cached_item(format!("{PAYMENT_METADATA_KEY_PREFIX}-{identifier}"))
-            .await?;
+        let (key, older_key) = payment_metadata_keys(identifier);
+        let mut value = self.storage.get_cached_item(key).await?;
+        if value.is_none()
+            && let Some(older_key) = older_key
+        {
+            value = self.storage.get_cached_item(older_key).await?;
+        }
         match value {
             Some(value) => Ok(Some(serde_json::from_str(&value)?)),
             None => Ok(None),
@@ -959,10 +1102,102 @@ impl ObjectCacheRepository {
         &self,
         identifier: &str,
     ) -> Result<(), StorageError> {
-        self.storage
-            .delete_cached_item(format!("{PAYMENT_METADATA_KEY_PREFIX}-{identifier}"))
-            .await?;
+        let (key, older_key) = payment_metadata_keys(identifier);
+        self.storage.delete_cached_item(key).await?;
+        if let Some(older_key) = older_key {
+            self.storage.delete_cached_item(older_key).await?;
+        }
         Ok(())
+    }
+
+    /// The pending record of a conversion delivery, cached under the Spark
+    /// invoice it pays. Keyed by the invoice's SHA-256, since a token invoice
+    /// is longer than a `MySQL` settings key allows.
+    pub(crate) async fn save_conversion_delivery_metadata(
+        &self,
+        invoice: &str,
+        value: &PaymentMetadata,
+    ) -> Result<(), StorageError> {
+        self.storage
+            .set_cached_item(
+                conversion_delivery_metadata_key(invoice),
+                serde_json::to_string(value)?,
+            )
+            .await
+    }
+
+    pub(crate) async fn fetch_conversion_delivery_metadata(
+        &self,
+        invoice: &str,
+    ) -> Result<Option<PaymentMetadata>, StorageError> {
+        let value = self
+            .storage
+            .get_cached_item(conversion_delivery_metadata_key(invoice))
+            .await?;
+        match value {
+            Some(value) => Ok(Some(serde_json::from_str(&value)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn delete_conversion_delivery_metadata(
+        &self,
+        invoice: &str,
+    ) -> Result<(), StorageError> {
+        self.storage
+            .delete_cached_item(conversion_delivery_metadata_key(invoice))
+            .await
+    }
+
+    /// The Spark invoice a conversion quote delivers to, kept until the
+    /// delivery's record is final.
+    pub(crate) async fn save_conversion_delivery_invoice(
+        &self,
+        quote_id: &str,
+        invoice: &str,
+    ) -> Result<(), StorageError> {
+        self.storage
+            .set_cached_item(
+                format!("{CONVERSION_DELIVERY_INVOICE_KEY_PREFIX}-{quote_id}"),
+                invoice.to_string(),
+            )
+            .await
+    }
+
+    pub(crate) async fn fetch_conversion_delivery_invoice(
+        &self,
+        quote_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        self.storage
+            .get_cached_item(format!(
+                "{CONVERSION_DELIVERY_INVOICE_KEY_PREFIX}-{quote_id}"
+            ))
+            .await
+    }
+
+    pub(crate) async fn delete_conversion_delivery_invoice(
+        &self,
+        quote_id: &str,
+    ) -> Result<(), StorageError> {
+        self.storage
+            .delete_cached_item(format!(
+                "{CONVERSION_DELIVERY_INVOICE_KEY_PREFIX}-{quote_id}"
+            ))
+            .await
+    }
+
+    /// The conversions this device placed whose orders have not settled, as
+    /// the converter's JSON.
+    pub(crate) async fn save_conversions_in_flight(&self, json: &str) -> Result<(), StorageError> {
+        self.storage
+            .set_cached_item(CONVERSIONS_IN_FLIGHT_KEY.to_string(), json.to_string())
+            .await
+    }
+
+    pub(crate) async fn fetch_conversions_in_flight(&self) -> Result<Option<String>, StorageError> {
+        self.storage
+            .get_cached_item(CONVERSIONS_IN_FLIGHT_KEY.to_string())
+            .await
     }
 
     pub(crate) async fn save_spark_private_mode_initialized(&self) -> Result<(), StorageError> {
@@ -1177,6 +1412,25 @@ impl ObjectCacheRepository {
             .set_cached_item(LAST_SYNC_TIME_KEY.to_string(), time.to_string())
             .await
     }
+
+    pub(crate) async fn get_last_synced_at(&self) -> Result<Option<u64>, StorageError> {
+        let value = self
+            .storage
+            .get_cached_item(LAST_SYNCED_AT_KEY.to_string())
+            .await?;
+        match value {
+            Some(v) => Ok(Some(v.parse().map_err(|_| {
+                StorageError::Serialization("invalid last_synced_at".to_string())
+            })?)),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn set_last_synced_at(&self, time: u64) -> Result<(), StorageError> {
+        self.storage
+            .set_cached_item(LAST_SYNCED_AT_KEY.to_string(), time.to_string())
+            .await
+    }
 }
 
 /// Outcome of the Flashnet rewards delegation.
@@ -1207,4 +1461,12 @@ pub(crate) struct CachedTx {
 }
 
 #[cfg(feature = "test-utils")]
+#[allow(
+    clippy::expect_used,
+    clippy::get_unwrap,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "the shared storage test suite: a panic is a failed test"
+)]
 pub mod tests;

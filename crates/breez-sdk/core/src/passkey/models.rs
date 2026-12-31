@@ -40,15 +40,33 @@ pub struct WalletSetup {
     /// Credential that derived this wallet. Absent when the provider
     /// does not surface it.
     pub credential_id: Option<Vec<u8>>,
+    /// `WebAuthn` user handle of that credential. Absent when the
+    /// provider does not surface it.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub user_id: Option<Vec<u8>>,
 }
 
 /// Derived seeds plus the credential observed in the same assertion.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct DeriveSeedsOutput {
     pub seeds: Vec<Vec<u8>>,
     /// Absent when the provider does not surface it.
     pub credential_id: Option<Vec<u8>>,
+    /// `WebAuthn` user handle of the asserted credential. Absent when
+    /// the provider does not surface it.
+    #[cfg_attr(feature = "uniffi", uniffi(default = None))]
+    pub user_id: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for DeriveSeedsOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeriveSeedsOutput")
+            .field("seeds", &"<redacted>")
+            .field("credential_id", &self.credential_id)
+            .field("user_id", &self.user_id)
+            .finish()
+    }
 }
 
 /// A newly created credential, plus the PRF outputs when the platform
@@ -59,7 +77,7 @@ pub struct DeriveSeedsOutput {
 /// but is not yet resolvable. Absent means the platform returned no PRF
 /// results at create (or dropped one of a pair), so the caller derives
 /// through [`super::PrfProvider::derive_seeds`] as before.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct CreatePasskeyOutput {
     pub credential: PasskeyCredential,
@@ -67,9 +85,19 @@ pub struct CreatePasskeyOutput {
     pub seeds: Option<Vec<Vec<u8>>>,
 }
 
+impl std::fmt::Debug for CreatePasskeyOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatePasskeyOutput")
+            .field("credential", &self.credential)
+            .field("seeds", &self.seeds.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// A passkey credential from a register or sign-in ceremony.
-/// `credential_id` is always set; the attestation fields are
-/// populated on registration and absent on sign-in (an assertion
+/// `credential_id` is always set. `user_id` is set on registration, and
+/// on sign-in when the provider surfaces it. The attestation fields
+/// are populated on registration and absent on sign-in (an assertion
 /// carries no attestation). Persist `credential_id` to drive
 /// `exclude_credentials` / `allow_credentials` on later calls.
 #[derive(Debug, Clone)]
@@ -77,8 +105,8 @@ pub struct CreatePasskeyOutput {
 pub struct PasskeyCredential {
     /// The credential used on sign-in or created on registration.
     pub credential_id: Vec<u8>,
-    /// `WebAuthn` user handle, provider-minted at registration.
-    /// Absent on sign-in.
+    /// `WebAuthn` user handle, provider-minted at registration. Absent
+    /// on sign-in when the provider does not surface it.
     pub user_id: Option<Vec<u8>>,
     /// Authenticator AAGUID. A display hint only: the attestation is
     /// unverified. Absent on sign-in.
@@ -89,12 +117,12 @@ pub struct PasskeyCredential {
 }
 
 impl PasskeyCredential {
-    /// Build from a bare credential ID observed during a sign-in
-    /// assertion, where no attestation is available.
-    pub(crate) fn from_credential_id(credential_id: Vec<u8>) -> Self {
+    /// Build from the credential ID and user handle observed during a
+    /// sign-in assertion, where no attestation is available.
+    pub(crate) fn from_assertion(credential_id: Vec<u8>, user_id: Option<Vec<u8>>) -> Self {
         Self {
             credential_id,
-            user_id: None,
+            user_id,
             aaguid: None,
             backup_eligible: None,
         }
@@ -172,3 +200,6 @@ impl PasskeyConfig {
             .map_err(|e| super::PasskeyError::InvalidConfig(e.to_string()))
     }
 }
+
+#[cfg(test)]
+mod tests;

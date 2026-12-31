@@ -4,10 +4,10 @@ Future<List<CrossChainRoutePair>> getCrossChainRoutes(BreezSdk sdk) async {
   // ANCHOR: cross-chain-get-routes
   String input = "<recipient address>";
   InputType parsed = await sdk.parse(input: input);
-  if (parsed is! InputType_CrossChainAddress) {
+  if (parsed is! CrossChainAddressInputType) {
     throw Exception("Not a cross-chain address");
   }
-  CrossChainAddressDetails addressDetails = parsed.field0;
+  CrossChainAddressDetails addressDetails = parsed.v0;
 
   List<CrossChainRoutePair> routes = await sdk.getCrossChainRoutes(
     filter: CrossChainRouteFilter.send(
@@ -59,7 +59,7 @@ Future<PrepareSendPaymentResponse> prepareSendPaymentCrossChain(
   final response = await sdk.prepareSendPayment(request: request);
 
   final paymentMethod = response.paymentMethod;
-  if (paymentMethod is SendPaymentMethod_CrossChainAddress) {
+  if (paymentMethod is CrossChainAddressSendPaymentMethod) {
     print("Amount in: ${paymentMethod.amountIn}");
     print("Estimated out: ${paymentMethod.estimatedOut}");
     print("Provider fee: ${paymentMethod.feeAmount}");
@@ -112,12 +112,13 @@ Future<ReceivePaymentResponse> receivePaymentCrossChain(
   // ANCHOR: cross-chain-receive
   // amount is in the route's source-asset base units (USD-stable parity:
   // 1_000_000 = $1 on 6-decimal routes). See the guide for feeMode,
-  // destination, and the slippage/overpay overrides.
+  // destination, the refund address, and the slippage/overpay overrides.
   final amount = BigInt.from(1000000);
   SparkAsset? optionalDestination;
   int? optionalMaxSlippageBps = 100;
   int? optionalTargetOverpayBps;
   CrossChainFeeMode? optionalFeeMode;
+  String? optionalRefundAddress;
 
   final request = ReceivePaymentRequest(
     paymentMethod: ReceivePaymentMethod.crossChain(
@@ -127,6 +128,7 @@ Future<ReceivePaymentResponse> receivePaymentCrossChain(
       feeMode: optionalFeeMode,
       maxSlippageBps: optionalMaxSlippageBps,
       targetOverpayBps: optionalTargetOverpayBps,
+      refundAddress: optionalRefundAddress,
     ),
   );
   final response = await sdk.receivePayment(request: request);

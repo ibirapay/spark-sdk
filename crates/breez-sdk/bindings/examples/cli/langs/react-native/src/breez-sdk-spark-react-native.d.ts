@@ -47,6 +47,9 @@ declare module '@breeztech/breez-sdk-spark-react-native' {
   export const MaxFee: any;
   export type MaxFee = any;
 
+  export const MaxOnchainFee: any;
+  export type MaxOnchainFee = any;
+
   export const Fee: any;
   export type Fee = any;
 
@@ -62,6 +65,9 @@ declare module '@breeztech/breez-sdk-spark-react-native' {
   export const MoonpayDelivery: any;
   export type MoonpayDelivery = any;
 
+  export const MtPelerinAmount: any;
+  export type MtPelerinAmount = any;
+
   export const WebhookEventType: any;
   export type WebhookEventType = any;
 
@@ -76,6 +82,9 @@ declare module '@breeztech/breez-sdk-spark-react-native' {
   export const defaultServerConfig: any;
   export const SdkEvent_Tags: any;
   export const InputType_Tags: any;
+  export const Bolt11InvoiceDescription: any;
+  export type Bolt11InvoiceDescription = any;
+
   export const ReceivePaymentMethod: any;
   export const SendPaymentMethod_Tags: any;
   export const SendPaymentOptions: any;
@@ -97,6 +106,8 @@ declare module '@breeztech/breez-sdk-spark-react-native' {
   export const singleKeyCpfpSigner: any;
   export const CpfpFundingKind: any;
   export type CpfpFundingKind = any;
+  export const CpfpFundingStrategy: any;
+  export type CpfpFundingStrategy = any;
   export const CpfpInput: any;
   export type CpfpInput = any;
   export const ExitLeafSelection: any;
@@ -131,6 +142,20 @@ declare module '@breeztech/breez-sdk-spark-react-native' {
   export const SkippedLeafReason_Tags: any;
   export type SkippedLeafReason = any;
 
+  // --- bridging ---
+  export type BridgingClientInterface = any;
+  export type BridgeRoutePair = any;
+  export type BridgeRoutePairSide = any;
+  export type CreateBridgeResponse = any;
+
+  export const BridgeAmountSide: any;
+  export type BridgeAmountSide = any;
+  export const BridgeStatus: any;
+  export type BridgeStatus = any;
+
+  export const defaultBridgingConfig: any;
+  export const newBridgingClient: any;
+
   // --- proxy ---
   export type ProxyConfig = any;
 
@@ -154,8 +179,15 @@ declare module '@breeztech/breez-sdk-spark-react-native' {
   export const DomainAssociation: any;
   export type DomainAssociation = any;
 
+  // --- token allowances ---
+  export const TokenAllowanceLimit: any;
+  export type TokenAllowanceLimit = any;
+  export const TokenAllowanceRole: any;
+  export type TokenAllowanceRole = any;
+
   // --- types only ---
   export type BatchRecipient = any;
+  export type PullReceiver = any;
   export type BreezSdkInterface = any;
   export type TokenIssuerInterface = any;
   export type SdkEvent = any;

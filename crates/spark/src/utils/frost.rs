@@ -6,7 +6,9 @@ use frost_secp256k1_tr::keys::{PublicKeyPackage, VerifyingShare};
 use frost_secp256k1_tr::round1::SigningCommitments;
 use frost_secp256k1_tr::{Identifier, SigningPackage, VerifyingKey};
 
-use crate::signer::{AggregateFrostRequest, FrostJob, FrostShareResult, SignerError, SparkSigner};
+use crate::signer::{
+    AggregateFrostRequest, FrostAdaptor, FrostJob, FrostShareResult, SignerError, SparkSigner,
+};
 use crate::tree::TreeNode;
 
 /// The user's own signing public key for an OWNED leaf, recovered from persisted
@@ -63,13 +65,14 @@ pub(crate) async fn sign_frost_batch<T>(
 ///
 /// Adds the user's commitment to the statechain commitments and splits the
 /// participants into two groups (statechain, user), optionally binding an
-/// adaptor public key for adaptor-signature flows (atomic swaps).
+/// adaptor for adaptor-signature flows (atomic swaps).
+#[expect(clippy::needless_pass_by_value)]
 pub(crate) fn frost_signing_package(
     user_identifier: Identifier,
     message: &[u8],
     statechain_commitments: BTreeMap<Identifier, SigningCommitments>,
     self_commitment: &SigningCommitments,
-    adaptor_public_key: Option<&PublicKey>,
+    adaptor: Option<FrostAdaptor>,
 ) -> Result<SigningPackage, SignerError> {
     // Clone statechain commitments to add our own commitment
     let mut signing_commitments = statechain_commitments.clone();
@@ -80,7 +83,7 @@ pub(crate) fn frost_signing_package(
     signing_participants_groups.push(
         statechain_commitments
             .keys()
-            .cloned()
+            .copied()
             .collect::<BTreeSet<_>>(),
     );
 
@@ -89,25 +92,30 @@ pub(crate) fn frost_signing_package(
     // Add a second participant group containing only the user
     signing_participants_groups.push(BTreeSet::from([user_identifier]));
 
-    // Convert the adaptor public key format if provided
-    let adaptor = match adaptor_public_key {
-        Some(pk) => {
-            let adaptor = VerifyingKey::deserialize(pk.serialize().as_slice()).map_err(|e| {
-                SignerError::SerializationError(format!(
-                    "Failed to deserialize adaptor public key: {e}"
-                ))
-            })?;
-            Some(adaptor)
-        }
-        None => None,
+    let Some(adaptor) = adaptor else {
+        return Ok(SigningPackage::new_with_adaptor(
+            signing_commitments,
+            Some(signing_participants_groups),
+            message,
+            None,
+        ));
     };
-
-    // Create a signing package containing commitments, participant groups, message and adaptor
-    Ok(SigningPackage::new_with_adaptor(
+    let adaptor_key = VerifyingKey::deserialize(adaptor.public_key.serialize().as_slice())
+        .map_err(|e| {
+            SignerError::SerializationError(format!(
+                "Failed to deserialize adaptor public key: {e}"
+            ))
+        })?;
+    let new_signing_package = if adaptor.v2 {
+        SigningPackage::new_with_adaptor_v2
+    } else {
+        SigningPackage::new_with_adaptor
+    };
+    Ok(new_signing_package(
         signing_commitments,
         Some(signing_participants_groups),
         message,
-        adaptor,
+        Some(adaptor_key),
     ))
 }
 
@@ -131,7 +139,7 @@ pub fn aggregate_frost(
         request.message,
         request.statechain_commitments,
         request.self_commitment,
-        request.adaptor_public_key,
+        request.adaptor,
     )?;
 
     // Combine all signature shares (statechain + user)
@@ -141,12 +149,12 @@ pub fn aggregate_frost(
     // Build a map of verifying shares for all participants
     let mut verifying_shares = BTreeMap::new();
     // Convert statechain public keys to verifying shares
-    for (id, pk) in request.statechain_public_keys.iter() {
+    for (id, pk) in &request.statechain_public_keys {
         let verifying_key =
             VerifyingShare::deserialize(pk.serialize().as_slice()).map_err(|e| {
                 SignerError::SerializationError(format!(
-                    "Failed to deserialize public key for participant {id:?}: {e} (culprit: {:?})",
-                    e.culprit()
+                    "Failed to deserialize public key for participant {id:?}: {e} (culprits: {:?})",
+                    e.culprits()
                 ))
             })?;
         verifying_shares.insert(*id, verifying_key);
@@ -157,8 +165,8 @@ pub fn aggregate_frost(
         user_identifier,
         VerifyingShare::deserialize(request.public_key.serialize().as_slice()).map_err(|e| {
             SignerError::SerializationError(format!(
-                "Failed to deserialize user public key: {e} (culprit: {:?})",
-                e.culprit()
+                "Failed to deserialize user public key: {e} (culprits: {:?})",
+                e.culprits()
             ))
         })?,
     );
@@ -166,13 +174,13 @@ pub fn aggregate_frost(
     let verifying_key = VerifyingKey::deserialize(request.verifying_key.serialize().as_slice())
         .map_err(|e| {
             SignerError::SerializationError(format!(
-                "Failed to deserialize group verifying key: {e} (culprit: {:?})",
-                e.culprit()
+                "Failed to deserialize group verifying key: {e} (culprits: {:?})",
+                e.culprits()
             ))
         })?;
 
     // Create a public key package with all verifying shares and the group's verifying key
-    let public_key_package = PublicKeyPackage::new(verifying_shares, verifying_key);
+    let public_key_package = PublicKeyPackage::new(verifying_shares, verifying_key, None);
 
     // For taproot signatures, we provide an empty merkle root
     let merkle_root = Vec::new();
@@ -186,53 +194,11 @@ pub fn aggregate_frost(
     )
     .map_err(|e| {
         SignerError::FrostError(format!(
-            "Failed to aggregate signatures: {e} (culprit: {:?})",
-            e.culprit()
+            "Failed to aggregate signatures: {e} (culprits: {:?})",
+            e.culprits()
         ))
     })
 }
 
 #[cfg(test)]
-mod tests {
-    use bitcoin::secp256k1::SecretKey;
-
-    use super::*;
-    use crate::tree::tests::create_test_tree_node;
-
-    /// `derive_leaf_signing_public_key` must recover the user's signing key from
-    /// the FROST relation `verifying_public_key = user_share + se_share`, i.e.
-    /// return `verifying_public_key - signing_keyshare.public_key`.
-    #[test]
-    fn derives_user_share_from_verifying_and_se_share() {
-        let secp = Secp256k1::new();
-
-        // se_share = a*G (operators' aggregate), user_share = b*G (what we derive).
-        let a = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let b = SecretKey::from_slice(&[0x22; 32]).unwrap();
-        let se_share = a.public_key(&secp);
-        let user_share = b.public_key(&secp);
-        let verifying = se_share.combine(&user_share).unwrap();
-
-        let mut node = create_test_tree_node("test_leaf", 1000);
-        node.signing_keyshare.public_key = se_share;
-        node.verifying_public_key = verifying;
-
-        let derived = derive_leaf_signing_public_key(&node, &secp).unwrap();
-        assert_eq!(derived, user_share);
-    }
-
-    /// `zip_checked` pairs shares with pending metadata one-to-one and rejects a
-    /// count mismatch rather than silently truncating: a plain `zip` would drop
-    /// the tail and misroute every share past the gap.
-    #[test]
-    fn zip_checked_pairs_equal_lengths_and_rejects_mismatch() {
-        // Equal lengths: (pending, share) pairs, order preserved.
-        let paired = zip_checked(vec!['a', 'b'], vec![1, 2]).unwrap();
-        assert_eq!(paired, vec![(1, 'a'), (2, 'b')]);
-
-        // Too few shares (a truncated signer response) errors.
-        assert!(zip_checked(vec!['a'], vec![1, 2]).is_err());
-        // Too many shares errors as well.
-        assert!(zip_checked(vec!['a', 'b', 'c'], vec![1, 2]).is_err());
-    }
-}
+mod tests;

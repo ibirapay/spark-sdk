@@ -1,18 +1,54 @@
 mod allowance;
 mod error;
+mod identifier;
+#[cfg(feature = "tokens")]
+pub mod operations;
+#[cfg(not(feature = "tokens"))]
+pub mod operations {
+    pub(crate) mod invoice {
+        use crate::{
+            address::{SparkAddress, TokensPayment, error::AddressError},
+            signer::SparkSigner,
+        };
+
+        fn tokens_disabled() -> AddressError {
+            AddressError::Other("Token invoices require the `tokens` feature".to_string())
+        }
+
+        pub(crate) fn hash(_: &SparkAddress, _: &TokensPayment) -> Result<Vec<u8>, AddressError> {
+            Err(tokens_disabled())
+        }
+
+        #[expect(clippy::unused_async)] // the same signature as with `tokens`
+        pub(crate) async fn encode(
+            _: &SparkAddress,
+            _: &TokensPayment,
+            _: &dyn SparkSigner,
+        ) -> Result<String, AddressError> {
+            Err(tokens_disabled())
+        }
+    }
+}
 mod service;
 mod store;
 mod token_service;
 
 #[cfg(any(test, feature = "test-utils"))]
-#[allow(clippy::indexing_slicing)] // Test suites: a panic there is a failed assertion.
+// Test suites: a panic or overflow there is a failed assertion.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects
+)]
 pub mod tests;
 
 use std::collections::HashSet;
 
 pub use allowance::{
     NewTokenAllowance, PreparedTokenPull, PullReceiver, TokenAllowance, TokenAllowanceFailure,
-    TokenAllowanceQuery, TokenAllowanceRole, TokenAllowanceService, TokenAllowanceStatus,
+    TokenAllowanceQuery, TokenAllowanceRole, TokenAllowanceStatus,
 };
 pub use error::TokenOutputServiceError;
 pub use service::SynchronousTokenOutputService;
@@ -23,6 +59,11 @@ use bitcoin::secp256k1::PublicKey;
 use platform_utils::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use tracing::error;
+
+use crate::utils::store_clock::StoreInstant;
+
+/// Largest `extra_metadata` the operators accept on a token create transaction.
+pub const MAX_TOKEN_EXTRA_METADATA_BYTES: usize = 1024;
 
 pub enum GetTokenOutputsFilter<'a> {
     Identifier(&'a str),
@@ -39,6 +80,7 @@ pub struct TokenMetadata {
     pub max_supply: u128,
     pub is_freezable: bool,
     pub creation_entity_public_key: Option<PublicKey>,
+    pub extra_metadata: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -116,7 +158,8 @@ impl TokenOutputsPerStatus {
     }
 
     pub fn balance(&self) -> u128 {
-        self.available_balance() + self.reserved_for_swap_balance()
+        self.available_balance()
+            .saturating_add(self.reserved_for_swap_balance())
     }
 }
 
@@ -251,7 +294,7 @@ pub trait TokenOutputStore: Send + Sync {
     async fn set_tokens_outputs(
         &self,
         token_outputs: &TokenOutputs,
-        refresh_started_at: SystemTime,
+        refresh_started_at: StoreInstant,
     ) -> Result<(), TokenOutputServiceError>;
 
     async fn list_tokens_outputs(
@@ -284,7 +327,8 @@ pub trait TokenOutputStore: Send + Sync {
     /// transaction coordinates) and inserts new outputs into the store.
     ///
     /// Removed outputs are marked as spent so that a concurrent refresh will
-    /// not re-add them.
+    /// not re-add them. The store does not insert an output that is reserved
+    /// or marked as spent.
     async fn update_token_outputs(
         &self,
         outputs_to_remove: &[(String, u32)],
@@ -332,12 +376,16 @@ pub trait TokenOutputStore: Send + Sync {
         id: &TokenOutputsReservationId,
     ) -> Result<(), TokenOutputServiceError>;
 
-    /// Returns the current time from the store's clock.
-    ///
-    /// For in-memory stores this returns `SystemTime::now()`. For database-backed
-    /// stores this queries the database server time, avoiding clock skew between
-    /// the application and database servers.
-    async fn now(&self) -> Result<SystemTime, TokenOutputServiceError>;
+    /// Reads the clock the store stamps its rows with: the local clock for an
+    /// in-memory store, the server's for a database store. Callers use
+    /// [`Self::now`].
+    async fn read_clock(&self) -> Result<SystemTime, TokenOutputServiceError>;
+
+    /// The current time on the store's clock, which [`Self::set_tokens_outputs`]
+    /// takes.
+    async fn now(&self) -> Result<StoreInstant, TokenOutputServiceError> {
+        Ok(StoreInstant::from_store_clock(self.read_clock().await?))
+    }
 }
 
 #[macros::async_trait]
@@ -357,11 +405,6 @@ pub trait TokenOutputService: Send + Sync {
         filter: GetTokenOutputsFilter<'_>,
     ) -> Result<TokenMetadata, TokenOutputServiceError>;
 
-    /// Atomically removes spent outputs (identified by their previous
-    /// transaction coordinates) and inserts new outputs into the store.
-    ///
-    /// Removed outputs are marked as spent so that a concurrent refresh will
-    /// not re-add them.
     async fn update_token_outputs(
         &self,
         outputs_to_remove: &[(String, u32)],

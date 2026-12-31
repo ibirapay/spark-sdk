@@ -1,7 +1,8 @@
-fn main() {
-    let target_family =
-        std::env::var("CARGO_CFG_TARGET_FAMILY").expect("CARGO_CFG_TARGET_FAMILY not set");
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set");
+use std::process::Command;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let target_family = std::env::var("CARGO_CFG_TARGET_FAMILY")?;
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS")?;
     let is_wasm = target_family == "wasm" && target_os == "unknown";
 
     tonic_build::configure()
@@ -19,10 +20,26 @@ fn main() {
                 "protos/ssp/ssp_authn.proto",
             ],
             &["protos"],
-        )
-        .unwrap();
+        )?;
 
     println!("cargo:rerun-if-changed=protos");
 
-    built::write_built_file().expect("Failed to acquire build-time information");
+    if let Some(version) = git_version() {
+        println!("cargo:rustc-env=SPARK_GIT_VERSION={version}");
+    }
+    Ok(())
+}
+
+fn git_version() -> Option<String> {
+    // Find the repository from this directory: git sets GIT_DIR for the hooks
+    // of a linked worktree, and that can be another repository, such as the
+    // repository of an app that depends on this crate.
+    let output = Command::new("git")
+        .args(["describe", "--tags", "--always", "--abbrev=7"])
+        .env_remove("GIT_DIR")
+        .output()
+        .ok()?;
+    let version = String::from_utf8(output.stdout).ok()?;
+    let version = version.trim();
+    (output.status.success() && !version.is_empty()).then(|| version.to_string())
 }

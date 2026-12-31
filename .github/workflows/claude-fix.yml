@@ -1,0 +1,427 @@
+name: Claude Fix
+
+# "@claude fix" fixes the review comments the PR author gave a thumbs-up.
+# "@claude fix all" also fixes every breez-review comment without a thumbs-down.
+# "@claude verify" checks the fixes and resolves the breez-review threads that hold.
+# Nothing here runs on pushes: only these comments, or a workflow that calls this one, start it.
+on:
+  issue_comment:
+    types: [created]
+  workflow_call:
+    inputs:
+      pr:
+        type: string
+        required: true
+      mode:
+        type: string
+        required: true
+      by:
+        type: string
+        required: true
+      # Each call in one run needs its own artifact names.
+      tag:
+        type: string
+        default: ''
+      # Callers leave it at true: no other trigger has it, so inputs.loop marks a called run.
+      loop:
+        type: boolean
+        default: true
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+      FIX_APP_PRIVATE_KEY:
+        required: false
+    outputs:
+      outcome:
+        value: ${{ jobs.publish.outputs.outcome }}
+      pushed:
+        value: ${{ jobs.publish.outputs.pushed }}
+      cost:
+        value: ${{ jobs.agent.outputs.cost }}
+
+jobs:
+  agent:
+    # Claude runs here with read-only permissions: the fixer builds the PR's code, so
+    # this job holds no token that can push or post. The publish job does that.
+    if: >-
+      inputs.loop ||
+      (github.event.issue.pull_request &&
+       (startsWith(github.event.comment.body, '@claude fix') ||
+        startsWith(github.event.comment.body, '@claude verify')) &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: claude-fix-${{ inputs.pr || github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    env:
+      PR: ${{ inputs.pr || github.event.issue.number }}
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      branch: ${{ steps.pr.outputs.branch }}
+      head: ${{ steps.pr.outputs.head }}
+      run: ${{ steps.collect.outputs.run }}
+      note: ${{ steps.collect.outputs.note }}
+      cost: ${{ steps.usage.outputs.cost }}
+    steps:
+      - name: Pick the mode
+        id: mode
+        env:
+          BODY: ${{ github.event.comment.body }}
+          LOOP: ${{ inputs.loop }}
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$LOOP" = "true" ]; then
+            case "$INPUT_MODE" in
+              fix) echo "mode=fix" >> "$GITHUB_OUTPUT"; echo "all=--all" >> "$GITHUB_OUTPUT" ;;
+              verify) echo "mode=verify" >> "$GITHUB_OUTPUT" ;;
+              *) echo "Unknown mode: $INPUT_MODE"; exit 1 ;;
+            esac
+          else
+            case "$BODY" in
+              "@claude fix all"*) echo "mode=fix" >> "$GITHUB_OUTPUT"; echo "all=--all" >> "$GITHUB_OUTPUT" ;;
+              "@claude fix"*) echo "mode=fix" >> "$GITHUB_OUTPUT" ;;
+              *) echo "mode=verify" >> "$GITHUB_OUTPUT" ;;
+            esac
+          fi
+
+      - name: Resolve the PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefName,headRefOid,isCrossRepository,state \
+            --jq '"branch=\(.headRefName)\nhead=\(.headRefOid)\nfork=\(.isCrossRepository)\nstate=\(.state)"' >> "$GITHUB_OUTPUT"
+
+      - name: Refuse fork and closed PRs
+        if: steps.pr.outputs.fork == 'true' || steps.pr.outputs.state != 'OPEN'
+        run: |
+          echo "Claude Fix runs only on open PRs from branches in this repo." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Checkout the PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare the checkout
+        run: |
+          # The PR must not change the script that picks its comments.
+          git fetch --no-tags origin main
+          mkdir -p "$RUNNER_TEMP/rules"
+          git show origin/main:.github/scripts/review_threads.py > "$RUNNER_TEMP/rules/review_threads.py"
+          printf '%s\n' fix-targets.json fix-results.json verify-targets.json verify-results.json >> .git/info/exclude
+          git config user.name "breez-fix"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Check the protected files
+        # Against main and the head checked out here: a stacked PR's base branch can change
+        # these files too, and the branch can move after the loop's start checked it.
+        if: inputs.loop
+        run: |
+          set -o pipefail
+          git show origin/main:.github/scripts/check_fixes.py > "$RUNNER_TEMP/rules/check_fixes.py"
+          base=$(git merge-base origin/main HEAD)
+          # -z: git quotes an unusual name, and a quoted name matches no protected path.
+          rows=$(git diff --no-renames --name-only -z "$base" HEAD \
+            | python3 -I -c 'import json, sys; print(*(json.dumps([n, None]) for n in sys.stdin.read().split("\0") if n), sep="\n")')
+          total=$(printf '%s' "$rows" | awk 'END { print NR }')
+          list=$(printf '%s\n' "$rows" | python3 -I "$RUNNER_TEMP/rules/check_fixes.py" protected --total "$total")
+          if [ "$list" != "[]" ]; then
+            echo "The loop does not fix a PR that changes review, CI or build files compared with main: $list" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Collect the comments
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ steps.mode.outputs.mode }}
+          ALL: ${{ steps.mode.outputs.all }}
+          BY: ${{ inputs.by || github.event.comment.user.login }}
+        run: |
+          python3 -I "$RUNNER_TEMP/rules/review_threads.py" collect --repo "$GITHUB_REPOSITORY" --pr "$PR" \
+            --mode "$MODE" ${ALL:+"$ALL"} --by "$BY" \
+            --head "${{ steps.pr.outputs.head }}" \
+            --version "$(git rev-parse --short=9 "origin/main:.claude/skills/breez-$MODE/SKILL.md")" --out "$MODE-targets.json"
+          python3 -I - "$MODE-targets.json" >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, os, sys
+          sys.path.insert(0, os.path.join(os.environ["RUNNER_TEMP"], "rules"))
+          from review_threads import summary_note
+          d = json.load(open(sys.argv[1]))
+          if not d["targets"] and d["mode"] == "fix":
+              note = "Nothing to fix: no open review comment has a thumbs-up from the PR author or from you."
+          elif not d["targets"]:
+              note = "Nothing to verify: no open thread has a fix reply waiting."
+          else:
+              note = ""
+          if note and d.get("summary_only"):
+              note += " " + summary_note(d["summary_only"])
+          print(f"run={'false' if note else 'true'}")
+          print(f"note={note}")
+          EOF
+
+      - name: Install build tools
+        if: steps.collect.outputs.run == 'true' && steps.mode.outputs.mode == 'fix'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q protobuf-compiler libudev-dev
+
+      - name: Fetch dependency sources
+        # The verifier follows a fix's effects into the dependencies, so it needs them too.
+        if: steps.collect.outputs.run == 'true'
+        run: cargo fetch --locked || true
+
+      - name: Run Claude
+        id: claude
+        if: steps.collect.outputs.run == 'true'
+        # A commit on the action's main branch: its last release, v1.0.298, installs a
+        # Claude Code that does not know Opus 5.6 and caps its responses at 32K tokens
+        # instead of 128K. Go back to @v1 once a release installs 2.1.354 or later.
+        uses: anthropics/claude-code-action@d5bb3f4e60fb9de377ffdd760488cd5aaa44232a
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Without this the action gets a token of the Claude app that can write to the
+          # repo, whatever this job's permissions are, and gives it to the session.
+          github_token: ${{ github.token }}
+          prompt: |
+            Run the `breez-${{ steps.mode.outputs.mode }}` skill in CI mode: read
+            .claude/skills/breez-${{ steps.mode.outputs.mode }}/SKILL.md and follow it with
+            targets=${{ steps.mode.outputs.mode }}-targets.json.
+            This is a non-interactive run: it ends when you end your turn. Run any subagent
+            in the foreground and do not end your turn until the results file is written.
+          claude_args: >-
+            --model claude-opus-5-6
+            --allowedTools "${{ steps.mode.outputs.mode == 'fix' && env.FIX_TOOLS || env.VERIFY_TOOLS }}"
+        env:
+          CLAUDE_CODE_EFFORT_LEVEL: xhigh
+          FIX_TOOLS: Agent,Read,Grep,Glob,Edit,Write,Bash(cargo check:*),Bash(cargo test:*),Bash(cargo clippy:*),Bash(cargo fmt:*),Bash(make fmt-check),Bash(make cargo-clippy-check),Bash(make cargo-test),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git add:*),Bash(git commit:*),Bash(git checkout --:*)
+          VERIFY_TOOLS: Agent,Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)
+
+      - name: Bundle the commits
+        if: always() && steps.collect.outputs.run == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp ./*-targets.json ./*-results.json "$RUNNER_TEMP/out/" 2>/dev/null || true
+          if [ "$(git rev-list --count "${{ steps.pr.outputs.head }}..HEAD")" -gt 0 ]; then
+            git bundle create "$RUNNER_TEMP/out/fix.bundle" "${{ steps.pr.outputs.head }}..HEAD"
+          fi
+
+      - name: Keep the numbers of the run
+        # Only those: the log itself holds everything that was read.
+        id: usage
+        if: always() && steps.collect.outputs.run == 'true'
+        env:
+          LOG: ${{ steps.claude.outputs.execution_file || format('{0}/claude-execution-output.json', runner.temp) }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          python3 -I "$RUNNER_TEMP/rules/review_threads.py" usage --log "$LOG" --out "$RUNNER_TEMP/out/usage.json" >> "$GITHUB_OUTPUT" || true
+          if grep -sqE 'sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}' "$RUNNER_TEMP/out/usage.json"; then
+            rm "$RUNNER_TEMP/out/usage.json"
+          fi
+
+      - name: Keep the results
+        if: always() && steps.collect.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-fix${{ inputs.tag }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  check:
+    # Decides whether the fixes hold, with no model involved. It runs on a fresh
+    # machine because the agent job runs the PR's code, which could tamper with it.
+    needs: agent
+    if: needs.agent.outputs.run == 'true' && needs.agent.outputs.mode == 'fix'
+    runs-on: ubuntu-latest
+    # A failing check runs a second time on the PR head.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [lint, test]
+    permissions:
+      contents: read
+    env:
+      HEAD_SHA: ${{ needs.agent.outputs.head }}
+      JOB: ${{ matrix.job }}
+      # A build with debug info and incremental files does not fit on the runner.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.agent.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: claude-fix${{ inputs.tag }}
+          path: ${{ runner.temp }}/in
+
+      - name: Check the fixes
+        run: |
+          if [ ! -f "$RUNNER_TEMP/in/fix.bundle" ]; then exit 0; fi
+          sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler libudev-dev
+          git fetch -q --no-tags origin main
+          git show origin/main:.github/scripts/check_fixes.py > "$RUNNER_TEMP/check_fixes.py"
+          git fetch -q "$RUNNER_TEMP/in/fix.bundle" HEAD
+          python3 -I "$RUNNER_TEMP/check_fixes.py" run --job "$JOB" --base "$HEAD_SHA" \
+            --tip "$(git rev-parse FETCH_HEAD)" --out "$RUNNER_TEMP/$JOB.json"
+          df -h . | tail -1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-fix-check-${{ matrix.job }}${{ inputs.tag }}
+          path: ${{ runner.temp }}/${{ matrix.job }}.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  publish:
+    needs: [agent, check]
+    if: always() && needs.agent.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      PR: ${{ inputs.pr || github.event.issue.number }}
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ needs.agent.outputs.mode }}
+      LOOP: ${{ inputs.loop }}
+    outputs:
+      outcome: ${{ steps.outcome.outputs.outcome }}
+      pushed: ${{ steps.push.outputs.pushed == 'yes' }}
+    steps:
+      - name: Report a failed run
+        # A check job that broke is not a passed check, so nothing is pushed.
+        if: needs.agent.result != 'success' || (needs.check.result != 'success' && needs.check.result != 'skipped')
+        run: |
+          if [ "$LOOP" != "true" ]; then
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+              --body "Claude Fix failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          fi
+          exit 1
+
+      - name: Report that there was nothing to do
+        if: needs.agent.outputs.run != 'true' && !inputs.loop
+        env:
+          NOTE: ${{ needs.agent.outputs.note }}
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "$NOTE"
+
+      - name: Get a token whose pushes start CI
+        # Pushes made with the default token start no workflows, so the fix commits
+        # would get no CI. A GitHub App token avoids that.
+        id: app
+        if: needs.agent.outputs.run == 'true' && vars.FIX_APP_ID != ''
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.FIX_APP_ID }}
+          private-key: ${{ secrets.FIX_APP_PRIVATE_KEY }}
+
+      - name: Checkout the PR branch
+        if: needs.agent.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.agent.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+
+      - name: Get the results
+        if: needs.agent.outputs.run == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: claude-fix${{ inputs.tag }}
+          path: ${{ runner.temp }}/out
+
+      - name: Get the check outcomes
+        if: needs.agent.outputs.run == 'true' && needs.agent.outputs.mode == 'fix'
+        continue-on-error: true # There is none when the fixer made no commits.
+        uses: actions/download-artifact@v4
+        with:
+          pattern: claude-fix-check-*${{ inputs.tag }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/check
+
+      - name: Push the fixes
+        id: push
+        if: needs.agent.outputs.run == 'true' && needs.agent.outputs.mode == 'fix'
+        env:
+          BRANCH: ${{ needs.agent.outputs.branch }}
+        run: |
+          B="$RUNNER_TEMP/out/fix.bundle"
+          if [ ! -f "$B" ]; then echo "pushed=none" >> "$GITHUB_OUTPUT"; exit 0; fi
+          HEAD_SHA="${{ needs.agent.outputs.head }}"
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "moved=true" >> "$GITHUB_OUTPUT"
+            if [ "$LOOP" != "true" ]; then
+              gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+                --body "The branch moved while Claude Fix ran, so its commits were not pushed. Comment \`@claude fix\` again."
+            fi
+            exit 1
+          fi
+          git fetch -q "$B" HEAD
+          TIP=$(git rev-parse FETCH_HEAD)
+          git merge-base --is-ancestor "$HEAD_SHA" "$TIP"
+          # Push only the exact commits the check job passed. A missing outcome fails.
+          git fetch -q --no-tags origin main
+          git show FETCH_HEAD:.github/scripts/check_fixes.py > "$RUNNER_TEMP/check_fixes.py"
+          python3 -I "$RUNNER_TEMP/check_fixes.py" combine --outs "$RUNNER_TEMP/check" --tip "$TIP" \
+            --out "$RUNNER_TEMP/check/check.json"
+          STATUS=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["status"] if d["tip"]==sys.argv[2] else "mismatch")' \
+            "$RUNNER_TEMP/check/check.json" "$TIP")
+          case "$STATUS" in
+            passed|unchecked) ;;
+            failed|protected) echo "pushed=no" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            *) echo "unexpected check status: $STATUS"; exit 1 ;;
+          esac
+          git push origin "$TIP:refs/heads/$BRANCH"
+          echo "pushed=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Reply on the threads
+        if: needs.agent.outputs.run == 'true'
+        env:
+          NO_CI: ${{ steps.app.outputs.token == '' && steps.push.outputs.pushed == 'yes' }}
+        run: |
+          git show origin/main:.github/scripts/review_threads.py > "$RUNNER_TEMP/review_threads.py" 2>/dev/null \
+            || { git fetch -q --no-tags origin main && git show origin/main:.github/scripts/review_threads.py > "$RUNNER_TEMP/review_threads.py"; }
+          NOTE=""
+          if [ "$NO_CI" = "true" ] && [ "$LOOP" != "true" ]; then
+            NOTE="CI does not start on commits pushed by this workflow's own token. Push any commit to run CI on the fixes, or set up the FIX_APP_ID app."
+          fi
+          python3 -I "$RUNNER_TEMP/review_threads.py" publish --targets "$RUNNER_TEMP/out/$MODE-targets.json" \
+            --results "$RUNNER_TEMP/out/$MODE-results.json" --note "$NOTE" \
+            --check "$RUNNER_TEMP/check/check.json"
+
+      - name: Report the outcome
+        id: outcome
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          RUN: ${{ needs.agent.outputs.run }}
+          PUSHED: ${{ steps.push.outputs.pushed }}
+          MOVED: ${{ steps.push.outputs.moved }}
+        run: |
+          if [ "$MOVED" = "true" ]; then outcome=moved
+          elif [ "$STATUS" != "success" ]; then outcome=failed
+          elif [ "$RUN" != "true" ]; then outcome=nothing
+          elif [ "$MODE" = "verify" ]; then outcome="done"
+          else
+            case "$PUSHED" in
+              yes) outcome=pushed ;;
+              no) outcome=held ;;
+              none) outcome=skipped ;;
+              *) outcome=failed ;;
+            esac
+          fi
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"

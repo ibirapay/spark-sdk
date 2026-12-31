@@ -18,13 +18,15 @@ use frost_secp256k1_tr::Identifier;
 use frost_secp256k1_tr::round1::{NonceCommitment, SigningCommitments};
 use prost::Message as _;
 
+#[allow(clippy::wildcard_imports)]
 use super::spark_signer::*;
 use super::{
-    AggregateFrostRequest, CommitAndSignFrostRequest, CommittedFrostShare, SecretSource,
-    SecretToSplit, SignFrostRequest, Signer, SignerError, VerifiableSecretShare,
+    AggregateFrostRequest, CommitAndSignFrostRequest, CommittedFrostShare, FrostAdaptor,
+    SecretSource, SignFrostRequest, Signer, SignerError, VerifiableSecretShare,
 };
 use crate::operator::rpc::spark as proto;
 use crate::utils::frost::aggregate_frost;
+use crate::utils::secret_sharing;
 use crate::utils::tagged_hasher::TaggedHasher;
 
 struct OperatorShares {
@@ -135,7 +137,7 @@ impl SparkSignerAdapter {
                 verifying_key,
                 self_nonce_commitment: nonce_commitment,
                 statechain_commitments: statechain_commitments.clone(),
-                adaptor_public_key: None,
+                adaptor: None,
             })
             .await?;
 
@@ -148,7 +150,7 @@ impl SparkSignerAdapter {
             self_commitment: nonce_commitment,
             public_key: &aggregating_public_key,
             self_signature: &user_signature,
-            adaptor_public_key: None,
+            adaptor: None,
         })
     }
 
@@ -160,7 +162,7 @@ impl SparkSignerAdapter {
         sighash: &[u8; 32],
         verifying_key: &PublicKey,
         operator_commitments: BTreeMap<Identifier, frost_secp256k1_tr::round1::SigningCommitments>,
-        adaptor_public_key: Option<&PublicKey>,
+        adaptor: Option<FrostAdaptor>,
     ) -> Result<FrostShareResult, SignerError> {
         let private_key = self.secret_source_for(derivation).await?;
         let public_key = self.signer.public_key_from_secret(&private_key).await?;
@@ -175,7 +177,7 @@ impl SparkSignerAdapter {
                 private_key: &private_key,
                 verifying_key,
                 statechain_commitments: operator_commitments,
-                adaptor_public_key,
+                adaptor,
             })
             .await?;
         Ok(FrostShareResult {
@@ -194,7 +196,7 @@ impl SparkSignerAdapter {
         sighash: &[u8; 32],
         verifying_key: &PublicKey,
         operator_commitments: BTreeMap<Identifier, frost_secp256k1_tr::round1::SigningCommitments>,
-        adaptor_public_key: Option<&PublicKey>,
+        adaptor: Option<FrostAdaptor>,
         self_nonce_commitment: SigningCommitments,
     ) -> Result<FrostShareResult, SignerError> {
         let private_key = self.secret_source_for(derivation).await?;
@@ -208,7 +210,7 @@ impl SparkSignerAdapter {
                 verifying_key,
                 self_nonce_commitment: &self_nonce_commitment,
                 statechain_commitments: operator_commitments,
-                adaptor_public_key,
+                adaptor,
             })
             .await?;
         Ok(FrostShareResult {
@@ -244,6 +246,7 @@ impl SparkSignerAdapter {
 
     /// ECIES-encrypts `data` to an operator's public key (BIP-340 uncompressed
     /// SEC1, matching the rest of the codebase).
+    #[expect(clippy::unused_self)]
     fn encrypt_for_operator(
         &self,
         operator_public_key: &PublicKey,
@@ -302,7 +305,7 @@ fn find_share(
     shares: &[VerifiableSecretShare],
     operator_id: usize,
 ) -> Option<&VerifiableSecretShare> {
-    let target = k256::Scalar::from((operator_id + 1) as u64);
+    let target = k256::Scalar::from((operator_id.saturating_add(1)) as u64);
     shares.iter().find(|s| s.secret_share.index == target)
 }
 
@@ -444,6 +447,10 @@ impl SparkSigner for SparkSignerAdapter {
             .map_err(|e| SignerError::Generic(e.to_string()))
     }
 
+    fn supports_adaptor_v2(&self) -> bool {
+        true
+    }
+
     async fn get_static_deposit_public_key(&self, index: u32) -> Result<PublicKey, SignerError> {
         self.signer
             .derive_public_key(&static_deposit_path(index)?)
@@ -492,7 +499,7 @@ impl SparkSigner for SparkSignerAdapter {
                     &job.sighash,
                     &job.verifying_key,
                     job.operator_commitments,
-                    job.adaptor_public_key.as_ref(),
+                    job.adaptor,
                 )
                 .await?,
             );
@@ -533,7 +540,7 @@ impl SparkSigner for SparkSignerAdapter {
                     &job.sighash,
                     &job.verifying_key,
                     job.operator_commitments,
-                    job.adaptor_public_key.as_ref(),
+                    job.adaptor,
                     Self::decode_prepared_nonce(&nonce)?,
                 )
                 .await?,
@@ -581,11 +588,7 @@ impl SparkSigner for SparkSignerAdapter {
                 .await?;
             let shares = self
                 .signer
-                .split_secret_with_proofs(
-                    &SecretToSplit::SecretSource(privkey_tweak),
-                    threshold,
-                    operator_recipients.len(),
-                )
+                .split_secret_with_proofs(&privkey_tweak, threshold, operator_recipients.len())
                 .await?;
             let pubkey_shares_tweak = self.pubkey_shares_tweak(&operator_recipients, &shares)?;
 
@@ -706,11 +709,7 @@ impl SparkSigner for SparkSignerAdapter {
                 .await?;
             let shares = self
                 .signer
-                .split_secret_with_proofs(
-                    &SecretToSplit::SecretSource(privkey_tweak),
-                    threshold,
-                    operator_recipients.len(),
-                )
+                .split_secret_with_proofs(&privkey_tweak, threshold, operator_recipients.len())
                 .await?;
             let pubkey_shares_tweak = self.pubkey_shares_tweak(&operator_recipients, &shares)?;
 
@@ -765,14 +764,11 @@ impl SparkSigner for SparkSignerAdapter {
         };
         let payment_hash = sha256::Hash::hash(&preimage).to_byte_array();
 
-        let shares = self
-            .signer
-            .split_secret_with_proofs(
-                &SecretToSplit::Preimage(preimage.to_vec()),
-                threshold,
-                operator_recipients.len(),
-            )
-            .await?;
+        let shares = secret_sharing::split_secret_with_proofs(
+            &secret_sharing::from_bytes_to_scalar(&preimage)?,
+            threshold as usize,
+            operator_recipients.len(),
+        )?;
 
         let mut operator_preimage_packages = Vec::with_capacity(operator_recipients.len());
         for recipient in &operator_recipients {
@@ -957,135 +953,8 @@ impl SparkSigner for SparkSignerAdapter {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
+mod tests;
 
-    use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
-    use frost_secp256k1_tr::Identifier;
-    use macros::async_test_all;
-    use prost::Message as _;
-
-    use super::SparkSignerAdapter;
-    use crate::operator::rpc::spark as proto;
-    use crate::services::TransferId;
-    use crate::signer::{
-        LeafSigningKey, OperatorRecipient, PrepareTransferRequest, SparkSigner, TransferLeafInput,
-        create_test_signer,
-    };
-    use crate::tree::TreeNodeId;
-    use crate::tree::tests::create_test_tree_node;
-
-    /// Operators whose identity keys the test holds, so it can open the
-    /// packages the adapter encrypts to them.
-    fn operators() -> Vec<(OperatorRecipient, SecretKey)> {
-        let secp = Secp256k1::new();
-        (0..3u16)
-            .map(|id| {
-                let secret = SecretKey::from_slice(&[id as u8 + 1; 32]).unwrap();
-                let recipient = OperatorRecipient {
-                    id: usize::from(id),
-                    identifier: Identifier::try_from(id + 1).unwrap(),
-                    public_key: PublicKey::from_secret_key(&secp, &secret),
-                };
-                (recipient, secret)
-            })
-            .collect()
-    }
-
-    /// Sends one leaf held under the key derived from `held_under`, and returns
-    /// the leaf's key tweak as each operator reads it (the public key of the
-    /// split secret, `proofs[0]`), plus the new key it tweaks towards.
-    async fn tweak_seen_by_operators(
-        adapter: &SparkSignerAdapter,
-        node_id: &str,
-        held_under: &TreeNodeId,
-    ) -> (Vec<PublicKey>, PublicKey) {
-        let operators = operators();
-        let new_leaf_id = TreeNodeId::generate();
-        let prepared = adapter
-            .prepare_transfer(PrepareTransferRequest {
-                transfer_id: TransferId::generate(),
-                receiver_public_key: adapter.get_identity_public_key().await.unwrap(),
-                leaves: vec![TransferLeafInput {
-                    node: create_test_tree_node(node_id, 1_000),
-                    new_leaf_id: new_leaf_id.clone(),
-                    signing_key: LeafSigningKey {
-                        derived_from: held_under.clone(),
-                    },
-                }],
-                operator_recipients: operators.iter().map(|(r, _)| r.clone()).collect(),
-                threshold: 2,
-            })
-            .await
-            .unwrap();
-
-        let new_key = prepared.new_leaf_keys[0].new_signing_public_key;
-        assert_eq!(
-            new_key,
-            adapter.get_public_key_for_leaf(&new_leaf_id).await.unwrap(),
-            "the leaf moves to the key derived from the new leaf id"
-        );
-
-        let mut tweaks = Vec::new();
-        for (recipient, secret) in &operators {
-            let package = prepared
-                .operator_packages
-                .iter()
-                .find(|p| p.operator_identifier == recipient.identifier)
-                .expect("a package for every operator");
-            let plain = utils::ecies::decrypt(&secret.secret_bytes(), &package.encrypted_package)
-                .expect("the package opens with the operator's key");
-            let leaves = proto::SendLeafKeyTweaks::decode(plain.as_slice())
-                .unwrap()
-                .leaves_to_send;
-            assert_eq!(leaves.len(), 1);
-            assert_eq!(
-                leaves[0].leaf_id, node_id,
-                "the operators know the leaf by its node id"
-            );
-            let proofs = &leaves[0].secret_share_tweak.as_ref().unwrap().proofs;
-            tweaks.push(PublicKey::from_slice(&proofs[0]).unwrap());
-        }
-        (tweaks, new_key)
-    }
-
-    /// A leaf held under a key derived from another id is tweaked away from that
-    /// key: the operators' view of the tweak plus the new key adds back up to
-    /// it, not to the key derived from the node id.
-    #[async_test_all]
-    async fn a_transfer_tweaks_away_from_the_key_the_leaf_is_held_under() {
-        let adapter = SparkSignerAdapter::new(Arc::new(create_test_signer()));
-        let held_under = TreeNodeId::generate();
-        let held_key = adapter.get_public_key_for_leaf(&held_under).await.unwrap();
-        let node_key = adapter
-            .get_public_key_for_leaf(&"leaf".parse().unwrap())
-            .await
-            .unwrap();
-
-        let (tweaks, new_key) = tweak_seen_by_operators(&adapter, "leaf", &held_under).await;
-
-        for tweak in tweaks {
-            let old_key = tweak.combine(&new_key).unwrap();
-            assert_eq!(old_key, held_key);
-            assert_ne!(old_key, node_key);
-        }
-    }
-
-    /// A leaf held under the key derived from its own node id, as every leaf a
-    /// wallet receives is, is tweaked away from that key.
-    #[async_test_all]
-    async fn a_transfer_of_a_received_leaf_tweaks_away_from_its_node_id_key() {
-        let adapter = SparkSignerAdapter::new(Arc::new(create_test_signer()));
-        let node_id: TreeNodeId = "leaf".parse().unwrap();
-        let node_key = adapter.get_public_key_for_leaf(&node_id).await.unwrap();
-
-        let (tweaks, new_key) = tweak_seen_by_operators(&adapter, "leaf", &node_id).await;
-
-        for tweak in tweaks {
-            assert_eq!(tweak.combine(&new_key).unwrap(), node_key);
-        }
-    }
-}
 
 #[cfg(test)]
 mod split_tests {

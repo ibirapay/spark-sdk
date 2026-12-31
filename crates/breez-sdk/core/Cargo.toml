@@ -1,6 +1,7 @@
 [package]
 name = "breez-sdk-spark"
 edition = "2024"
+rust-version.workspace = true
 version.workspace = true
 
 [features]
@@ -45,7 +46,6 @@ release-max-level-debug = [
 ]
 
 [lib]
-crate-type = ["staticlib", "cdylib", "lib"]
 name = "breez_sdk_spark"
 
 [lints]
@@ -57,7 +57,6 @@ base64.workspace = true
 bip39.workspace = true
 bitcoin.workspace = true
 bitflags.workspace = true
-boltz-client.workspace = true
 breez-sdk-common.workspace = true
 platform-utils.workspace = true
 chrono.workspace = true
@@ -77,6 +76,7 @@ rusqlite_migration = { workspace = true, optional = true }
 spark-wallet.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-log.workspace = true
 tracing-subscriber.workspace = true
 # Only for the `release-max-level-debug` feature.
 log = { workspace = true, optional = true }
@@ -87,7 +87,6 @@ turnkey_enclave_encrypt = { workspace = true, optional = true }
 x509-cert = { version = "0.2", default-features = false }
 anyhow.workspace = true
 frost-secp256k1-tr = { workspace = true }
-k256 = { workspace = true, features = ["arithmetic"] }
 p256 = { workspace = true, optional = true }
 
 # Non-Wasm dependencies
@@ -104,20 +103,18 @@ tokio-tungstenite-wasm = { workspace = true, optional = true }
 [dev-dependencies]
 breez-sdk-common = { workspace = true, features = ["test-utils"] }
 breez-sdk-spark = { workspace = true, features = ["test-utils"] }
+lightning-invoice.workspace = true
+log.workspace = true
 # Tests compare the SDK's log filter against `EnvFilter`.
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
-# Non-WASM dev dependencies (for PostgreSQL container tests)
+# Non-WASM dev dependencies (property tests, PostgreSQL and MySQL container tests)
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dev-dependencies]
-testcontainers.workspace = true
-testcontainers-modules = { workspace = true, features = ["postgres", "mysql"] }
-breez-sdk-spark = { workspace = true, features = ["sqlite", "postgres", "mysql"] }
+proptest.workspace = true
+test-databases = { workspace = true, features = ["mysql", "postgres"] }
+breez-sdk-spark = { workspace = true, features = ["sqlite", "postgres", "mysql", "passkey", "turnkey"] }
 rcgen.workspace = true
 
 # WASM dev dependencies
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test.workspace = true
-
-[build-dependencies]
-built.workspace = true
-uniffi = { workspace = true, features = ["build"], optional = true }

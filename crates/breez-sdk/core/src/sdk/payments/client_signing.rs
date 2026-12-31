@@ -1,7 +1,7 @@
 use bitcoin::secp256k1::schnorr;
 use spark_wallet::{
-    CoopExitFeeQuote, ExitSpeed, PreparedTokenPackage, PreparedTokenPull, SendPackagePreparation,
-    SparkAddress, TokenRecipient,
+    CoopExitFeeQuote, ExitSpeed, LightningSendAmounts, PreparedTokenPackage, PreparedTokenPull,
+    SendPackagePreparation, SparkAddress, TokenRecipient,
 };
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
         TransferSignature, TransferTarget, UnsignedTransferPackage,
     },
     sdk::BreezSdk,
-    sdk::payments::send,
+    sdk::payments::{send, validation},
     sdk::token_allowances::{
         address_of, decode_prepare_response, decode_pull_context, describes_pull, pull_receivers,
     },
@@ -21,6 +21,7 @@ use crate::{
         ExternalPrepareTokenTransactionRequest, ExternalPrepareTransferRequest,
         ExternalTokenTransactionKind,
     },
+    utils::fees,
 };
 
 fn to_unsigned_package(
@@ -48,20 +49,6 @@ fn to_unsigned_package(
             fee_sat,
         },
     })
-}
-
-fn prefers_bolt11_spark_route(
-    prefer_spark: bool,
-    prepare_response: &PrepareSendPaymentResponse,
-) -> bool {
-    prefer_spark
-        && matches!(
-            &prepare_response.payment_method,
-            SendPaymentMethod::Bolt11Invoice {
-                spark_transfer_fee_sats: Some(_),
-                ..
-            }
-        )
 }
 
 fn reject_conversion(response: &PrepareSendPaymentResponse) -> Result<(), SdkError> {
@@ -100,6 +87,7 @@ pub(in crate::sdk) async fn build_unsigned_transfer_package(
             spark_transfer_fee_sats,
             lightning_fee_sats,
         } => {
+            validation::validate_bolt11_invoice_not_expired(invoice_details)?;
             let (prefer_spark, completion_timeout_secs) = match options {
                 Some(BuildTransferPackageOptions::Bolt11Invoice {
                     prefer_spark,
@@ -107,7 +95,9 @@ pub(in crate::sdk) async fn build_unsigned_transfer_package(
                 }) => (*prefer_spark, *completion_timeout_secs),
                 _ => (sdk.config.prefer_spark_over_lightning, None),
             };
-            if prefers_bolt11_spark_route(prefer_spark, prepare_response) {
+            let (is_spark_route, spark_fee_sats) =
+                fees::bolt11_route_fee(prefer_spark, *spark_transfer_fee_sats, *lightning_fee_sats);
+            if is_spark_route {
                 let spark_address = sdk
                     .spark_wallet
                     .extract_spark_address(&invoice_details.invoice.bolt11)?
@@ -117,13 +107,13 @@ pub(in crate::sdk) async fn build_unsigned_transfer_package(
                 let receiver = spark_address
                     .to_address_string()
                     .map_err(|e| SdkError::Generic(e.to_string()))?;
-                if prepare_response.fee_policy == FeePolicy::FeesIncluded
-                    && invoice_details.amount_msat.is_none()
-                {
+                if fees::bolt11_deducts_fees(
+                    prepare_response.fee_policy,
+                    invoice_details.amount_msat,
+                    false,
+                ) {
                     let mut adjusted = prepare_response.clone();
-                    adjusted.amount = adjusted
-                        .amount
-                        .saturating_sub(u128::from(spark_transfer_fee_sats.unwrap_or(0)));
+                    adjusted.amount = adjusted.amount.saturating_sub(u128::from(spark_fee_sats));
                     return build_spark_package(sdk, &adjusted, &receiver, None).await;
                 }
                 return build_spark_package(sdk, prepare_response, &receiver, None).await;
@@ -156,7 +146,9 @@ async fn build_spark_package(
         let fee = match &prepare_response.payment_method {
             SendPaymentMethod::SparkAddress { fee, .. }
             | SendPaymentMethod::SparkInvoice { fee, .. } => *fee,
-            _ => 0,
+            SendPaymentMethod::BitcoinAddress { .. }
+            | SendPaymentMethod::Bolt11Invoice { .. }
+            | SendPaymentMethod::CrossChainAddress { .. } => 0,
         };
         return build_token_package(
             sdk,
@@ -204,25 +196,21 @@ async fn build_lightning_package(
     let amount_sat: u64 = prepare_response.amount.try_into()?;
     let fee_policy = prepare_response.fee_policy;
 
-    let receiver_sat =
-        if fee_policy == FeePolicy::FeesIncluded && invoice_details.amount_msat.is_none() {
-            let receiver = amount_sat.saturating_sub(lightning_fee_sats);
-            if receiver == 0 {
-                return Err(SdkError::InvalidInput(
-                    "Amount too small to cover fees".to_string(),
-                ));
-            }
-            receiver
-        } else {
-            amount_sat
-        };
+    let receiver_sat = if fees::bolt11_deducts_fees(fee_policy, invoice_details.amount_msat, false)
+    {
+        fees::fees_included_receiver_amount(amount_sat, lightning_fee_sats)?
+    } else {
+        amount_sat
+    };
 
     let prep = sdk
         .spark_wallet
         .prepare_lightning_send_package(
             &invoice_details.invoice.bolt11,
-            Some(receiver_sat),
-            Some(lightning_fee_sats),
+            LightningSendAmounts {
+                amount_sat: Some(receiver_sat),
+                max_fee_sat: Some(lightning_fee_sats),
+            },
             None,
         )
         .await?;
@@ -485,151 +473,4 @@ pub(in crate::sdk) async fn publish_signed_pull_package(
 }
 
 #[cfg(test)]
-mod pull_package_tests {
-    use crate::{
-        BuildUnsignedPullPackageRequest, Network, PullReceiver, SignedTransferPackage,
-        TransferSignature, UnsignedTransferPackage,
-        error::SdkError,
-        sdk::token_allowances::{
-            address_of, prepare_response_for_tests,
-            tests::{other_address, sample_pull},
-        },
-        signer::{
-            ExternalPreparedTokenTransaction, ExternalTokenTransactionKind, SchnorrSignatureBytes,
-        },
-    };
-
-    use super::{build_unsigned_pull_package, decode_signed_pull_package};
-
-    type ReviewFieldsEdit =
-        fn(&mut String, &mut String, &mut Vec<PullReceiver>, &mut u128, &mut u64);
-
-    fn build(
-        request: &BuildUnsignedPullPackageRequest,
-    ) -> Result<UnsignedTransferPackage, SdkError> {
-        build_unsigned_pull_package(request, Network::Regtest)
-    }
-
-    fn signed_package() -> SignedTransferPackage {
-        let prepare_response = prepare_response_for_tests(&sample_pull()).unwrap();
-        SignedTransferPackage {
-            unsigned: build(&BuildUnsignedPullPackageRequest { prepare_response }).unwrap(),
-            signature: TransferSignature::Token {
-                signed: ExternalPreparedTokenTransaction {
-                    signature: SchnorrSignatureBytes { bytes: vec![1; 64] },
-                },
-            },
-        }
-    }
-
-    #[test]
-    fn pull_package_shows_the_prepared_pull() {
-        let pull = sample_pull();
-        let UnsignedTransferPackage::TokenPull {
-            payer_address,
-            token_identifier,
-            receivers,
-            amount,
-            expiry_time,
-            ..
-        } = build(&BuildUnsignedPullPackageRequest {
-            prepare_response: prepare_response_for_tests(&pull).unwrap(),
-        })
-        .unwrap()
-        else {
-            panic!("expected a TokenPull package");
-        };
-        let address = |key| address_of(key, Network::Regtest).unwrap();
-        assert_eq!(payer_address, address(pull.payer_public_key));
-        assert_eq!(token_identifier, pull.token_identifier);
-        assert_eq!(
-            receivers,
-            vec![PullReceiver {
-                amount: 42,
-                receiver_address: Some(address(pull.receivers[0].receiver_public_key)),
-            }]
-        );
-        assert_eq!(amount, 42);
-        assert_eq!(expiry_time, pull.expiry_time());
-    }
-
-    #[test]
-    fn building_refuses_an_edited_prepare_response() {
-        let mut prepare_response = prepare_response_for_tests(&sample_pull()).unwrap();
-        prepare_response.amount = 1;
-        assert!(matches!(
-            build(&BuildUnsignedPullPackageRequest { prepare_response }),
-            Err(SdkError::InvalidInput(_))
-        ));
-    }
-
-    #[test]
-    fn publishing_accepts_the_built_package() {
-        let (prepared, _) =
-            decode_signed_pull_package(&signed_package(), Network::Regtest).unwrap();
-        assert_eq!(prepared.total(), 42);
-    }
-
-    #[test]
-    fn publishing_refuses_a_package_edited_after_build() {
-        let edits: [ReviewFieldsEdit; 5] = [
-            |payer, _, _, _, _| *payer = other_address(),
-            |_, token, _, _, _| *token = "btknrt1other".to_string(),
-            |_, _, receivers, _, _| {
-                receivers[0].receiver_address = Some(other_address());
-            },
-            |_, _, _, amount, _| *amount = 1,
-            |_, _, _, _, expiry_time| *expiry_time += 1,
-        ];
-        for edit in edits {
-            let mut package = signed_package();
-            let UnsignedTransferPackage::TokenPull {
-                payer_address,
-                token_identifier,
-                receivers,
-                amount,
-                expiry_time,
-                ..
-            } = &mut package.unsigned
-            else {
-                panic!("expected a TokenPull package");
-            };
-            edit(
-                payer_address,
-                token_identifier,
-                receivers,
-                amount,
-                expiry_time,
-            );
-            assert!(matches!(
-                decode_signed_pull_package(&package, Network::Regtest),
-                Err(SdkError::InvalidInput(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn pull_package_asks_for_the_spend_digest() {
-        let pull = sample_pull();
-        let prepare_response =
-            crate::sdk::token_allowances::prepare_response_for_tests(&pull).unwrap();
-        let package = build(&BuildUnsignedPullPackageRequest { prepare_response }).unwrap();
-        let UnsignedTransferPackage::TokenPull {
-            prepare_token_transaction,
-            amount,
-            ..
-        } = package
-        else {
-            panic!("expected a TokenPull package");
-        };
-        assert!(matches!(
-            prepare_token_transaction.kind,
-            ExternalTokenTransactionKind::AllowanceSpend
-        ));
-        assert_eq!(
-            prepare_token_transaction.digest,
-            pull.spend_digest().unwrap().to_vec()
-        );
-        assert_eq!(amount, 42);
-    }
-}
+mod pull_package_tests;

@@ -1,6 +1,7 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use platform_utils::time::SystemTime;
+use platform_utils::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 use tracing::{debug, trace, warn};
 use uuid::Uuid;
@@ -11,6 +12,9 @@ use crate::token::{
     TokenOutputsPerStatus, TokenOutputsReservation, TokenOutputsReservationId,
     select_token_outputs_from,
 };
+use crate::utils::store_clock::StoreInstant;
+
+const SPENT_MARKER_CLEANUP_THRESHOLD: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Default)]
 pub struct InMemoryTokenOutputStore {
@@ -68,11 +72,9 @@ type OutPoint = (String, u32);
 #[derive(Default)]
 pub(crate) struct TokenOutputsState {
     /// Available (unreserved) token outputs, keyed by token identifier.
-    /// Each value maps an `OutPoint` to its StoredTokenOutput for timestamp tracking.
+    /// Each value maps an `OutPoint` to its `StoredTokenOutput` for timestamp tracking.
     available_token_outputs: HashMap<String, AvailableTokenOutputs>,
     reservations: HashMap<TokenOutputsReservationId, TokenOutputsEntry>,
-    /// Outpoints that have been finalized (spent) with their spent timestamp.
-    /// Prevents re-adding during refresh. Cleaned up when entry is older than refresh_started_at.
     spent_outpoints: HashMap<OutPoint, SystemTime>,
     /// Timestamp of when the most recent swap finalization completed.
     /// Used to detect if a refresh started before a swap finished.
@@ -130,11 +132,13 @@ fn select_available(
 
 #[macros::async_trait]
 impl TokenOutputStore for InMemoryTokenOutputStore {
+    #[expect(clippy::too_many_lines)]
     async fn set_tokens_outputs(
         &self,
         token_outputs: &TokenOutputs,
-        refresh_started_at: SystemTime,
+        refresh_started_at: StoreInstant,
     ) -> Result<(), TokenOutputServiceError> {
+        let refresh_started_at = refresh_started_at.to_system_time();
         let mut state = self.token_outputs.lock().await;
 
         // Skip if swap is active or completed during this refresh
@@ -153,17 +157,24 @@ impl TokenOutputStore for InMemoryTokenOutputStore {
             return Ok(());
         }
 
-        // Remove spent entries that operators have had time to process
+        let cleanup_cutoff = refresh_started_at
+            .checked_sub(SPENT_MARKER_CLEANUP_THRESHOLD)
+            .unwrap_or(refresh_started_at);
         state
             .spent_outpoints
-            .retain(|_, spent_at| *spent_at >= refresh_started_at);
+            .retain(|_, spent_at| *spent_at >= cleanup_cutoff);
 
         // Save old pools before replacing
         let old_available = std::mem::take(&mut state.available_token_outputs);
 
         // Build new pools from refresh data, excluding spent outputs
         let now = SystemTime::now();
-        let spent_outpoints: HashSet<OutPoint> = state.spent_outpoints.keys().cloned().collect();
+        let spent_outpoints: HashSet<OutPoint> = state
+            .spent_outpoints
+            .iter()
+            .filter(|(_, spent_at)| **spent_at >= refresh_started_at)
+            .map(|(outpoint, _)| outpoint.clone())
+            .collect();
         for output in &token_outputs.outputs {
             let identifier = &output.output.token_identifier;
             let Some(metadata) = token_outputs.metadata_for(identifier) else {
@@ -210,7 +221,7 @@ impl TokenOutputStore for InMemoryTokenOutputStore {
                                 outputs: HashMap::new(),
                             });
                         entry.outputs.insert(outpoint.clone(), stored.clone());
-                        preserved_count += 1;
+                        preserved_count = preserved_count.saturating_add(1);
                     }
                 }
             }
@@ -218,7 +229,7 @@ impl TokenOutputStore for InMemoryTokenOutputStore {
 
         // Reconcile reservations with the updated pool of token outputs
         // A reservation may span tokens, so reconcile it against every pool it touches.
-        for (id, reserved_entry) in state.reservations.clone().iter() {
+        for (id, reserved_entry) in &state.reservations.clone() {
             let mut reserved_stored = Vec::new();
             for stored in &reserved_entry.stored_outputs {
                 let Some(pool) = state
@@ -262,7 +273,7 @@ impl TokenOutputStore for InMemoryTokenOutputStore {
 
         let mut map = HashMap::new();
 
-        for (token_id, token_outputs) in token_outputs_state.available_token_outputs.iter() {
+        for (token_id, token_outputs) in &token_outputs_state.available_token_outputs {
             let entry = map
                 .entry(token_id.clone())
                 .or_insert(TokenOutputsPerStatus {
@@ -377,13 +388,33 @@ impl TokenOutputStore for InMemoryTokenOutputStore {
         }
 
         // 2. Insert new outputs, each filed under its own token.
+        let state = &mut *state;
+        let reserved_outpoints: HashSet<(&str, u32)> = if outputs_to_add.outputs.is_empty() {
+            HashSet::new()
+        } else {
+            state
+                .reservations
+                .values()
+                .flat_map(|entry| entry.stored_outputs.iter())
+                .map(|stored| {
+                    (
+                        stored.output.prev_tx_hash.as_str(),
+                        stored.output.prev_tx_vout,
+                    )
+                })
+                .collect()
+        };
+        let mut inserted = 0usize;
         for output in &outputs_to_add.outputs {
             let outpoint = outpoint_of(output);
-            if state.spent_outpoints.remove(&outpoint).is_some() {
+            if reserved_outpoints.contains(&(output.prev_tx_hash.as_str(), output.prev_tx_vout))
+                || state.spent_outpoints.contains_key(&outpoint)
+            {
                 trace!(
-                    "Removed outpoint {}:{} from spent_outpoints (receiving it back)",
+                    "Skipping outpoint {}:{}: it is reserved or spent",
                     outpoint.0, outpoint.1
                 );
+                continue;
             }
 
             let identifier = &output.output.token_identifier;
@@ -391,26 +422,24 @@ impl TokenOutputStore for InMemoryTokenOutputStore {
                 warn!("No metadata for token {identifier}; skipping output");
                 continue;
             };
-            state
+            let pool = state
                 .available_token_outputs
                 .entry(identifier.clone())
                 .or_insert_with(|| AvailableTokenOutputs {
                     metadata: metadata.clone(),
                     outputs: HashMap::new(),
-                })
-                .outputs
-                .entry(outpoint)
-                .or_insert_with(|| StoredTokenOutput {
+                });
+            if let Entry::Vacant(entry) = pool.outputs.entry(outpoint) {
+                entry.insert(StoredTokenOutput {
                     output: output.clone(),
                     added_at: now,
                 });
+                inserted = inserted.saturating_add(1);
+            }
         }
 
-        if !outputs_to_add.outputs.is_empty() {
-            trace!(
-                "Inserted {} token outputs into the local state",
-                outputs_to_add.outputs.len()
-            );
+        if inserted > 0 {
+            trace!("Inserted {} token outputs into the local state", inserted);
         }
 
         if !outputs_to_remove.is_empty() {
@@ -648,7 +677,7 @@ impl TokenOutputStore for InMemoryTokenOutputStore {
         Ok(())
     }
 
-    async fn now(&self) -> Result<SystemTime, TokenOutputServiceError> {
+    async fn read_clock(&self) -> Result<SystemTime, TokenOutputServiceError> {
         Ok(SystemTime::now())
     }
 }

@@ -8,11 +8,11 @@ When a `BreezSdk` method fails, it returns an `SdkError` (`SdkException` in Kotl
 
 How errors appear differs by language:
 
-- **JavaScript (WASM)**: errors are thrown as standard `Error` objects, typed as `SdkError`. The message describes the error, and errors that link to the guide also have a `docsUrl` property. There are no per-variant error types to match on.
+- **JavaScript (WASM)**: errors are thrown as standard JavaScript `Error` objects typed as `SdkError`. Use the `kind` property to identify the error variant (e.g. `"networkError"`). The `message` property provides a description, and `docsUrl` is available for errors linked to the guide. There are no per-variant error classes.
 - **React Native**: each variant is a class under `SdkError`. Match it with `instanceOf` and read its fields from `inner`.
 - **Other languages**: each variant is its own error type or case, with its fields available directly.
 
-Deposits the SDK claims in the background don't throw. When one of those claims fails, the reason is recorded on the deposit's {{#name claim_error}} instead. It uses the same [MaxDepositClaimFeeExceeded](#max-deposit-claim-fee-exceeded), [MissingUtxo](#missing-utxo) and [DepositTooSmall](#deposit-too-small) cases described below, and any other failure is recorded as a generic message. See [Handling claim outcomes](./onchain_claims.md#handling-claim-outcomes).
+Deposits the SDK claims in the background don't throw. When one of those claims fails, the reason is recorded on the deposit's {{#name claim_error}} instead. It uses the same [MaxDepositClaimFeeExceeded](#max-deposit-claim-fee-exceeded), [MissingUtxo](#missing-utxo) and [DepositTooSmall](#deposit-too-small) cases described below, and any other failure is recorded as a generic message. See [Handling the outcome](./onchain_manual_claims.md#handling-the-outcome).
 
 ## Error reference
 
@@ -21,6 +21,8 @@ Deposits the SDK claims in the background don't throw. When one of those claims 
 </h3>
 
 An operation on the Spark network failed, such as a transfer or a call to the Spark operators. The message carries the underlying cause.
+
+In rare cases a Lightning send still completes after this error, because its funds were already locked for it. Before paying again, check for it as described under [NetworkError](#network-error).
 
 <h3 id="insufficient-funds">
     <a class="header" href="#insufficient-funds">InsufficientFunds</a>
@@ -40,6 +42,12 @@ An identifier passed to the SDK is not a valid UUID.
 
 The request was rejected as invalid: a malformed address or invoice, a missing or out-of-range value, an option that doesn't apply to the request, or a lookup for something that doesn't exist. The message names the problem. Fix the request rather than retrying it unchanged.
 
+<h3 id="conversion-amount-out-of-range">
+    <a class="header" href="#conversion-amount-out-of-range">ConversionAmountOutOfRange</a>
+</h3>
+
+A token conversion's amount is outside what the conversion provider accepts, or the balance it would convert from is below the minimum. {{#name too_small}} tells you which way it fell, and {{#name bound_amount}} gives the limit in the base units of the asset converted from when the SDK knows it. Check the limits before converting. See [Fetching conversion limits](./token_conversion.md#fetching-conversion-limits).
+
 <h3 id="cross-chain-amount-out-of-range">
     <a class="header" href="#cross-chain-amount-out-of-range">CrossChainAmountOutOfRange</a>
 </h3>
@@ -56,13 +64,20 @@ The USDC/USDT provider won't serve the route. When {{#name temporary}} is set, t
     <a class="header" href="#cross-chain-disabled">CrossChainDisabled</a>
 </h3>
 
-USDC/USDT payments are not enabled on this SDK instance, so every cross-chain call fails, including {{#name get_cross_chain_routes}}. Enable them by setting {{#name cross_chain_config}}, as described in [USDC/USDT configuration](./config.md#usdc-usdt).
+USDC/USDT payments are not enabled on this SDK instance, so every cross-chain call fails, including {{#name get_cross_chain_routes}}. Enable them by setting {{#name cross_chain_config}}, as described in [USDC/USDT configuration](./config.md#usdc-usdt). A [bridging client](./bridging.md) doesn't need it.
 
 <h3 id="network-error">
     <a class="header" href="#network-error">NetworkError</a>
 </h3>
 
-A request to a remote service failed, for example an LNURL server, the Lightning address service, a fiat rate provider or a USDC/USDT provider. The message carries the service's response.
+A request to a remote service failed, for example the Spark operators, the Lightning service provider, an LNURL server, the Lightning address service, a fiat rate provider, or a USDC/USDT provider. The message contains the service's response or describes the connection failure.
+
+The payment may still have gone through because the request can reach the service even if the response is lost. Before paying again, either:
+
+- Call {{#name send_payment}} again with the same prepared request and **the same idempotency key**. With the same key, the payment will not be processed twice.
+- Once the service is available again, call {{#name sync_wallet}} and look for the payment using {{#name list_payments}}. For Lightning payments, {{#name fetch_lightning_send_status}} can check the status without syncing.
+
+Payments without an idempotency key, such as token payments, cannot be retried safely. Look up their status instead.
 
 <h3 id="storage-error">
     <a class="header" href="#storage-error">StorageError</a>
@@ -80,7 +95,7 @@ The Bitcoin chain service failed, for example while fetching a deposit transacti
     <a class="header" href="#max-deposit-claim-fee-exceeded">MaxDepositClaimFeeExceeded</a>
 </h3>
 
-Claiming a deposit costs more than the maximum fee allows, or no maximum fee is set. {{#name required_fee_sats}} gives the fee the claim needs, so you can ask the user to approve it and claim again with a higher maximum. See [Handling claim outcomes](./onchain_claims.md#handling-claim-outcomes).
+Claiming a deposit costs more than the maximum fee allows, or no maximum fee is set. {{#name required_fee_sats}} gives the fee the claim needs, so you can ask the user to approve it and claim again with a higher maximum. See [Handling the outcome](./onchain_manual_claims.md#handling-the-outcome).
 
 <h3 id="missing-utxo">
     <a class="header" href="#missing-utxo">MissingUtxo</a>
@@ -92,19 +107,19 @@ The deposit transaction has no output at the given index, so the transaction id 
     <a class="header" href="#deposit-too-small">DepositTooSmall</a>
 </h3>
 
-After the claim fee, the deposit would credit less than the dust limit. No maximum fee makes it claimable, but a drop in on-chain fees can. See [Handling claim outcomes](./onchain_claims.md#handling-claim-outcomes).
+After the claim fee, the deposit would credit less than the dust limit. No maximum fee makes it claimable, but a drop in on-chain fees can. See [Handling the outcome](./onchain_manual_claims.md#handling-the-outcome).
 
 <h3 id="deposit-claim-in-progress">
     <a class="header" href="#deposit-claim-in-progress">DepositClaimInProgress</a>
 </h3>
 
-Another claim on this deposit is already running, or an early claim was already made. It is not a failure to show the user, and it needs nothing from you. See [Claiming a deposit manually](./onchain_claims.md#claiming-a-deposit-manually).
+Another claim on this deposit is already running, or an early claim was already made. It is not a failure to show the user, and it needs nothing from you. See [Claiming a deposit manually](./onchain_manual_claims.md#claiming).
 
 <h3 id="refund-replacement-fee-too-low">
     <a class="header" href="#refund-replacement-fee-too-low">RefundReplacementFeeTooLow</a>
 </h3>
 
-A refund for this deposit is already on the network, and the new one doesn't pay enough to replace it. Retry with a fee of at least {{#name required_fee_sats}}. See [Tracking a refund](./onchain_claims.md#tracking-a-refund).
+A refund for this deposit is already on the network, and the new one doesn't pay enough to replace it. Retry with a fee of at least {{#name required_fee_sats}}. See [Tracking a refund](./onchain_refunds.md#tracking-a-refund).
 
 <h3 id="lnurl-error">
     <a class="header" href="#lnurl-error">LnurlError</a>

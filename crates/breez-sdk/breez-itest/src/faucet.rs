@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::collections::hash_map::DefaultHasher;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -7,23 +10,48 @@ use platform_utils::{
     ContentType, DefaultHttpClient, HttpClient, add_basic_auth_header, add_content_type_header,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use spark_itest::fixtures::setup::TestFixtures;
 use tracing::{debug, info, warn};
 
-/// Global semaphore to limit concurrent faucet requests.
-/// This enables test parallelization while preventing faucet rate limiting.
-/// The number of permits can be configured via FAUCET_CONCURRENCY env var (default: 2).
-static FAUCET_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| {
-    let concurrency = std::env::var("FAUCET_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2);
-    info!(
-        "Initialized faucet semaphore with {} concurrent permits",
-        concurrency
-    );
-    Semaphore::new(concurrency)
-});
+/// A slot to make faucet requests in, held until dropped. The number of slots
+/// per faucet comes from the FAUCET_CONCURRENCY env var (default: 2). Each slot
+/// is a lock file, so the limit holds across test processes as well as within
+/// one: cargo-nextest runs every test in a process of its own.
+struct FaucetSlot {
+    _lock: File,
+}
+
+impl FaucetSlot {
+    async fn acquire(faucet_url: &str) -> Result<Self> {
+        let slots: usize = std::env::var("FAUCET_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let mut hasher = DefaultHasher::new();
+        faucet_url.hash(&mut hasher);
+        let faucet = hasher.finish();
+        loop {
+            for slot in 0..slots.max(1) {
+                let path =
+                    std::env::temp_dir().join(format!("breez-itest-faucet-{faucet:x}-{slot}.lock"));
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                    .with_context(|| format!("opening {}", path.display()))?;
+                match file.try_lock() {
+                    Ok(()) => return Ok(Self { _lock: file }),
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(e)) => {
+                        return Err(e).with_context(|| format!("locking {}", path.display()));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
 
 /// Configuration for the regtest faucet
 #[derive(Debug, Clone)]
@@ -37,16 +65,36 @@ pub struct FaucetConfig {
     /// Optional password for basic authentication
     /// Can be set with FAUCET_PASSWORD environment variable
     pub password: Option<String>,
+    /// The chain a local stack's faucet pays on, which a test can mine itself.
+    pub miner: Option<LocalMiner>,
 }
 
 impl FaucetConfig {
-    /// The faucet an sspd serves on regtest, which takes no credentials.
-    pub fn for_ssp(ssp_base_url: &str) -> Self {
+    /// The faucet a local stack's sspd serves on regtest, which takes no
+    /// credentials.
+    pub fn for_local_stack(ssp_base_url: &str, fixtures: Arc<TestFixtures>) -> Self {
         Self {
             url: format!("{ssp_base_url}/graphql/spark/rc"),
             username: None,
             password: None,
+            miner: Some(LocalMiner(fixtures)),
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct LocalMiner(Arc<TestFixtures>);
+
+impl LocalMiner {
+    pub async fn mine_block(&self) -> Result<()> {
+        self.0.bitcoind.generate_blocks(1).await?;
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for LocalMiner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LocalMiner({})", self.0.fixture_id)
     }
 }
 
@@ -57,6 +105,7 @@ impl Default for FaucetConfig {
                 .unwrap_or_else(|_| "https://api.lightspark.com/graphql/spark/rc".to_string()),
             username: std::env::var("FAUCET_USERNAME").ok(),
             password: std::env::var("FAUCET_PASSWORD").ok(),
+            miner: None,
         }
     }
 }
@@ -119,8 +168,8 @@ impl RegtestFaucet {
 
     /// Fund an address with the specified amount
     ///
-    /// This method acquires a permit from the global faucet semaphore before making
-    /// the request, ensuring controlled concurrency when tests run in parallel.
+    /// Waits for a free faucet slot first, so that tests running in parallel
+    /// stay under the faucet's rate limit.
     ///
     /// # Arguments
     /// * `address` - Bitcoin regtest address to fund
@@ -129,13 +178,7 @@ impl RegtestFaucet {
     /// # Returns
     /// The transaction hash of the funding transaction
     pub async fn fund_address(&self, address: &str, amount_sats: u64) -> Result<String> {
-        const MAX_RETRIES: u32 = 3;
-
-        // Acquire semaphore permit to limit concurrent faucet requests
-        let _permit = FAUCET_SEMAPHORE
-            .acquire()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to acquire faucet semaphore: {}", e))?;
+        const MAX_RETRIES: u32 = 5;
 
         info!(
             "Requesting funds from faucet: {} sats to address {}",
@@ -146,7 +189,9 @@ impl RegtestFaucet {
 
         for attempt in 0..=MAX_RETRIES {
             if attempt > 0 {
-                let backoff = Duration::from_secs(2u64.pow(attempt));
+                // The faucet rate-limits over a window of many seconds, so the
+                // wait grows to a minute, and holds no slot.
+                let backoff = Duration::from_secs((2u64 << attempt).min(60));
                 warn!(
                     "Faucet request failed, retrying in {}s (attempt {}/{})",
                     backoff.as_secs(),
@@ -156,6 +201,7 @@ impl RegtestFaucet {
                 tokio::time::sleep(backoff).await;
             }
 
+            let _slot = FaucetSlot::acquire(&self.config.url).await?;
             match self.try_fund_address(address, amount_sats).await {
                 Ok(txid) => return Ok(txid),
                 Err(e) => last_error = Some(e),

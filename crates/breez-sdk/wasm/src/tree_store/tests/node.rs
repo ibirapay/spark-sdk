@@ -20,7 +20,7 @@ extern "C" {
     ) -> Result<TreeStoreJs, JsValue>;
 }
 
-/// Each test gets a fresh in-memory SQLite database, so no path or cleanup is
+/// Each test gets a fresh in-memory `SQLite` database, so no path or cleanup is
 /// needed and tests are fully isolated.
 async fn create_test_tree_store() -> WasmTreeStore {
     let tree_store_js = create_node_tree_store(":memory:", None, true)
@@ -31,7 +31,7 @@ async fn create_test_tree_store() -> WasmTreeStore {
 
 /// The WASM bridge hands both stores the wallet's data *directory*, so this
 /// factory has to resolve the file itself. Passing the directory straight to
-/// SQLite fails with "unable to open database file".
+/// `SQLite` fails with "unable to open database file".
 #[wasm_bindgen_test]
 async fn test_default_tree_store_takes_a_directory() {
     let data_dir = "/tmp/breez-sdk-node-tree-store-default-dir-test";
@@ -427,6 +427,12 @@ async fn test_spent_ids_cleaned_up_when_no_longer_in_refresh() {
 }
 
 #[wasm_bindgen_test]
+async fn test_spent_marker_lasts_five_minutes() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_spent_marker_lasts_five_minutes(&store).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_spent_leaves_not_restored_by_set_leaves() {
     let store = create_test_tree_store().await;
     breez_sdk_spark::tree_store_tests::test_spent_leaves_not_restored_by_set_leaves(&store).await;
@@ -558,6 +564,38 @@ async fn test_update_reservation_preserves_purpose() {
 }
 
 #[wasm_bindgen_test]
+async fn test_finalize_new_leaf_stays_reserved() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_finalize_new_leaf_stays_reserved(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_update_reservation_change_stays_reserved() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_update_reservation_change_stays_reserved(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_update_reservation_takes_leaf_from_pool() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_update_reservation_takes_leaf_from_pool(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_update_reservation_takes_leaf_from_reservation() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_update_reservation_takes_leaf_from_reservation(&store)
+        .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_cancel_keeps_leaf_another_reservation_holds() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_cancel_keeps_leaf_another_reservation_holds(&store)
+        .await;
+}
+
+#[wasm_bindgen_test]
 async fn test_upsert_and_get_leaf() {
     let store = create_test_tree_store().await;
     breez_sdk_spark::tree_store_tests::test_upsert_and_get_leaf(&store).await;
@@ -570,6 +608,24 @@ async fn test_leaves_missing_exit_chains() {
 }
 
 #[wasm_bindgen_test]
+async fn test_swap_completion_reservation_ids() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_swap_completion_reservation_ids(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_swap_completion_finalized_twice() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_swap_completion_finalized_twice(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_swap_completion_finalized_after_cancel() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_swap_completion_finalized_after_cancel(&store).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_stored_chain_survives_refresh() {
     let store = create_test_tree_store().await;
     breez_sdk_spark::tree_store_tests::test_stored_chain_survives_refresh(&store).await;
@@ -579,4 +635,16 @@ async fn test_stored_chain_survives_refresh() {
 async fn test_reparented_leaf_needs_its_chain_again() {
     let store = create_test_tree_store().await;
     breez_sdk_spark::tree_store_tests::test_reparented_leaf_needs_its_chain_again(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_set_leaves_across_chunk_boundary() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_set_leaves_across_chunk_boundary(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_model_traces() {
+    let store = create_test_tree_store().await;
+    breez_sdk_spark::tree_store_tests::test_model_traces(&store).await;
 }

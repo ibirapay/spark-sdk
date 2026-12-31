@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bitcoin::{Address, Amount};
-use breez_sdk_itest::{SignerBackend, build_local_sdk_with_config, wait_for_balance};
+use breez_sdk_itest::{POLL, SignerBackend, build_local_sdk_with_config, wait_for_balance};
 use breez_sdk_spark::{
     ClaimDepositOutcome, ClaimDepositRequest, GetInfoRequest, InstantClaimStatus,
-    ListUnclaimedDepositsRequest, MaxFee, ReceivePaymentMethod, ReceivePaymentRequest,
+    ListUnclaimedDepositsRequest, MaxFee, MaxOnchainFee, ReceivePaymentMethod,
+    ReceivePaymentRequest,
 };
 use rstest::*;
 use spark_itest::fixtures::setup::TestFixtures;
@@ -53,13 +54,17 @@ async fn deposit_outpoint_unspent(fixtures: &TestFixtures, txid: bitcoin::Txid, 
 #[rstest]
 #[test_log::test(tokio::test)]
 async fn test_instant_static_deposit_claim_local() -> Result<()> {
-    let fixtures = Arc::new(TestFixtures::new().await?);
+    let fixtures = Arc::new(TestFixtures::builder().with_sspd().build().await?);
 
     // A zero fee ceiling stops background claims, so only the explicit claim below,
     // with its own ceiling, claims the deposit.
     let local =
         build_local_sdk_with_config(Arc::clone(&fixtures), SignerBackend::Seed, None, |cfg| {
-            cfg.max_deposit_claim_fee = Some(MaxFee::Fixed { amount: 0 });
+            cfg.max_deposit_claim_fee = Some(MaxFee {
+                onchain: MaxOnchainFee::Fixed { amount: 0 },
+                proportional_ppm: None,
+                fixed_sats: None,
+            });
         })
         .await?;
 
@@ -113,7 +118,11 @@ async fn test_instant_static_deposit_claim_local() -> Result<()> {
                 txid: txid.to_string(),
                 vout,
                 // Headroom over the SSP's instant claim fee.
-                max_fee: Some(MaxFee::Fixed { amount: 3_000 }),
+                max_fee: Some(MaxFee {
+                    onchain: MaxOnchainFee::Fixed { amount: 3_000 },
+                    proportional_ppm: None,
+                    fixed_sats: None,
+                }),
             })
             .await
         {
@@ -123,7 +132,7 @@ async fn test_instant_static_deposit_claim_local() -> Result<()> {
                     anyhow::bail!("instant claim never became claimable within 90s: {e}");
                 }
                 info!("instant claim not ready yet, retrying: {e}");
-                sleep(Duration::from_secs(2)).await;
+                sleep(POLL).await;
             }
             Err(e) => return Err(anyhow::anyhow!("instant claim failed (terminal): {e}")),
         }
@@ -197,7 +206,7 @@ async fn test_instant_static_deposit_claim_local() -> Result<()> {
             );
         }
         info!("deferred CLAIM not complete yet, retrying");
-        sleep(Duration::from_secs(3)).await;
+        sleep(POLL).await;
     };
     info!("Deferred CLAIM co-signed + broadcast the deposit-spend: {spend_txid}");
 

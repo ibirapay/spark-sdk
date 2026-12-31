@@ -1,3 +1,7 @@
+// The JS error adapters take the `JsValue` that `map_err` hands them by value.
+#![allow(clippy::needless_pass_by_value)]
+
+mod bridging;
 mod chain_service;
 mod error;
 mod event;

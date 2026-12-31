@@ -22,7 +22,7 @@ use spark_wallet::{
     SparkWalletConfig, WalletBuilder, WalletEvent, WalletLeaf, is_ephemeral_anchor_output,
 };
 use tokio::sync::broadcast::Receiver;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::backend::Backend;
 use crate::faucet::RegtestFaucet;
@@ -213,6 +213,30 @@ pub async fn wallets(#[future] test_fixtures: TestFixtures) -> WalletsFixture {
         .create_wallet_config()
         .await
         .expect("failed to create wallet config");
+    connect_wallets(fixtures, config).await
+}
+
+/// Alice and Bob with the cluster's sspd as their SSP, once its pool holds a
+/// leaf of every denomination.
+#[fixture]
+pub async fn ssp_wallets() -> WalletsFixture {
+    let fixtures = TestFixtures::builder()
+        .with_sspd()
+        .build()
+        .await
+        .expect("Failed to initialize test fixtures");
+    let sspd = fixtures.sspd();
+    sspd.wait_for_pool(&fixtures.bitcoind, 1, Duration::from_secs(600))
+        .await
+        .expect("sspd did not stock its pool");
+    let config = fixtures
+        .create_wallet_config_with_ssp(Some(sspd.service_provider_config()))
+        .await
+        .expect("failed to create wallet config");
+    connect_wallets(fixtures, config).await
+}
+
+async fn connect_wallets(fixtures: TestFixtures, config: SparkWalletConfig) -> WalletsFixture {
     let signer = create_test_signer_alice();
 
     let alice_backend = crate::backend::resolve_backend()
@@ -319,6 +343,8 @@ pub async fn deposit_to_wallet(wallet: &SparkWallet, bitcoind: &BitcoindFixture)
         }
     }
 
+    sync_until_available(wallet, &leaves).await?;
+
     // Check that balance increased by the deposit amount
     let final_balance = wallet.get_balance().await?;
     info!("Final balance: {}", final_balance);
@@ -338,7 +364,7 @@ pub async fn deposit_with_amount(
     wallet: &SparkWallet,
     bitcoind: &BitcoindFixture,
     amount_sats: u64,
-) -> Result<()> {
+) -> Result<Vec<WalletLeaf>> {
     // Generate a deposit address
     let deposit_address = wallet.generate_deposit_address().await?.address;
     info!("Generated deposit address: {}", deposit_address);
@@ -396,7 +422,51 @@ pub async fn deposit_with_amount(
         }
     }
 
+    sync_until_available(wallet, &leaves).await?;
+    Ok(leaves)
+}
+
+/// Deposits `amount_sats` to `wallet` and swaps the deposit's leaf with the
+/// wallet's SSP, which has to be the cluster's sspd. The operators let a
+/// single-use deposit's leaf go to no one but the SSP, so a wallet can send
+/// another user only the leaves it swapped the deposit for.
+pub async fn deposit_through_ssp(
+    wallet: &SparkWallet,
+    bitcoind: &BitcoindFixture,
+    amount_sats: u64,
+) -> Result<()> {
+    let deposited: Vec<_> = deposit_with_amount(wallet, bitcoind, amount_sats)
+        .await?
+        .into_iter()
+        .map(|leaf| leaf.id)
+        .collect();
+    wallet.swap_leaves(&deposited, None).await?;
     Ok(())
+}
+
+/// Syncs `wallet` until it lists each of `leaves` as available. The other
+/// operators can mark a deposit's leaf available after the coordinator has, and
+/// they reject a transfer of the leaf until then.
+pub async fn sync_until_available(wallet: &SparkWallet, leaves: &[WalletLeaf]) -> Result<()> {
+    wait_for(
+        || async {
+            if let Err(e) = wallet.sync().await {
+                warn!("Sync failed: {e:?}");
+                return false;
+            }
+            wallet.list_leaves().await.is_ok_and(|listed| {
+                leaves.iter().all(|leaf| {
+                    listed
+                        .available
+                        .iter()
+                        .any(|available| available.id == leaf.id)
+                })
+            })
+        },
+        60,
+        "every operator to mark the leaves available",
+    )
+    .await
 }
 
 /// Funds `wallet` through its static deposit address and returns the credited

@@ -90,7 +90,7 @@ func (s EncryptingSessionStore) GetSession(
 	if err != nil {
 		return breez_sdk_spark.Session{}, err
 	}
-	// Decrypt session.Token here before returning it.
+	// Decrypt session.Token and session.RefreshToken here before returning it.
 	return session, nil
 }
 
@@ -98,7 +98,7 @@ func (s EncryptingSessionStore) SetSession(
 	serviceIdentityKey string,
 	session breez_sdk_spark.Session,
 ) error {
-	// Encrypt session.Token here before persisting it.
+	// Encrypt session.Token and session.RefreshToken here before persisting it.
 	return s.inner.SetSession(serviceIdentityKey, session)
 }
 
@@ -237,11 +237,31 @@ func InitSdkServer() (*breez_sdk_spark.BreezSdk, error) {
 	config := breez_sdk_spark.DefaultServerConfig(breez_sdk_spark.NetworkMainnet)
 	config.ApiKey = &apiKey
 
-	// Typically server-mode SDKs are built per request and share infrastructure
-	// (DB pool, REST chain service, SSP/Connection Manager) across instances.
-	// Pass the shared resources via the builder.
+	// At startup, create one shared SDK context. It holds the PostgreSQL (or
+	// MySQL) pool that every wallet's SDK uses, the SSP HTTP client and the
+	// gRPC channels to the Spark operators. See the "Customizing the SDK" page
+	// for the other shared resources, such as a REST chain service.
+	storageBackend, err := breez_sdk_spark.PostgresStorage(
+		breez_sdk_spark.DefaultPostgresStorageConfig(
+			"host=localhost user=postgres dbname=spark",
+		),
+	)
+	if err != nil {
+		return nil, err
+	}
+	sdkContext, err := breez_sdk_spark.NewSharedSdkContext(breez_sdk_spark.SdkContextConfig{
+		Network: config.Network,
+		ApiKey:  config.ApiKey,
+		Storage: &storageBackend,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Per request, build the SDK from the shared context. The storage comes
+	// from the context, so do not set one on the builder.
 	builder := breez_sdk_spark.NewSdkBuilder(config, seed)
-	builder.WithDefaultStorage("./.data")
+	builder.WithSharedContext(sdkContext)
 	sdk, err := builder.Build()
 	if err != nil {
 		return nil, err
@@ -301,7 +321,7 @@ func ServerModeRequestHandler(sdk *breez_sdk_spark.BreezSdk) (string, error) {
 	expirySecs := uint32(3600)
 	response, err := sdk.ReceivePayment(breez_sdk_spark.ReceivePaymentRequest{
 		PaymentMethod: breez_sdk_spark.ReceivePaymentMethodBolt11Invoice{
-			Description: "<invoice description>",
+			Description: breez_sdk_spark.Bolt11InvoiceDescriptionMemo{Memo: "<invoice description>"},
 			AmountSats:  &amountSats,
 			ExpirySecs:  &expirySecs,
 			PaymentHash: nil,

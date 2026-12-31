@@ -9,8 +9,8 @@ use platform_utils::tokio::sync::broadcast;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::tree::{
-    LeafPedigree, LeafSelection, Leaves, ReservationPurpose, ReserveResult, SelectLeavesOptions,
-    TreeNodeStatus,
+    LeafPedigree, LeafSelection, Leaves, ReservationPurpose, ReserveResult, ResumedSwaps,
+    SelectLeavesOptions, TreeNodeStatus,
 };
 use crate::{
     Network,
@@ -24,13 +24,14 @@ use crate::{
             },
         },
     },
-    services::{RenewalCandidate, Swap, TimelockManager},
+    services::{RenewalCandidate, Swap, TimelockManager, TransferId},
     signer::{LeafSigningKey, SparkSigner},
     tree::{
         LeavesReservation, LeavesReservationId, TargetAmounts, TreeNodeId, TreeService, TreeStore,
         assemble_exit_chains, chain_reaches_root, select_helper,
     },
     utils::{
+        backoff_delay_ms,
         leaf_key_tweak::with_node_id_keys,
         paging::{PagingFilter, PagingResult, pager},
     },
@@ -39,6 +40,8 @@ use crate::{
 use super::{
     LeafKeyTweak, TreeNode, error::TreeServiceError, exit_chain_resolver::LEAVES_PER_FETCH,
 };
+
+mod swap_resume;
 
 pub struct SynchronousTreeService {
     identity_pubkey: PublicKey,
@@ -51,6 +54,9 @@ pub struct SynchronousTreeService {
     /// a service provider itself is. Swapping is then refused; nothing else on
     /// the service depends on it.
     swap_service: Option<Arc<Swap>>,
+    /// The swap reservations found by the first `resume_swaps` that are not resolved
+    /// yet. `None` until that first read succeeded.
+    leftover_swaps: tokio::sync::Mutex<Option<Vec<(LeavesReservationId, TransferId)>>>,
     leaves_added: broadcast::Sender<()>,
     /// Published to when a timelock renewal rebuilds the transactions a leaf is
     /// exited with, replacing the data a unilateral exit is built from.
@@ -373,6 +379,11 @@ impl TreeService for SynchronousTreeService {
         }
     }
 
+    async fn resume_swaps(&self) -> ResumedSwaps {
+        self.resume_leftover_swaps().await
+    }
+
+    #[expect(clippy::too_many_lines)]
     async fn refresh_leaves(&self) -> Result<(), TreeServiceError> {
         // Capture the start time before any network calls from the store's clock.
         // This uses the DB server time for database-backed stores to avoid clock skew.
@@ -445,23 +456,20 @@ impl TreeService for SynchronousTreeService {
             }
 
             for leaf in &coordinator_leaves {
-                match operator_leaves_by_id.get(&leaf.id).copied() {
-                    Some(operator_leaf) => {
-                        if operators_disagree(leaf, operator_leaf) {
-                            warn!(
-                                "Ignoring leaf due to mismatch between coordinator and operator {}. Coordinator: {:?}, Operator: {:?}",
-                                operator_id.0, leaf, operator_leaf
-                            );
-                            missing_operator_leaves_map.insert(leaf.id.clone(), leaf.clone());
-                        }
-                    }
-                    None => {
+                if let Some(operator_leaf) = operator_leaves_by_id.get(&leaf.id).copied() {
+                    if leaf_copies_disagree(leaf, operator_leaf) {
                         warn!(
-                            "Ignoring leaf due to missing from operator {}: {:?}",
-                            operator_id.0, leaf.id
+                            "Ignoring leaf due to mismatch between coordinator and operator {}. Coordinator: {:?}, Operator: {:?}",
+                            operator_id.0, leaf, operator_leaf
                         );
                         missing_operator_leaves_map.insert(leaf.id.clone(), leaf.clone());
                     }
+                } else {
+                    warn!(
+                        "Ignoring leaf due to missing from operator {}: {:?}",
+                        operator_id.0, leaf.id
+                    );
+                    missing_operator_leaves_map.insert(leaf.id.clone(), leaf.clone());
                 }
             }
         }
@@ -631,6 +639,7 @@ impl SynchronousTreeService {
             timelock_manager,
             spark_signer,
             swap_service,
+            leftover_swaps: tokio::sync::Mutex::new(None),
             leaves_added: broadcast::channel(LEAVES_ADDED_CAPACITY).0,
             exit_state_changed,
             #[cfg(test)]
@@ -657,12 +666,13 @@ impl SynchronousTreeService {
     }
 
     /// Checks if the reservation already matches the target amounts without needing a swap.
+    #[expect(clippy::unused_self)]
     fn reservation_matches_target(
         &self,
         reservation: &LeavesReservation,
         target_amounts: Option<&TargetAmounts>,
     ) -> bool {
-        let total_amount_sats = target_amounts.map(|ta| ta.total_sats()).unwrap_or(0);
+        let total_amount_sats = target_amounts.map_or(0, super::TargetAmounts::total_sats);
         (total_amount_sats == 0 || reservation.sum() == total_amount_sats)
             && select_helper::select_leaves_by_target_amounts(&reservation.leaves, target_amounts)
                 .is_ok()
@@ -678,7 +688,7 @@ impl SynchronousTreeService {
         available: u64,
         pending: u64,
     ) -> Result<(), TreeServiceError> {
-        *wait_count += 1;
+        *wait_count = wait_count.saturating_add(1);
         let elapsed = wait_start.elapsed();
 
         if elapsed > max_wait {
@@ -687,8 +697,7 @@ impl SynchronousTreeService {
                 elapsed, wait_count
             );
             return Err(TreeServiceError::Generic(format!(
-                "Timeout waiting for pending balance after {:?}",
-                elapsed
+                "Timeout waiting for pending balance after {elapsed:?}"
             )));
         }
 
@@ -712,6 +721,25 @@ impl SynchronousTreeService {
         Ok(())
     }
 
+    /// Settles a reservation whose leaves a swap consumed, keeping the swap's output
+    /// and the chains a renewal rebuilt for it.
+    async fn finalize_swapped(
+        &self,
+        id: &LeavesReservationId,
+        new_leaves: &[LeafPedigree],
+        any_renewal_landed: bool,
+    ) {
+        let nodes: Vec<TreeNode> = new_leaves.iter().map(|p| p.leaf.clone()).collect();
+        match self.state.finalize_reservation(id, Some(&nodes)).await {
+            Ok(()) => {
+                self.store_renewed_chains(new_leaves, any_renewal_landed)
+                    .await;
+                self.notify_leaves_added(&nodes);
+            }
+            Err(e) => error!("Failed to finalize reservation {id} after a swap: {e:?}"),
+        }
+    }
+
     /// Performs a swap and updates the reservation with the new leaves.
     async fn perform_swap_and_update_reservation(
         &self,
@@ -724,11 +752,8 @@ impl SynchronousTreeService {
             .swap_leaves_internal(&reservation.leaves, target_amounts)
             .await;
 
-        let RenewalOutcome {
-            pedigrees: new_leaves,
-            any_renewal_landed,
-        } = match swap_result {
-            Ok(checked) => checked,
+        let claimed_nodes = match swap_result {
+            Ok(claimed_nodes) => claimed_nodes,
             Err(e) => {
                 let reserved_leaf_ids: Vec<String> = reservation
                     .leaves
@@ -748,13 +773,55 @@ impl SynchronousTreeService {
 
         trace!(
             "Swapped leaves to match target amount, got {} new leaves",
-            new_leaves.len()
+            claimed_nodes.len()
         );
+
+        // The swap outputs go on without their chains: resolving them here would
+        // spend a round trip on leaves this operation is about to send back out.
+        // Renewal fetches the one parent it needs for an expiring timelock.
+        let outcome = match self
+            .check_renew_nodes(bare_pedigrees(claimed_nodes.clone()))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                error!("Failed to renew the swapped leaves: {e:?}, finalizing");
+                self.finalize_swapped(&reservation.id, &bare_pedigrees(claimed_nodes), false)
+                    .await;
+                return Err(e);
+            }
+        };
+        self.reserve_swap_output(&reservation.id, target_amounts, outcome)
+            .await
+    }
+
+    /// Moves a reservation whose leaves a swap consumed onto the swap's output:
+    /// the leaves matching `target_amounts` are reserved and the rest become
+    /// available. When no selection fits, the reservation is settled instead and
+    /// every output becomes available.
+    async fn reserve_swap_output(
+        &self,
+        reservation_id: &LeavesReservationId,
+        target_amounts: Option<&TargetAmounts>,
+        outcome: RenewalOutcome,
+    ) -> Result<LeavesReservation, TreeServiceError> {
+        let RenewalOutcome {
+            pedigrees: new_leaves,
+            any_renewal_landed,
+        } = outcome;
 
         // Select the exact leaves that match the target amounts
         let new_leaf_nodes: Vec<TreeNode> = new_leaves.iter().map(|p| p.leaf.clone()).collect();
         let target_leaves =
-            select_helper::select_leaves_by_target_amounts(&new_leaf_nodes, target_amounts)?;
+            match select_helper::select_leaves_by_target_amounts(&new_leaf_nodes, target_amounts) {
+                Ok(target_leaves) => target_leaves,
+                Err(e) => {
+                    error!("No selection from the swapped leaves: {e:?}, finalizing");
+                    self.finalize_swapped(reservation_id, &new_leaves, any_renewal_landed)
+                        .await;
+                    return Err(e);
+                }
+            };
         let reserved_leaves = [
             target_leaves.amount_leaves,
             target_leaves.fee_leaves.unwrap_or_default(),
@@ -776,7 +843,7 @@ impl SynchronousTreeService {
         // race conditions where another request could grab them.
         let update_result = self
             .state
-            .update_reservation(&reservation.id, &reserved_nodes, &change_nodes)
+            .update_reservation(reservation_id, &reserved_nodes, &change_nodes)
             .await;
 
         match update_result {
@@ -803,22 +870,12 @@ impl SynchronousTreeService {
                 // consumed by the swap and no longer exist.
                 // Preserve the new swap output in the pool.
                 error!("Failed to update reservation after swap: {e:?}, finalizing");
-                let leaves: Vec<TreeNode> =
-                    reserved_nodes.into_iter().chain(change_nodes).collect();
-                if let Err(finalize_err) = self
-                    .state
-                    .finalize_reservation(&reservation.id, Some(&leaves))
-                    .await
-                {
-                    error!("Failed to finalize reservation after update error: {finalize_err:?}");
-                } else {
-                    let renewed: Vec<LeafPedigree> = reserved_pedigrees
-                        .into_iter()
-                        .chain(change_pedigrees)
-                        .collect();
-                    self.store_renewed_chains(&renewed, any_renewal_landed)
-                        .await;
-                }
+                let new_leaves: Vec<LeafPedigree> = reserved_pedigrees
+                    .into_iter()
+                    .chain(change_pedigrees)
+                    .collect();
+                self.finalize_swapped(reservation_id, &new_leaves, any_renewal_landed)
+                    .await;
                 Err(e)
             }
         }
@@ -830,6 +887,10 @@ impl SynchronousTreeService {
         &self,
         reservation: &LeavesReservation,
     ) -> Vec<TreeNode> {
+        const MAX_ATTEMPTS: u32 = 3;
+        const BASE_DELAY_MS: u64 = 100;
+        const MAX_DELAY_MS: u64 = 1000;
+
         if reservation.leaves.is_empty() {
             return Vec::new();
         }
@@ -841,10 +902,6 @@ impl SynchronousTreeService {
             .collect();
         let coordinator_client = self.operator_pool.get_coordinator().client.clone();
 
-        const MAX_ATTEMPTS: u32 = 3;
-        const BASE_DELAY_MS: u64 = 100;
-        const MAX_DELAY_MS: u64 = 1000;
-
         let mut last_err: Option<TreeServiceError> = None;
         for attempt in 1..=MAX_ATTEMPTS {
             let source = Source::NodeIds(TreeNodeIds {
@@ -855,33 +912,20 @@ impl SynchronousTreeService {
                 .await
             {
                 Ok(nodes) => {
-                    let by_id: HashMap<TreeNodeId, TreeNode> =
-                        nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
-                    let mut keep: Vec<TreeNode> = Vec::new();
-                    let mut dropped: Vec<(TreeNodeId, String)> = Vec::new();
-                    for original in &reservation.leaves {
-                        match by_id.get(&original.id) {
-                            Some(fresh) => {
-                                let owned = fresh
-                                    .owner_identity_public_key
-                                    .map(|owner| owner == self.identity_pubkey)
-                                    .unwrap_or(false);
-                                if !owned {
-                                    dropped.push((original.id.clone(), "not_owned".to_string()));
-                                } else if fresh.status != TreeNodeStatus::Available {
-                                    dropped.push((
-                                        original.id.clone(),
-                                        format!("status:{:?}", fresh.status),
-                                    ));
-                                } else if let Some(defect) = fresh.malformed_tx() {
-                                    dropped.push((original.id.clone(), defect));
-                                } else {
-                                    keep.push(fresh.clone());
-                                }
-                            }
-                            None => dropped
-                                .push((original.id.clone(), "missing_from_response".to_string())),
-                        }
+                    let ClassifiedCancelledLeaves {
+                        mut keep,
+                        changed,
+                        mut dropped,
+                    } = classify_cancelled_leaves(
+                        &reservation.leaves,
+                        nodes,
+                        &self.identity_pubkey,
+                    );
+                    if !changed.is_empty() {
+                        let (confirmed, unconfirmed) =
+                            self.confirm_leaves_with_operators(changed).await;
+                        keep.extend(confirmed);
+                        dropped.extend(unconfirmed);
                     }
                     if dropped.is_empty() {
                         debug!(
@@ -906,7 +950,7 @@ impl SynchronousTreeService {
                     );
                     last_err = Some(e);
                     if attempt < MAX_ATTEMPTS {
-                        let delay_ms = (BASE_DELAY_MS * 2u64.pow(attempt - 1)).min(MAX_DELAY_MS);
+                        let delay_ms = backoff_delay_ms(BASE_DELAY_MS, attempt, MAX_DELAY_MS);
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                 }
@@ -962,6 +1006,39 @@ impl SynchronousTreeService {
                     .filter(|now| !leaf_copies_disagree(now, own))
             })
             .collect()
+    }
+
+    /// The changed leaves every other operator confirms, and the ids dropped.
+    /// A failed query drops them all, leaving them to the next refresh.
+    async fn confirm_leaves_with_operators(
+        &self,
+        changed: Vec<TreeNode>,
+    ) -> (Vec<TreeNode>, Vec<(TreeNodeId, String)>) {
+        let source = Source::NodeIds(TreeNodeIds {
+            node_ids: changed.iter().map(|l| l.id.to_string()).collect(),
+        });
+        let clients: Vec<SparkRpcClient> = self
+            .operator_pool
+            .get_non_coordinator_operators()
+            .map(|op| op.client.clone())
+            .collect();
+        let replies = join_all(
+            clients
+                .iter()
+                .map(|client| self.query_nodes(client, false, Some(source.clone()), vec![])),
+        )
+        .await;
+        match replies.into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(operator_nodes) => confirm_changed_leaves(changed, &operator_nodes),
+            Err(e) => {
+                warn!("leaf_lifecycle cancel_confirm_query_failed: error={e:?}");
+                let dropped = changed
+                    .into_iter()
+                    .map(|leaf| (leaf.id, "operator_query_failed".to_string()))
+                    .collect();
+                (Vec::new(), dropped)
+            }
+        }
     }
 
     async fn query_nodes_inner(
@@ -1207,7 +1284,7 @@ impl SynchronousTreeService {
         &self,
         leaves: &[TreeNode],
         target_amounts: Option<&TargetAmounts>,
-    ) -> Result<RenewalOutcome, TreeServiceError> {
+    ) -> Result<Vec<TreeNode>, TreeServiceError> {
         if leaves.is_empty() {
             return Err(TreeServiceError::Generic("no leaves to swap".to_string()));
         }
@@ -1225,21 +1302,20 @@ impl SynchronousTreeService {
             }
             TargetAmounts::ExactDenominations { denominations } => denominations.clone(),
         });
-        let claimed_nodes = self
-            .swap_service
+        self.swap_service
             .as_ref()
             .ok_or_else(|| {
                 TreeServiceError::Generic(
                     "leaves cannot be swapped without a service provider to swap with".to_string(),
                 )
             })?
-            .swap_leaves(&self.leaves_to_send(leaves.to_vec()).await?, target_amounts)
-            .await?;
-
-        // The swap outputs go on without their chains: resolving them here would
-        // spend a round trip on leaves this operation is about to send back out.
-        // Renewal fetches the one parent it needs for an expiring timelock.
-        self.check_renew_nodes(bare_pedigrees(claimed_nodes)).await
+            .swap_leaves(
+                &self.leaves_to_send(leaves.to_vec()).await?,
+                target_amounts,
+                None,
+            )
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -1296,18 +1372,38 @@ fn bare_pedigrees(leaves: Vec<TreeNode>) -> Vec<LeafPedigree> {
         .collect()
 }
 
-/// The statuses a leaf we still hold can be reported in.
+/// Whether a leaf we still hold can be reported in `status`. A leaf of ours in
+/// `TransferLocked` is one we are sending, so re-reading it would undo the send.
+fn is_held_leaf_status(status: ProtoTreeNodeStatus) -> bool {
+    match status {
+        ProtoTreeNodeStatus::Available
+        | ProtoTreeNodeStatus::OnChain
+        | ProtoTreeNodeStatus::Exited
+        | ProtoTreeNodeStatus::ParentExited
+        | ProtoTreeNodeStatus::RenewLocked
+        | ProtoTreeNodeStatus::WatchtowerExited
+        | ProtoTreeNodeStatus::WatchtowerExitRecovered
+        | ProtoTreeNodeStatus::Returned => true,
+        ProtoTreeNodeStatus::Creating
+        | ProtoTreeNodeStatus::FrozenByIssuer
+        | ProtoTreeNodeStatus::TransferLocked
+        | ProtoTreeNodeStatus::SplitLocked
+        | ProtoTreeNodeStatus::Splitted
+        | ProtoTreeNodeStatus::Aggregated
+        | ProtoTreeNodeStatus::AggregateLock
+        | ProtoTreeNodeStatus::Unavailable
+        | ProtoTreeNodeStatus::Consolidated => false,
+    }
+}
+
+/// The statuses a leaf we still hold can be reported in. Scans every proto value
+/// up to `u8::MAX`, well past the highest, so a status added with a gap is still seen.
 fn held_leaf_statuses() -> Vec<i32> {
-    vec![
-        ProtoTreeNodeStatus::Available as i32,
-        ProtoTreeNodeStatus::OnChain as i32,
-        ProtoTreeNodeStatus::Exited as i32,
-        ProtoTreeNodeStatus::ParentExited as i32,
-        ProtoTreeNodeStatus::RenewLocked as i32,
-        ProtoTreeNodeStatus::WatchtowerExited as i32,
-        ProtoTreeNodeStatus::WatchtowerExitRecovered as i32,
-        ProtoTreeNodeStatus::Returned as i32,
-    ]
+    (0..=i32::from(u8::MAX))
+        .filter_map(|value| ProtoTreeNodeStatus::try_from(value).ok())
+        .filter(|status| is_held_leaf_status(*status))
+        .map(|status| status as i32)
+        .collect()
 }
 
 /// [`held_leaf_statuses`] without `Returned`, for an operator that predates it.
@@ -1359,1224 +1455,98 @@ fn query_nodes_request(
     ));
     QueryNodesRequest {
         include_parents,
-        limit: paging.limit as i64,
-        offset: paging.offset as i64,
+        limit: paging.limit_i64(),
+        offset: paging.offset_i64(),
         network: network.to_proto_network().into(),
         source: Some(source),
         statuses,
     }
 }
 
-/// Whether the coordinator's copy of a leaf and an operator's copy describe
-/// different leaves. Compares every field a spend commits to: `value` is the
-/// amount the wallet pays or exits a leaf for, so a coordinator reporting it
-/// differently from the operators that validated the leaf's transaction is as
-/// disqualifying as a different transaction.
-fn operators_disagree(coordinator: &TreeNode, operator: &TreeNode) -> bool {
-    operator.status != coordinator.status
-        || operator.value != coordinator.value
-        || operator.signing_keyshare.public_key != coordinator.signing_keyshare.public_key
-        || operator.node_tx != coordinator.node_tx
-        || operator.refund_tx != coordinator.refund_tx
+/// A cancelled reservation's leaves, sorted by the coordinator's copies.
+struct ClassifiedCancelledLeaves {
+    /// Stored copies of the leaves the coordinator reports unchanged.
+    keep: Vec<TreeNode>,
+    /// Coordinator copies that differ from the stored one. The coordinator alone
+    /// could misreport a leaf's value or transactions, so one of these goes
+    /// back to the pool only once every other operator reports it too.
+    changed: Vec<TreeNode>,
+    dropped: Vec<(TreeNodeId, String)>,
 }
 
-#[cfg(test)]
-mod tests {
-    use std::str::FromStr;
-
-    use bitcoin::{Transaction, absolute::LockTime, transaction::Version};
-    use frost_secp256k1_tr::Identifier;
-    use macros::{async_test_all, test_all};
-    use uuid::Uuid;
-
-    use super::*;
-    use crate::{
-        operator::{OperatorConfig, OperatorPoolConfig, rpc::DefaultConnectionManager},
-        services::TransferService,
-        session_store::{InMemorySessionStore, SessionStore},
-        signer::{SparkSignerAdapter, create_test_signer},
-        ssp::{RetryConfig, ServiceProvider, ServiceProviderConfig},
-        tree::{
-            InMemoryTreeStore, SigningKeyshare, TreeNode, TreeNodeId, TreeNodeStatus,
-            select_helper::{
-                find_exact_multiple_match, find_exact_single_match, select_leaves_by_exact_amounts,
-            },
-            tests::create_test_node_with_parent,
-        },
-    };
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    // Helper function to create test leaves with specific values
-    fn create_test_leaves(values: &[u64]) -> Vec<TreeNode> {
-        values
-            .iter()
-            .map(|&value| TreeNode {
-                id: TreeNodeId::generate(),
-                tree_id: Uuid::now_v7().to_string(),
-                value,
-                parent_node_id: None,
-                node_tx: Transaction {
-                    version: Version::non_standard(3),
-                    lock_time: LockTime::ZERO,
-                    input: vec![],
-                    output: vec![],
-                },
-                refund_tx: None,
-                direct_tx: None,
-                direct_refund_tx: None,
-                direct_from_cpfp_refund_tx: None,
-                vout: 0,
-                verifying_public_key: PublicKey::from_slice(&[2; 33]).unwrap(),
-                owner_identity_public_key: Some(PublicKey::from_slice(&[2; 33]).unwrap()),
-                signing_keyshare: SigningKeyshare {
-                    owner_identifiers: Vec::new(),
-                    threshold: 0,
-                    public_key: PublicKey::from_slice(&[2; 33]).unwrap(),
-                },
-                status: TreeNodeStatus::Available,
-            })
-            .collect()
-    }
-
-    fn empty_leaves() -> Leaves {
-        Leaves {
-            available: Vec::new(),
-            not_available: Vec::new(),
-            available_missing_from_operators: Vec::new(),
-            reserved_for_payment: Vec::new(),
-            reserved_for_swap: Vec::new(),
-        }
-    }
-
-    #[test_all]
-    fn operators_agree_on_an_identical_leaf() {
-        let leaf = create_test_leaves(&[1000]).remove(0);
-        assert!(!operators_disagree(&leaf, &leaf.clone()));
-    }
-
-    #[test_all]
-    fn a_value_reported_differently_by_an_operator_is_a_disagreement() {
-        // A coordinator deflating or inflating a leaf's value on its own: the
-        // operators that validated the leaf's transaction still hold the amount
-        // it carries.
-        let leaf = create_test_leaves(&[1000]).remove(0);
-        let mut deflated = leaf.clone();
-        deflated.value = 600;
-        assert!(operators_disagree(&deflated, &leaf));
-        let mut inflated = leaf.clone();
-        inflated.value = 1400;
-        assert!(operators_disagree(&inflated, &leaf));
-    }
-
-    #[test_all]
-    fn a_different_transaction_or_status_is_a_disagreement() {
-        let leaf = create_test_leaves(&[1000]).remove(0);
-        let mut other_status = leaf.clone();
-        other_status.status = TreeNodeStatus::TransferLocked;
-        assert!(operators_disagree(&leaf, &other_status));
-        let mut other_tx = leaf.clone();
-        other_tx.node_tx.lock_time = LockTime::from_consensus(1);
-        assert!(operators_disagree(&leaf, &other_tx));
-    }
-
-    #[test_all]
-    fn leaf_ids_unions_every_bucket() {
-        let leaves = create_test_leaves(&[1_000, 2_000, 3_000]);
-
-        let all_available = Leaves {
-            available: leaves.clone(),
-            ..empty_leaves()
-        };
-        let spread = Leaves {
-            available: vec![leaves[2].clone()],
-            not_available: vec![leaves[2].clone()],
-            reserved_for_payment: vec![leaves[0].clone()],
-            reserved_for_swap: vec![leaves[1].clone()],
-            ..empty_leaves()
-        };
-
-        assert_eq!(all_available.leaf_ids().len(), 3);
-        assert_eq!(all_available.leaf_ids(), spread.leaf_ids());
-    }
-
-    /// A service whose only reachable dependency is `store`, publishing exit
-    /// state changes to `exit_state_changed`. Its operator and SSP endpoints are
-    /// unroutable, so a test that accidentally leaves local storage fails
-    /// instead of reaching a real deployment.
-    async fn service_over(
-        store: Arc<dyn TreeStore>,
-        exit_state_changed: Option<tokio::sync::watch::Sender<()>>,
-    ) -> SynchronousTreeService {
-        const UNROUTABLE: &str = "http://127.0.0.1:1";
-
-        let spark_signer: Arc<dyn SparkSigner> =
-            Arc::new(SparkSignerAdapter::new(Arc::new(create_test_signer())));
-        let identity_pubkey = spark_signer.get_identity_public_key().await.unwrap();
-        let session_store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::default());
-        let operator_pool_config = OperatorPoolConfig::new(
-            0,
-            vec![OperatorConfig {
-                id: 0,
-                identifier: Identifier::try_from(1u16).unwrap(),
-                address: UNROUTABLE.to_string(),
-                ca_cert: None,
-                identity_public_key: identity_pubkey,
-                user_agent: None,
-            }],
-        )
-        .unwrap();
-        let operator_pool = Arc::new(
-            OperatorPool::connect(
-                &operator_pool_config,
-                Arc::new(DefaultConnectionManager::new()),
-                Arc::clone(&session_store),
-                Arc::clone(&spark_signer),
-                None,
-            )
-            .await
-            .unwrap(),
-        );
-        let ssp_client = Arc::new(
-            ServiceProvider::new(
-                ServiceProviderConfig {
-                    base_url: UNROUTABLE.to_string(),
-                    schema_endpoint: None,
-                    identity_public_key: identity_pubkey,
-                    user_agent: None,
-                    retry_config: RetryConfig::default(),
-                },
-                Arc::clone(&spark_signer),
-                session_store,
-                None,
-            )
-            .unwrap(),
-        );
-        let transfer_service = Arc::new(TransferService::new(
-            Arc::clone(&spark_signer),
-            Network::Regtest,
-            1,
-            Arc::clone(&operator_pool),
-            None,
-            false,
-        ));
-        let swap_service = Arc::new(Swap::new(
-            Network::Regtest,
-            Arc::clone(&operator_pool),
-            Arc::clone(&spark_signer),
-            ssp_client,
-            transfer_service,
-        ));
-        let timelock_manager = Arc::new(TimelockManager::new(
-            Arc::clone(&spark_signer),
-            Network::Regtest,
-            Arc::clone(&operator_pool),
-            false,
-        ));
-
-        SynchronousTreeService::new(
-            identity_pubkey,
-            Network::Regtest,
-            operator_pool,
-            store,
-            timelock_manager,
-            spark_signer,
-            Some(swap_service),
-            exit_state_changed,
-        )
-    }
-
-    /// Sets the refund timelock the renewal check reads to decide whether a
-    /// leaf's refund is about to expire.
-    fn set_refund_sequence(leaf: &mut TreeNode, sequence: u32) {
-        leaf.refund_tx = Some(Transaction {
-            version: Version::non_standard(3),
-            lock_time: LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                sequence: bitcoin::Sequence::from_consensus(sequence),
-                ..Default::default()
-            }],
-            output: vec![bitcoin::TxOut {
-                value: bitcoin::Amount::from_sat(1_000),
-                script_pubkey: bitcoin::ScriptBuf::new(),
-            }],
-        });
-    }
-
-    /// A leaf held under the key derived from its node id, as the service's own
-    /// leaves are, carrying a refund tx with `sequence`.
-    async fn our_leaf_with_refund_sequence(
-        service: &SynchronousTreeService,
-        id: &str,
-        sequence: u32,
-    ) -> TreeNode {
-        let mut leaf = owned_leaf(service, id, Some("root"), TreeNodeStatus::Available).await;
-        set_refund_sequence(&mut leaf, sequence);
-        leaf
-    }
-
-    /// A leaf carrying a refund tx with `sequence`.
-    fn leaf_with_refund_sequence(id: &str, sequence: u32) -> TreeNode {
-        let mut leaf = create_test_node_with_parent(id, Some("root"), TreeNodeStatus::Available);
-        set_refund_sequence(&mut leaf, sequence);
-        leaf
-    }
-
-    #[test_all]
-    fn renewal_is_pending_only_for_an_expiring_refund_timelock() {
-        let expiring = leaf_with_refund_sequence("expiring", 50);
-        let fresh = leaf_with_refund_sequence("fresh", 2_000);
-
-        assert!(any_needs_renewal(std::slice::from_ref(&expiring)).unwrap());
-        assert!(!any_needs_renewal(std::slice::from_ref(&fresh)).unwrap());
-        assert!(any_needs_renewal(&[fresh, expiring]).unwrap());
-    }
-
-    /// A returned leaf is unspendable until renewed, however far out its refund
-    /// timelock is.
-    #[test_all]
-    fn renewal_is_pending_for_a_returned_leaf() {
-        let mut returned = leaf_with_refund_sequence("returned", 2_000);
-        returned.status = TreeNodeStatus::Returned;
-
-        assert!(any_needs_renewal(std::slice::from_ref(&returned)).unwrap());
-    }
-
-    /// The refund timelock a renewal resets a leaf's to, far enough out that a
-    /// leaf handed back by one is no longer due.
-    const RENEWED_REFUND_SEQUENCE: u32 = 2_000;
-
-    /// What the timelock manager returns for the ordinary renewal: the leaf
-    /// where it was, its refund transaction rebuilt.
-    fn renew_in_place(candidates: Vec<RenewalCandidate>) -> Vec<LeafPedigree> {
-        candidates
-            .into_iter()
-            .map(|RenewalCandidate { mut pedigree, .. }| {
-                set_refund_sequence(&mut pedigree.leaf, RENEWED_REFUND_SEQUENCE);
-                pedigree
-            })
-            .collect()
-    }
-
-    /// What it returns for a renewal the operators refused: the leaf exactly as
-    /// it arrived, to be tried again on the next pass.
-    fn renewal_refused(candidates: Vec<RenewalCandidate>) -> Vec<LeafPedigree> {
-        candidates.into_iter().map(|c| c.pedigree).collect()
-    }
-
-    /// What it returns for the renewal that injects a split node: the same
-    /// rebuilt leaf, reparented onto the split node the chain now leads with.
-    fn reparent_onto_split(candidates: Vec<RenewalCandidate>) -> Vec<LeafPedigree> {
-        renew_in_place(candidates)
-            .into_iter()
-            .map(|mut pedigree| {
-                let split =
-                    create_test_node_with_parent("split", Some("root"), TreeNodeStatus::Splitted);
-                pedigree.leaf.parent_node_id = Some(split.id.clone());
-                pedigree.ancestors.insert(0, split);
-                pedigree
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_leaf_on_its_way_out_is_not_offered_for_renewal() {
-        let node = |id, status| create_test_node_with_parent(id, Some("root"), status);
-        let available = node("available", TreeNodeStatus::Available);
-        let returned = node("returned", TreeNodeStatus::Returned);
-        // Every status but Available and Returned, so one added later is held
-        // out until someone decides it belongs.
-        let others: Vec<TreeNode> = [
-            TreeNodeStatus::OnChain,
-            TreeNodeStatus::Exited,
-            TreeNodeStatus::TransferLocked,
-            TreeNodeStatus::SplitLocked,
-            TreeNodeStatus::Splitted,
-            TreeNodeStatus::RenewLocked,
-            TreeNodeStatus::Investigation,
-            TreeNodeStatus::Lost,
-            TreeNodeStatus::Aggregated,
-            TreeNodeStatus::Reimbursed,
-            TreeNodeStatus::ParentExited,
-            TreeNodeStatus::Consolidated,
-            TreeNodeStatus::WatchtowerExited,
-            TreeNodeStatus::WatchtowerExitRecovered,
-            TreeNodeStatus::Unknown,
-        ]
+fn classify_cancelled_leaves(
+    reserved: &[TreeNode],
+    coordinator_nodes: Vec<TreeNode>,
+    identity_pubkey: &PublicKey,
+) -> ClassifiedCancelledLeaves {
+    let by_id: HashMap<TreeNodeId, TreeNode> = coordinator_nodes
         .into_iter()
-        .enumerate()
-        .map(|(i, status)| node(Box::leak(format!("other-{i}").into_boxed_str()), status))
+        .map(|n| (n.id.clone(), n))
         .collect();
-
-        let mut all = vec![available.clone(), returned.clone()];
-        all.extend(others.iter().cloned());
-        let (renewable, kept) = partition_renewable(all);
-
-        assert_eq!(
-            renewable.iter().map(|l| l.id.clone()).collect::<Vec<_>>(),
-            vec![available.id, returned.id],
-            "only a leaf that is or becomes spendable is worth a new timelock"
-        );
-        assert_eq!(
-            kept.len(),
-            others.len(),
-            "the rest are kept, just not renewed"
-        );
+    let mut classified = ClassifiedCancelledLeaves {
+        keep: Vec::new(),
+        changed: Vec::new(),
+        dropped: Vec::new(),
+    };
+    for stored in reserved {
+        let drop_reason = match by_id.get(&stored.id) {
+            None => "missing_from_response".to_string(),
+            Some(reported) if reported.owner_identity_public_key != Some(*identity_pubkey) => {
+                "not_owned".to_string()
+            }
+            Some(reported) if reported.status != TreeNodeStatus::Available => {
+                format!("status:{:?}", reported.status)
+            }
+            Some(reported) if !leaf_copies_disagree(reported, stored) => {
+                classified.keep.push(stored.clone());
+                continue;
+            }
+            // A new key needs the ownership check a refresh runs.
+            Some(reported)
+                if reported.verifying_public_key != stored.verifying_public_key
+                    || reported.signing_keyshare.public_key
+                        != stored.signing_keyshare.public_key =>
+            {
+                "keys_changed".to_string()
+            }
+            Some(reported) => {
+                if let Some(defect) = reported.malformed_tx() {
+                    defect
+                } else {
+                    classified.changed.push(reported.clone());
+                    continue;
+                }
+            }
+        };
+        classified.dropped.push((stored.id.clone(), drop_reason));
     }
+    classified
+}
 
-    /// The service renews each of its leaves under the key derived from the
-    /// leaf's node id.
-    #[async_test_all]
-    async fn leaves_are_renewed_under_the_key_derived_from_their_node_id() {
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&seen);
-        service.renew_stub = Some(Box::new(move |candidates: Vec<RenewalCandidate>| {
-            recorded.lock().unwrap().extend(
-                candidates
-                    .iter()
-                    .map(|c| (c.pedigree.leaf.id.clone(), c.signing_key.clone())),
-            );
-            renewal_refused(candidates)
-        }));
-
-        service
-            .insert_leaves(vec![
-                our_leaf_with_refund_sequence(&service, "due", 50).await,
-                leaf_with_refund_sequence("fresh", 2_000),
-            ])
-            .await
-            .unwrap();
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        for (leaf_id, key) in seen.iter() {
-            assert_eq!(key.derived_from, *leaf_id);
-        }
-    }
-
-    /// A due leaf held under a key other than the one derived from its node id
-    /// is left as it arrived: the service never renews it under the wrong key.
-    #[async_test_all]
-    async fn a_due_leaf_held_under_another_key_is_left_alone() {
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        let offered = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&offered);
-        service.renew_stub = Some(Box::new(move |candidates: Vec<RenewalCandidate>| {
-            recorded
-                .lock()
-                .unwrap()
-                .extend(candidates.iter().map(|c| c.pedigree.leaf.id.to_string()));
-            renew_in_place(candidates)
-        }));
-        let mut elsewhere = leaf_held_elsewhere(&service, "elsewhere").await;
-        set_refund_sequence(&mut elsewhere, 50);
-        let ours = our_leaf_with_refund_sequence(&service, "ours", 50).await;
-
-        let inserted = service
-            .insert_leaves(vec![elsewhere.clone(), ours])
-            .await
-            .unwrap();
-
-        assert_eq!(*offered.lock().unwrap(), ["ours"]);
-        assert!(inserted.contains(&elsewhere));
-    }
-
-    /// What the timelock manager returns for a returned leaf the operators
-    /// renewed: its refunds one interval lower and the leaf available again.
-    fn decrement_returned(candidates: Vec<RenewalCandidate>) -> Vec<LeafPedigree> {
-        candidates
-            .into_iter()
-            .map(|RenewalCandidate { mut pedigree, .. }| {
-                set_refund_sequence(&mut pedigree.leaf, 1_900);
-                pedigree.leaf.status = TreeNodeStatus::Available;
-                pedigree
+/// Splits changed leaves into those every other operator reports the same, and
+/// the ids dropped for want of that. `operator_nodes` holds one reply per
+/// operator other than the coordinator.
+fn confirm_changed_leaves(
+    changed: Vec<TreeNode>,
+    operator_nodes: &[Vec<TreeNode>],
+) -> (Vec<TreeNode>, Vec<(TreeNodeId, String)>) {
+    let by_operator: Vec<HashMap<&TreeNodeId, &TreeNode>> = operator_nodes
+        .iter()
+        .map(|nodes| nodes.iter().map(|n| (&n.id, n)).collect())
+        .collect();
+    let (confirmed, unconfirmed): (Vec<TreeNode>, Vec<TreeNode>) =
+        changed.into_iter().partition(|leaf| {
+            by_operator.iter().all(|nodes| {
+                nodes
+                    .get(&leaf.id)
+                    .is_some_and(|operator_leaf| !leaf_copies_disagree(leaf, operator_leaf))
             })
-            .collect()
-    }
-
-    async fn our_returned_leaf(service: &SynchronousTreeService, id: &str) -> TreeNode {
-        let mut leaf = owned_leaf(service, id, Some("root"), TreeNodeStatus::Returned).await;
-        set_refund_sequence(&mut leaf, 2_000);
-        leaf
-    }
-
-    #[async_test_all]
-    async fn a_renewed_returned_leaf_counts_towards_the_balance() {
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        service.renew_stub = Some(Box::new(decrement_returned));
-
-        let returned = our_returned_leaf(&service, "returned").await;
-        service.insert_leaves(vec![returned.clone()]).await.unwrap();
-
-        let leaves = service.list_leaves().await.unwrap();
-        assert_eq!(
-            leaves.available.iter().map(|l| &l.id).collect::<Vec<_>>(),
-            [&returned.id]
-        );
-        assert_eq!(
-            service.get_available_balance().await.unwrap(),
-            returned.value
-        );
-    }
-
-    /// A returned leaf the operators would not renew is kept out of the balance
-    /// and of selection, and offered again on the next pass: they keep
-    /// reporting it returned until it is renewed.
-    #[async_test_all]
-    async fn a_returned_leaf_not_renewed_stays_unspendable_and_is_retried() {
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        let offered = Arc::new(std::sync::Mutex::new(0));
-        let recorded = Arc::clone(&offered);
-        service.renew_stub = Some(Box::new(move |candidates: Vec<RenewalCandidate>| {
-            *recorded.lock().unwrap() += candidates.len();
-            renewal_refused(candidates)
-        }));
-
-        let returned = our_returned_leaf(&service, "returned").await;
-        for pass in 1..=2 {
-            service.insert_leaves(vec![returned.clone()]).await.unwrap();
-            assert_eq!(*offered.lock().unwrap(), pass);
-        }
-
-        let leaves = service.list_leaves().await.unwrap();
-        assert!(leaves.available.is_empty());
-        assert_eq!(
-            leaves
-                .not_available
-                .iter()
-                .map(|l| &l.id)
-                .collect::<Vec<_>>(),
-            [&returned.id]
-        );
-        assert_eq!(service.get_available_balance().await.unwrap(), 0);
-        assert!(matches!(
-            service
-                .reserve_leaves_by_ids(
-                    std::slice::from_ref(&returned.id),
-                    ReservationPurpose::Payment
-                )
-                .await,
-            Err(TreeServiceError::NonReservableLeaves)
-        ));
-    }
-
-    #[async_test_all]
-    async fn renewing_a_leaf_signals_the_exit_state_changed() {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), Some(tx)).await;
-        service.renew_stub = Some(Box::new(reparent_onto_split));
-
-        let expiring = our_leaf_with_refund_sequence(&service, "leaf", 50).await;
-        service.insert_leaves(vec![expiring]).await.unwrap();
-
-        assert!(rx.has_changed().unwrap());
-        // The chain the renewal rebuilt is the new split node alone, which stops
-        // short of a root, so it is not stored: the leaf stays one the exit chain
-        // resolver will fetch a whole chain for.
-        assert_eq!(stored_chain(&service, "leaf").await, ["leaf"]);
-    }
-
-    #[async_test_all]
-    async fn a_due_leaf_signals_though_the_renewal_moves_it_nowhere() {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), Some(tx)).await;
-        // The ordinary renewal leaves a leaf where it is, so a signal cannot
-        // wait on the tree changing shape around it.
-        service.renew_stub = Some(Box::new(renew_in_place));
-
-        let expiring = our_leaf_with_refund_sequence(&service, "leaf", 50).await;
-        service.insert_leaves(vec![expiring]).await.unwrap();
-
-        assert!(rx.has_changed().unwrap());
-    }
-
-    #[async_test_all]
-    async fn a_due_leaf_the_operators_would_not_renew_stays_quiet() {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), Some(tx)).await;
-        // A refused renewal is not fatal: the leaf is kept as it arrived and
-        // retried next pass. It stays due, so deciding the signal on what was due
-        // would re-announce on every refresh for an exit state that never moved.
-        service.renew_stub = Some(Box::new(renewal_refused));
-
-        let expiring = our_leaf_with_refund_sequence(&service, "leaf", 50).await;
-        service.insert_leaves(vec![expiring]).await.unwrap();
-
-        assert!(!rx.has_changed().unwrap());
-    }
-
-    #[async_test_all]
-    async fn a_leaf_not_due_stays_quiet_though_the_renewal_moves_it() {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        let mut service = service_over(Arc::new(InMemoryTreeStore::new()), Some(tx)).await;
-        service.renew_stub = Some(Box::new(reparent_onto_split));
-
-        let fresh = leaf_with_refund_sequence("leaf", 2_000);
-        service.insert_leaves(vec![fresh]).await.unwrap();
-
-        // The renewal left the leaf on the timelock it arrived with, so there is
-        // nothing an export would hold differently. The rebuilt chain stops short
-        // of a root either way, so it is not stored.
-        assert_eq!(stored_chain(&service, "leaf").await, ["leaf"]);
-        assert!(!rx.has_changed().unwrap());
-    }
-
-    #[async_test_all]
-    async fn inserting_leaves_without_a_renewal_does_not_signal() {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), Some(tx)).await;
-
-        let leaf = leaf_with_refund_sequence("leaf", 2_000);
-        let inserted = service.insert_leaves(vec![leaf.clone()]).await.unwrap();
-
-        assert_eq!(inserted, vec![leaf]);
-        assert!(!rx.has_changed().unwrap());
-    }
-
-    /// A refund tx with no inputs is what the renewal check would read input 0 of.
-    fn malformed_leaf(id: &str) -> TreeNode {
-        let mut leaf = leaf_with_refund_sequence(id, 2_000);
-        leaf.refund_tx.as_mut().unwrap().input.clear();
-        leaf
-    }
-
-    #[async_test_all]
-    async fn inserting_leaves_leaves_out_a_malformed_one() {
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        let good = leaf_with_refund_sequence("good", 2_000);
-
-        let inserted = service
-            .insert_leaves(vec![malformed_leaf("malformed"), good.clone()])
-            .await
-            .unwrap();
-
-        assert_eq!(inserted, vec![good.clone()]);
-        assert_eq!(service.list_leaves().await.unwrap().available, vec![good]);
-    }
-
-    #[async_test_all]
-    async fn finalizing_a_reservation_leaves_out_a_malformed_leaf() {
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        let spent = leaf_with_refund_sequence("spent", 2_000);
-        service
-            .state
-            .add_leaves(std::slice::from_ref(&spent))
-            .await
-            .unwrap();
-        let reservation = service
-            .reserve_leaves_by_ids(&[spent.id], ReservationPurpose::Swap)
-            .await
-            .unwrap();
-        let change = leaf_with_refund_sequence("change", 2_000);
-
-        service
-            .finalize_reservation(
-                reservation.id,
-                Some(&[malformed_leaf("malformed"), change.clone()]),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(service.list_leaves().await.unwrap().available, vec![change]);
-    }
-
-    #[async_test_all]
-    async fn restore_leaves_leaves_out_a_malformed_leaf() {
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        let mut malformed = owned_leaf(
-            &service,
-            "malformed",
-            Some("root"),
-            TreeNodeStatus::Available,
-        )
-        .await;
-        malformed.node_tx.output.clear();
-
-        service
-            .restore_leaves(&bare_pedigrees(vec![malformed]))
-            .await
-            .unwrap();
-
-        assert!(service.list_leaves().await.unwrap().available.is_empty());
-    }
-
-    /// A leaf this wallet owns: our signing share plus the operators' comes to its
-    /// verifying key, which is what the ownership check asks for.
-    async fn owned_leaf(
-        service: &SynchronousTreeService,
-        id: &str,
-        parent: Option<&str>,
-        status: TreeNodeStatus,
-    ) -> TreeNode {
-        let mut leaf = create_test_node_with_parent(id, parent, status);
-        let ours = service
-            .spark_signer
-            .get_public_key_for_leaf(&leaf.id)
-            .await
-            .unwrap();
-        leaf.verifying_public_key = ours.combine(&leaf.signing_keyshare.public_key).unwrap();
-        leaf
-    }
-
-    /// Import is the one path whose leaves come from outside the SDK, and a
-    /// refresh will not check them later: it skips a leaf whose stored keys match
-    /// the ones reported, which an unchecked import satisfies by definition.
-    #[async_test_all]
-    async fn restore_leaves_keeps_only_the_leaves_this_wallet_owns() {
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-
-        let root = create_test_node_with_parent("root", None, TreeNodeStatus::Splitted);
-        let ours = owned_leaf(&service, "ours", Some("root"), TreeNodeStatus::Available).await;
-        // Somebody else's: its verifying key is not our share plus the operators'.
-        let theirs =
-            create_test_node_with_parent("theirs", Some("root"), TreeNodeStatus::Available);
-
-        service
-            .restore_leaves(&[
-                LeafPedigree {
-                    leaf: ours,
-                    ancestors: vec![root.clone()],
-                },
-                LeafPedigree {
-                    leaf: theirs,
-                    ancestors: vec![root],
-                },
-            ])
-            .await
-            .unwrap();
-
-        let stored = service.list_leaves().await.unwrap();
-        let ids: Vec<String> = stored
-            .available
-            .iter()
-            .chain(&stored.not_available)
-            .map(|l| l.id.to_string())
-            .collect();
-        assert_eq!(ids, vec!["ours".to_string()]);
-    }
-
-    /// Root-to-leaf ids of a stored chain.
-    async fn stored_chain(service: &SynchronousTreeService, leaf_id: &str) -> Vec<String> {
-        let leaf_id = TreeNodeId::from_str(leaf_id).unwrap();
-        let pedigrees = service
-            .load_exit_chains(std::slice::from_ref(&leaf_id))
-            .await
-            .unwrap();
-        let pedigree = pedigrees.first().expect("leaf is not stored");
-        let mut ids: Vec<String> = pedigree
-            .ancestors
-            .iter()
-            .rev()
-            .map(|a| a.id.to_string())
-            .collect();
-        ids.push(pedigree.leaf.id.to_string());
-        ids
-    }
-
-    #[async_test_all]
-    async fn restore_leaves_keeps_the_given_chain_of_every_leaf() {
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-
-        let root = create_test_node_with_parent("root", None, TreeNodeStatus::Splitted);
-        let mid = create_test_node_with_parent("mid", Some("root"), TreeNodeStatus::Splitted);
-        let leaf_a = owned_leaf(&service, "leaf-a", Some("mid"), TreeNodeStatus::Available).await;
-        let leaf_b = owned_leaf(&service, "leaf-b", Some("root"), TreeNodeStatus::Available).await;
-
-        service
-            .restore_leaves(&[LeafPedigree {
-                leaf: leaf_a,
-                ancestors: vec![mid, root.clone()],
-            }])
-            .await
-            .unwrap();
-        service
-            .restore_leaves(&[LeafPedigree {
-                leaf: leaf_b,
-                ancestors: vec![root],
-            }])
-            .await
-            .unwrap();
-
-        assert_eq!(
-            stored_chain(&service, "leaf-a").await,
-            ["root", "mid", "leaf-a"]
-        );
-        assert_eq!(stored_chain(&service, "leaf-b").await, ["root", "leaf-b"]);
-    }
-
-    /// The coordinator is unroutable in `service_over`, so the cancel's check
-    /// fails every attempt.
-    #[async_test_all]
-    async fn a_cancel_the_coordinator_cannot_check_returns_every_leaf() {
-        let store: Arc<dyn TreeStore> = Arc::new(InMemoryTreeStore::new());
-        let service = service_over(Arc::clone(&store), None).await;
-
-        let root = create_test_node_with_parent("root", None, TreeNodeStatus::Splitted);
-        let leaf_a = owned_leaf(&service, "leaf-a", Some("root"), TreeNodeStatus::Available).await;
-        let leaf_b = owned_leaf(&service, "leaf-b", Some("root"), TreeNodeStatus::Available).await;
-        let ids = [leaf_a.id.clone(), leaf_b.id.clone()];
-        service
-            .restore_leaves(&[
-                LeafPedigree {
-                    leaf: leaf_a,
-                    ancestors: vec![root.clone()],
-                },
-                LeafPedigree {
-                    leaf: leaf_b,
-                    ancestors: vec![root],
-                },
-            ])
-            .await
-            .unwrap();
-        let reservation = store
-            .try_reserve_leaves_by_ids(&ids, ReservationPurpose::Payment)
-            .await
-            .unwrap();
-
-        service.cancel_reservation(reservation).await.unwrap();
-
-        let leaves = service.list_leaves().await.unwrap();
-        let mut ids: Vec<String> = leaves.available.iter().map(|l| l.id.to_string()).collect();
-        ids.sort();
-        assert_eq!(ids, ["leaf-a", "leaf-b"]);
-        assert_eq!(service.get_available_balance().await.unwrap(), 2_000);
-        assert_eq!(stored_chain(&service, "leaf-a").await, ["root", "leaf-a"]);
-    }
-
-    #[async_test_all]
-    async fn a_cancel_the_coordinator_cannot_check_leaves_out_a_leaf_a_refresh_changed() {
-        let store: Arc<dyn TreeStore> = Arc::new(InMemoryTreeStore::new());
-        let service = service_over(Arc::clone(&store), None).await;
-
-        let root = create_test_node_with_parent("root", None, TreeNodeStatus::Splitted);
-        let leaf_a = owned_leaf(&service, "leaf-a", Some("root"), TreeNodeStatus::Available).await;
-        let leaf_b = owned_leaf(&service, "leaf-b", Some("root"), TreeNodeStatus::Available).await;
-        let ids = [leaf_a.id.clone(), leaf_b.id.clone()];
-        service
-            .restore_leaves(&[
-                LeafPedigree {
-                    leaf: leaf_a.clone(),
-                    ancestors: vec![root.clone()],
-                },
-                LeafPedigree {
-                    leaf: leaf_b.clone(),
-                    ancestors: vec![root],
-                },
-            ])
-            .await
-            .unwrap();
-        let reservation = store
-            .try_reserve_leaves_by_ids(&ids, ReservationPurpose::Payment)
-            .await
-            .unwrap();
-
-        let mut leaf_a_locked = leaf_a;
-        leaf_a_locked.status = TreeNodeStatus::TransferLocked;
-        let refresh_started_at = store.now().await.unwrap();
-        store
-            .set_leaves(&[leaf_a_locked, leaf_b], &[], refresh_started_at)
-            .await
-            .unwrap();
-
-        service.cancel_reservation(reservation).await.unwrap();
-
-        let leaves = service.list_leaves().await.unwrap();
-        let available: Vec<String> = leaves.available.iter().map(|l| l.id.to_string()).collect();
-        assert_eq!(available, ["leaf-b"]);
-        assert!(leaves.not_available.is_empty());
-        assert_eq!(service.get_available_balance().await.unwrap(), 1_000);
-    }
-
-    #[async_test_all]
-    async fn a_cancel_the_coordinator_cannot_check_leaves_out_a_leaf_a_swap_spent() {
-        let store: Arc<dyn TreeStore> = Arc::new(InMemoryTreeStore::new());
-        let service = service_over(Arc::clone(&store), None).await;
-
-        let root = create_test_node_with_parent("root", None, TreeNodeStatus::Splitted);
-        let leaf_a = owned_leaf(&service, "leaf-a", Some("root"), TreeNodeStatus::Available).await;
-        let leaf_b = owned_leaf(&service, "leaf-b", Some("root"), TreeNodeStatus::Available).await;
-        let leaf_c = owned_leaf(&service, "leaf-c", Some("root"), TreeNodeStatus::Available).await;
-        service
-            .restore_leaves(&[
-                LeafPedigree {
-                    leaf: leaf_a.clone(),
-                    ancestors: vec![root.clone()],
-                },
-                LeafPedigree {
-                    leaf: leaf_b.clone(),
-                    ancestors: vec![root.clone()],
-                },
-                LeafPedigree {
-                    leaf: leaf_c.clone(),
-                    ancestors: vec![root],
-                },
-            ])
-            .await
-            .unwrap();
-        let payment = store
-            .try_reserve_leaves_by_ids(&[leaf_a.id, leaf_b.id.clone()], ReservationPurpose::Payment)
-            .await
-            .unwrap();
-        let swap = store
-            .try_reserve_leaves_by_ids(&[leaf_c.id], ReservationPurpose::Swap)
-            .await
-            .unwrap();
-        store
-            .update_reservation(&swap.id, &[leaf_b], &[])
-            .await
-            .unwrap();
-        store.finalize_reservation(&swap.id, None).await.unwrap();
-
-        service.cancel_reservation(payment).await.unwrap();
-
-        let leaves = service.list_leaves().await.unwrap();
-        let available: Vec<String> = leaves.available.iter().map(|l| l.id.to_string()).collect();
-        assert_eq!(available, ["leaf-a"]);
-        assert_eq!(service.get_available_balance().await.unwrap(), 1_000);
-    }
-
-    #[async_test_all]
-    async fn a_chain_reaching_the_leaf_signals_when_stored() {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), Some(tx)).await;
-
-        let root = create_test_node_with_parent("root", None, TreeNodeStatus::Splitted);
-        let leaf = create_test_node_with_parent("leaf", Some("root"), TreeNodeStatus::Available);
-        service
-            .restore_leaves(&bare_pedigrees(vec![leaf.clone()]))
-            .await
-            .unwrap();
-        // Nothing yet: the leaf went in with no chain, so it is no more exitable
-        // offline than it was.
-        assert!(!rx.has_changed().unwrap());
-
-        service
-            .store_exit_chains(&[LeafPedigree {
-                leaf,
-                ancestors: vec![root],
-            }])
-            .await
-            .unwrap();
-
-        assert!(rx.has_changed().unwrap());
-    }
-
-    #[async_test_all]
-    async fn a_chain_replayed_from_a_backup_does_not_signal() {
-        let (tx, rx) = tokio::sync::watch::channel(());
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), Some(tx)).await;
-
-        let root = create_test_node_with_parent("root", None, TreeNodeStatus::Splitted);
-        let leaf = create_test_node_with_parent("leaf", Some("root"), TreeNodeStatus::Available);
-        let pedigree = LeafPedigree {
-            leaf,
-            ancestors: vec![root],
-        };
-        service
-            .restore_leaves(std::slice::from_ref(&pedigree))
-            .await
-            .unwrap();
-        service.restore_exit_chains(&[pedigree]).await.unwrap();
-
-        assert!(!rx.has_changed().unwrap());
-    }
-
-    /// The refresh asks for the statuses a leaf we hold can be reported in, so a
-    /// leaf part-way through an exit keeps coming back instead of vanishing from
-    /// every operator at once. `TransferLocked` is deliberately not among them: a
-    /// leaf of ours in that status is one we are sending, and re-reading it would
-    /// undo the send.
-    /// An operator that predates `Returned` is asked again for everything else,
-    /// and only an `Internal` failure, which is how it refuses status 16, sets
-    /// that off.
-    #[test_all]
-    fn a_legacy_operator_is_asked_without_returned() {
-        let mut expected = held_leaf_statuses();
-        expected.retain(|s| *s != ProtoTreeNodeStatus::Returned as i32);
-        assert_eq!(legacy_held_leaf_statuses(), expected);
-        assert_eq!(expected.len() + 1, held_leaf_statuses().len());
-
-        let rpc = |status| {
-            TreeServiceError::RpcError(Box::new(OperatorRpcError::Connection(Box::new(status))))
-        };
-        assert!(may_predate_returned_status(&rpc(tonic::Status::internal(
-            "Something went wrong."
-        ))));
-        assert!(!may_predate_returned_status(&rpc(
-            tonic::Status::unavailable("down")
-        )));
-        assert!(!may_predate_returned_status(&TreeServiceError::Generic(
-            "x".to_string()
-        )));
-    }
-
-    /// After a narrowed refresh a stored returned leaf the coordinator did not
-    /// report is kept, and one it reported (in any status) is left to the refresh.
-    #[test_all]
-    fn a_narrowed_refresh_keeps_unseen_returned_leaves() {
-        let node = |id, status| create_test_node_with_parent(id, Some("root"), status);
-        let unseen = node("unseen", TreeNodeStatus::Returned);
-        let reported = node("reported", TreeNodeStatus::Returned);
-        let reported_now = node("reported", TreeNodeStatus::Available);
-
-        let kept =
-            unseen_returned_leaves(vec![unseen.clone(), reported], [&reported_now].into_iter());
-
-        assert_eq!(
-            kept.iter().map(|l| &l.id).collect::<Vec<_>>(),
-            vec![&unseen.id]
-        );
-    }
-
-    #[test_all]
-    fn refresh_query_requests_held_leaf_statuses() {
-        let owner = PublicKey::from_slice(&[2; 33]).unwrap();
-        let req = query_nodes_request(
-            &owner,
-            None,
-            false,
-            Network::Mainnet,
-            &PagingFilter::default(),
-            held_leaf_statuses(),
-        );
-        assert_eq!(
-            req.statuses,
-            vec![
-                ProtoTreeNodeStatus::Available as i32,
-                ProtoTreeNodeStatus::OnChain as i32,
-                ProtoTreeNodeStatus::Exited as i32,
-                ProtoTreeNodeStatus::ParentExited as i32,
-                ProtoTreeNodeStatus::RenewLocked as i32,
-                ProtoTreeNodeStatus::WatchtowerExited as i32,
-                ProtoTreeNodeStatus::WatchtowerExitRecovered as i32,
-                ProtoTreeNodeStatus::Returned as i32,
-            ]
-        );
-        assert!(
-            !req.statuses
-                .contains(&(ProtoTreeNodeStatus::TransferLocked as i32))
-        );
-        assert!(matches!(req.source, Some(Source::OwnerIdentityPubkey(_))));
-    }
-
-    #[test_all]
-    fn node_id_query_is_not_status_filtered() {
-        let owner = PublicKey::from_slice(&[2; 33]).unwrap();
-        let source = Source::NodeIds(TreeNodeIds {
-            node_ids: vec!["n".to_string()],
         });
-        let req = query_nodes_request(
-            &owner,
-            Some(source),
-            false,
-            Network::Mainnet,
-            &PagingFilter::default(),
-            vec![],
-        );
-        assert!(req.statuses.is_empty());
-        assert!(matches!(req.source, Some(Source::NodeIds(_))));
-    }
-
-    #[test_all]
-    fn test_find_exact_single_match() {
-        let leaves = create_test_leaves(&[8192, 4096, 2048, 1024]);
-
-        // Should find an exact match
-        let result = find_exact_single_match(&leaves, 4096);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().value, 4096);
-
-        // Should not find a match
-        let result = find_exact_single_match(&leaves, 7000);
-        assert!(result.is_none());
-    }
-
-    #[test_all]
-    fn test_find_exact_multiple_match_simple_case() {
-        let leaves = create_test_leaves(&[8192, 4096, 2048, 1024]);
-
-        // Should find 4096 + 1024 = 5120
-        let result = find_exact_multiple_match(&leaves, 5120);
-        assert!(result.is_some());
-
-        let selected = result.unwrap();
-        let total: u64 = selected.iter().map(|leaf| leaf.value).sum();
-        assert_eq!(total, 5120);
-
-        // Verify we're using the correct leaves (greedy picks largest first)
-        let values: Vec<u64> = selected.iter().map(|leaf| leaf.value).collect();
-        assert!(values.contains(&4096));
-        assert!(values.contains(&1024));
-    }
-
-    #[test_all]
-    fn test_find_exact_multiple_match_complex_case() {
-        let leaves = create_test_leaves(&[16384, 8192, 4096, 2048, 1024, 512]);
-
-        // Should find a combination adding up to 12288 (8192 + 4096)
-        let result = find_exact_multiple_match(&leaves, 12288);
-        assert!(result.is_some());
-
-        let selected = result.unwrap();
-        let total: u64 = selected.iter().map(|leaf| leaf.value).sum();
-        assert_eq!(total, 12288);
-    }
-
-    #[test_all]
-    fn test_select_exact_amount_batches_from_composed_leaves() {
-        let leaves = create_test_leaves(&[32_000, 32_000, 16_000, 16_000, 2_000, 2_000]);
-
-        let selected = select_leaves_by_exact_amounts(&leaves, &[50_000, 50_000]).unwrap();
-
-        assert_eq!(selected.iter().map(|leaf| leaf.value).sum::<u64>(), 100_000);
-        assert_eq!(selected.len(), 6);
-    }
-
-    #[test_all]
-    fn test_select_exact_amount_batches_do_not_reuse_leaves() {
-        let leaves = create_test_leaves(&[32_000, 16_000, 2_000]);
-
-        let error = select_leaves_by_exact_amounts(&leaves, &[50_000, 50_000]).unwrap_err();
-
-        assert!(matches!(error, TreeServiceError::InsufficientFunds));
-    }
-
-    #[test_all]
-    fn test_find_exact_multiple_match_edge_cases() {
-        // Empty leaves
-        let leaves = Vec::<TreeNode>::new();
-        assert!(find_exact_multiple_match(&leaves, 1024).is_none());
-
-        // Zero target
-        let leaves = create_test_leaves(&[1024, 512]);
-        assert_eq!(find_exact_multiple_match(&leaves, 0).unwrap().len(), 0);
-
-        // Impossible combination (greedy picks 8192, remaining=1808, can't make it)
-        let leaves = create_test_leaves(&[8192, 4096, 2048]);
-        assert!(find_exact_multiple_match(&leaves, 10000).is_none());
-
-        // Target equals single leaf value
-        let leaves = create_test_leaves(&[8192, 4096, 2048]);
-        let result = find_exact_multiple_match(&leaves, 4096);
-        assert!(result.is_some());
-        let result = result.unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].value, 4096);
-    }
-
-    #[test_all]
-    fn test_find_exact_multiple_match_large_values() {
-        // Test with larger power-of-two values to ensure our algorithm scales properly
-        let leaves = create_test_leaves(&[
-            134_217_728, // 2^27
-            67_108_864,  // 2^26
-            33_554_432,  // 2^25
-            16_777_216,  // 2^24
-            8_388_608,   // 2^23
-        ]);
-
-        // Should find a combination adding up to 100_663_296 (2^26 + 2^25)
-        let result = find_exact_multiple_match(&leaves, 100_663_296);
-        assert!(result.is_some());
-
-        let selected = result.unwrap();
-        let total: u64 = selected.iter().map(|leaf| leaf.value).sum();
-        assert_eq!(total, 100_663_296);
-    }
-
-    #[test_all]
-    fn test_greedy_with_non_power_of_two_success() {
-        // [3000, 2048, 1024] targeting 3072
-        // Pass 1: picks 3000, remaining=72, can't find → fails
-        // Pass 2: filters to [2048, 1024], picks 2048, remaining=1024, picks 1024 → success!
-        let leaves = create_test_leaves(&[3000, 2048, 1024]);
-
-        let result = find_exact_multiple_match(&leaves, 3072);
-        assert!(result.is_some());
-
-        let selected = result.unwrap();
-        let total: u64 = selected.iter().map(|leaf| leaf.value).sum();
-        assert_eq!(total, 3072);
-
-        // Verify we selected the power-of-two leaves, not the odd one
-        let values: Vec<u64> = selected.iter().map(|leaf| leaf.value).collect();
-        assert!(values.contains(&2048));
-        assert!(values.contains(&1024));
-        assert!(!values.contains(&3000));
-    }
-
-    #[test_all]
-    fn test_greedy_with_non_power_of_two_failure() {
-        // [3000, 2048, 1024] targeting 3080
-        // Pass 1: picks 3000, remaining=80, can't find → fails
-        // Pass 2: filters to [2048, 1024], picks 2048, remaining=1032, can't find → returns None
-        let leaves = create_test_leaves(&[3000, 2048, 1024]);
-
-        let result = find_exact_multiple_match(&leaves, 3080);
-        assert!(result.is_none());
-    }
-
-    /// A leaf held under a key other than the one derived from its node id, the
-    /// key the service signs with.
-    async fn leaf_held_elsewhere(service: &SynchronousTreeService, id: &str) -> TreeNode {
-        let mut leaf = create_test_node_with_parent(id, Some("root"), TreeNodeStatus::Available);
-        let elsewhere = service
-            .spark_signer
-            .get_public_key_for_leaf(&TreeNodeId::generate())
-            .await
-            .unwrap();
-        leaf.verifying_public_key = elsewhere
-            .combine(&leaf.signing_keyshare.public_key)
-            .unwrap();
-        set_refund_sequence(&mut leaf, 2_000);
-        leaf
-    }
-
-    /// The service sends a leaf under the key derived from its node id only
-    /// once it has checked the leaf is held under that key.
-    #[async_test_all]
-    async fn leaves_are_sent_only_under_the_key_they_are_held_under() {
-        let service = service_over(Arc::new(InMemoryTreeStore::new()), None).await;
-        let ours = owned_leaf(&service, "ours", Some("root"), TreeNodeStatus::Available).await;
-        let elsewhere = leaf_held_elsewhere(&service, "elsewhere").await;
-
-        let tweaks = service.leaves_to_send(vec![ours.clone()]).await.unwrap();
-        assert_eq!(tweaks.len(), 1);
-        assert_eq!(tweaks[0].node, ours);
-        assert_eq!(tweaks[0].signing_key.derived_from, ours.id);
-
-        let refused = service.leaves_to_send(vec![ours, elsewhere]).await;
-        assert!(
-            matches!(&refused, Err(TreeServiceError::Generic(message)) if message.contains("elsewhere")),
-            "{refused:?}"
-        );
-    }
-
-    /// A payment that needs a swap refuses a leaf held under another key before
-    /// asking the service provider for anything.
-    #[async_test_all]
-    async fn a_swap_refuses_a_leaf_held_under_another_key() {
-        let store = Arc::new(InMemoryTreeStore::new());
-        let service = service_over(Arc::clone(&store) as Arc<dyn TreeStore>, None).await;
-        let elsewhere = leaf_held_elsewhere(&service, "elsewhere").await;
-        store.add_leaves(&[elsewhere]).await.unwrap();
-
-        let result = service
-            .select_leaves(
-                Some(&TargetAmounts::new_amount_and_fee(600, None)),
-                ReservationPurpose::Payment,
-                SelectLeavesOptions::no_wait(),
-            )
-            .await;
-
-        assert!(
-            matches!(&result, Err(TreeServiceError::Generic(message))
-                if message.contains("not held under the key derived from its node id")),
-            "{result:?}"
-        );
-    }
+    let dropped = unconfirmed
+        .into_iter()
+        .map(|leaf| (leaf.id, "unconfirmed_by_operators".to_string()))
+        .collect();
+    (confirmed, dropped)
 }
 
 /// Whether two copies of a leaf describe different leaves. Compares every field
@@ -2590,3 +1560,6 @@ fn leaf_copies_disagree(a: &TreeNode, b: &TreeNode) -> bool {
         || a.node_tx != b.node_tx
         || a.refund_tx != b.refund_tx
 }
+
+#[cfg(test)]
+mod tests;

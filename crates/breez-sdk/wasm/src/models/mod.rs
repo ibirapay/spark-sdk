@@ -42,7 +42,7 @@ where
     })
 }
 
-/// Reads a u128 passed as a BigInt, a decimal string or a safe integer.
+/// Reads a u128 passed as a `BigInt`, a decimal string or a safe integer.
 pub(crate) fn deserialize_u128<'de, D>(deserializer: D) -> Result<u128, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -68,6 +68,8 @@ fn u128_from_js<E: serde::de::Error>(value: wasm_bindgen::JsValue) -> Result<u12
     } else if let Some(s) = value.as_string() {
         s.parse().ok()
     } else if js_sys::Number::is_safe_integer(&value) {
+        // A safe integer is within 2^53, so the cast keeps every bit.
+        #[allow(clippy::cast_possible_truncation)]
         value
             .as_f64()
             .and_then(|n| u64::try_from(n as i64).ok())
@@ -182,6 +184,7 @@ pub struct DepositInfo {
     pub claim_error: Option<DepositClaimError>,
     pub instant_claim_status: Option<InstantClaimStatus>,
     pub refund_state: Option<RefundState>,
+    #[serde(default, deserialize_with = "deserialize_stored_max_fee")]
     pub max_claim_fee: Option<MaxFee>,
 }
 
@@ -318,7 +321,7 @@ pub enum InputType {
     Bolt12Offer(Bolt12OfferDetails),
     LightningAddress(LightningAddressDetails),
     LnurlPay(LnurlPayRequestDetails),
-    SilentPaymentAddress(SilentPaymentAddressDetails),
+    SilentPaymentAddress(BitcoinAddressDetails),
     LnurlAuth(LnurlAuthRequestDetails),
     Url(String),
     Bip21(Bip21Details),
@@ -335,7 +338,13 @@ pub struct CrossChainAddressDetails {
     pub address_family: CrossChainAddressFamily,
     pub contract_address: Option<String>,
     pub chain_id: Option<u64>,
-    pub amount: Option<u128>,
+    pub amount: Option<CrossChainAmount>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::CrossChainAmount)]
+pub enum CrossChainAmount {
+    BaseUnits { amount: u128 },
+    Decimal { amount: String },
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::SparkAddressDetails)]
@@ -484,14 +493,6 @@ pub struct LnurlPayRequestDetails {
     pub nostr_pubkey: Option<String>,
 }
 
-#[macros::extern_wasm_bindgen(breez_sdk_spark::SilentPaymentAddressDetails)]
-
-pub struct SilentPaymentAddressDetails {
-    pub address: String,
-    pub network: BitcoinNetwork,
-    pub source: PaymentRequestSource,
-}
-
 #[macros::extern_wasm_bindgen(breez_sdk_spark::LnurlAuthRequestDetails)]
 pub struct LnurlAuthRequestDetails {
     pub k1: String,
@@ -633,7 +634,7 @@ pub enum PaymentDetails {
         conversion_info: Option<ConversionInfo>,
     },
     Token {
-        metadata: TokenMetadata,
+        metadata: PaymentTokenMetadata,
         tx_hash: String,
         tx_type: TokenTransactionType,
         invoice_details: Option<SparkInvoicePaymentDetails>,
@@ -651,6 +652,8 @@ pub enum PaymentDetails {
     },
     Withdraw {
         tx_id: String,
+        vout: u32,
+        destination_address: String,
     },
     Deposit {
         tx_id: String,
@@ -775,6 +778,7 @@ impl std::fmt::Display for Network {
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::Config)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     pub api_key: Option<String>,
     pub network: Network,
@@ -876,18 +880,80 @@ pub struct StableBalanceConfig {
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::MaxFee)]
-pub enum MaxFee {
-    Fixed {
-        amount: u64,
-    },
-    Rate {
-        sat_per_vbyte: u64,
-        proportional_ppm: Option<u32>,
-    },
-    NetworkRecommended {
-        leeway_sat_per_vbyte: u64,
-        proportional_ppm: Option<u32>,
-    },
+pub struct MaxFee {
+    pub onchain: MaxOnchainFee,
+    pub proportional_ppm: Option<u32>,
+    pub fixed_sats: Option<u64>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::MaxOnchainFee)]
+pub enum MaxOnchainFee {
+    Fixed { amount: u64 },
+    Rate { sat_per_vbyte: u64 },
+    NetworkRecommended { leeway_sat_per_vbyte: u64 },
+}
+
+/// Reads a deposit's stored max fee. JS storages keep the object they were
+/// given, so ceilings stored before `MaxFee` split out its on-chain part are
+/// still `{ type, ...fields, proportionalPpm }`.
+fn deserialize_stored_max_fee<'de, D>(deserializer: D) -> Result<Option<MaxFee>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+    enum Flat {
+        Fixed {
+            amount: u64,
+            proportional_ppm: Option<u32>,
+        },
+        Rate {
+            sat_per_vbyte: u64,
+            proportional_ppm: Option<u32>,
+        },
+        NetworkRecommended {
+            leeway_sat_per_vbyte: u64,
+            proportional_ppm: Option<u32>,
+        },
+    }
+
+    let value: wasm_bindgen::JsValue = serde_wasm_bindgen::preserve::deserialize(deserializer)?;
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    let is_flat =
+        js_sys::Reflect::has(&value, &wasm_bindgen::JsValue::from_str("type")).unwrap_or(false);
+    if !is_flat {
+        return serde_wasm_bindgen::from_value(value)
+            .map(Some)
+            .map_err(|e| serde::de::Error::custom(e.to_string()));
+    }
+    let flat: Flat = deserialize_tagged(serde_wasm_bindgen::Deserializer::from(value))
+        .map_err(|e| serde::de::Error::custom(e.to_string()))?;
+    let (onchain, proportional_ppm) = match flat {
+        Flat::Fixed {
+            amount,
+            proportional_ppm,
+        } => (MaxOnchainFee::Fixed { amount }, proportional_ppm),
+        Flat::Rate {
+            sat_per_vbyte,
+            proportional_ppm,
+        } => (MaxOnchainFee::Rate { sat_per_vbyte }, proportional_ppm),
+        Flat::NetworkRecommended {
+            leeway_sat_per_vbyte,
+            proportional_ppm,
+        } => (
+            MaxOnchainFee::NetworkRecommended {
+                leeway_sat_per_vbyte,
+            },
+            proportional_ppm,
+        ),
+    };
+    Ok(Some(MaxFee {
+        onchain,
+        proportional_ppm,
+        fixed_sats: None,
+    }))
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::Fee)]
@@ -934,6 +1000,14 @@ pub enum CpfpFundingKind {
         script_pubkey_hex: String,
         signed_input_weight: u64,
     },
+}
+
+#[derive(Clone, Copy, Default)]
+#[macros::extern_wasm_bindgen(breez_sdk_spark::CpfpFundingStrategy)]
+pub enum CpfpFundingStrategy {
+    #[default]
+    PerBranch,
+    PerNode,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::ExitLeafSelection)]
@@ -1019,6 +1093,7 @@ pub struct ImportUnilateralExitStateResponse {
 pub struct PrepareRecoverFundsRequest {
     pub fee_rate_sat_per_vbyte: u64,
     pub funding_kind: Option<CpfpFundingKind>,
+    pub funding_strategy: Option<CpfpFundingStrategy>,
     pub destination: String,
     pub selection: ExitLeafSelection,
 }
@@ -1044,6 +1119,8 @@ pub struct PrepareRecoverFundsResponse {
 pub struct RecoveryFunding {
     pub single_utxo_sats: u64,
     pub per_branch: Vec<PerBranchFunding>,
+    #[serde(default)]
+    pub strategy: CpfpFundingStrategy,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::SkippedLeaf)]
@@ -1058,6 +1135,7 @@ pub enum SkippedLeafReason {
     FeeExceedsValue,
     FundsNotFound,
     Unverified,
+    OperatorsUnavailable,
     NotRecoverable { message: String },
 }
 
@@ -1167,6 +1245,14 @@ pub struct GetInfoResponse {
     pub balance_sats: u64,
     pub token_balances: HashMap<String, TokenBalance>,
     pub recoverable_funds_sats: u64,
+    pub last_sync_error: Option<SyncError>,
+    pub last_synced_at: Option<u64>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::SyncError)]
+pub enum SyncError {
+    Network { message: String },
+    Generic { message: String },
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::TokenBalance)]
@@ -1184,13 +1270,34 @@ pub struct TokenMetadata {
     pub decimals: u32,
     pub max_supply: u128,
     pub is_freezable: bool,
+    pub extra_metadata: Option<Vec<u8>>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::PaymentTokenMetadata)]
+pub struct PaymentTokenMetadata {
+    pub identifier: String,
+    pub issuer_public_key: String,
+    pub name: String,
+    pub ticker: String,
+    pub decimals: u32,
+    pub max_supply: u128,
+    pub is_freezable: bool,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::SyncWalletRequest)]
 pub struct SyncWalletRequest {}
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::SyncWalletResponse)]
-pub struct SyncWalletResponse {}
+pub struct SyncWalletResponse {
+    pub last_sync_error: Option<SyncError>,
+    pub last_synced_at: Option<u64>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::Bolt11InvoiceDescription)]
+pub enum Bolt11InvoiceDescription {
+    Memo { memo: String },
+    Hash { hash: String },
+}
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::ReceivePaymentMethod)]
 pub enum ReceivePaymentMethod {
@@ -1206,11 +1313,12 @@ pub enum ReceivePaymentMethod {
         new_address: Option<bool>,
     },
     Bolt11Invoice {
-        description: String,
+        description: Bolt11InvoiceDescription,
         amount_sats: Option<u64>,
         expiry_secs: Option<u32>,
         payment_hash: Option<String>,
         receiver_identity_public_key: Option<String>,
+        preimage: Option<String>,
     },
     CrossChain {
         route: CrossChainRoutePair,
@@ -1219,6 +1327,7 @@ pub enum ReceivePaymentMethod {
         fee_mode: Option<CrossChainFeeMode>,
         max_slippage_bps: Option<u32>,
         target_overpay_bps: Option<u32>,
+        refund_address: Option<String>,
     },
 }
 
@@ -1250,6 +1359,8 @@ pub enum CrossChainAddressFamily {
     Evm,
     Solana,
     Tron,
+    Xrp,
+    Zcash,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::CrossChainRouteFilter)]
@@ -1312,6 +1423,7 @@ pub struct CrossChainRoutePair {
     pub exact_out_eligible: bool,
     pub accepted_assets: Vec<CrossChainAcceptedAsset>,
     pub delivery_methods: Vec<DeliveryMethod>,
+    pub requested_amount: Option<u128>,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::CrossChainProviderContext)]
@@ -1396,6 +1508,7 @@ pub struct ReceivePaymentResponse {
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::CrossChainReceiveInfo)]
 pub struct CrossChainReceiveInfo {
+    pub quote_id: String,
     pub deposit_address: String,
     pub deposit_amount: u128,
     pub expected_received_amount: u128,
@@ -1726,7 +1839,7 @@ pub enum PaymentDetailsFilter {
 pub enum ConversionFilter {
     AmmRefundNeeded,
     OrchestraPending,
-    BoltzPending,
+    AmmUnsettled,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::StoragePaymentDetailsFilter)]
@@ -1765,6 +1878,7 @@ pub struct StorageListPaymentsRequest {
     pub status_filter: Option<Vec<PaymentStatus>>,
     pub asset_filter: Option<AssetFilter>,
     pub payment_details_filter: Option<Vec<StoragePaymentDetailsFilter>>,
+    pub conversion_status_filter: Option<Vec<ConversionStatus>>,
     pub from_timestamp: Option<u64>,
     pub to_timestamp: Option<u64>,
     pub offset: Option<u32>,
@@ -1793,6 +1907,17 @@ pub struct GetPaymentResponse {
     pub payment: Payment,
 }
 
+#[macros::extern_wasm_bindgen(breez_sdk_spark::FetchLightningSendStatusRequest)]
+pub struct FetchLightningSendStatusRequest {
+    pub invoice: String,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::FetchLightningSendStatusResponse)]
+pub struct FetchLightningSendStatusResponse {
+    pub status: Option<PaymentStatus>,
+    pub preimage: Option<String>,
+}
+
 #[macros::extern_wasm_bindgen(breez_sdk_spark::LogEntry)]
 pub struct LogEntry {
     pub line: String,
@@ -1816,6 +1941,7 @@ pub struct SetLnurlMetadataItem {
     pub sender_comment: Option<String>,
     pub nostr_zap_request: Option<String>,
     pub nostr_zap_receipt: Option<String>,
+    pub lightning_address: Option<String>,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::UpdateDepositPayload)]
@@ -2009,6 +2135,8 @@ pub struct GetTokensMetadataResponse {
 pub struct Session {
     pub token: String,
     pub expiration: u64,
+    pub refresh_token: Option<String>,
+    pub refresh_token_expiration: Option<u64>,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::SessionStoreError)]
@@ -2142,6 +2270,8 @@ pub struct UpdateUserSettingsRequest {
 #[macros::extern_wasm_bindgen(breez_sdk_spark::ClaimHtlcPaymentRequest)]
 pub struct ClaimHtlcPaymentRequest {
     pub preimage: String,
+    pub transfer_id: Option<String>,
+    pub min_amount_sats: Option<u64>,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::ClaimHtlcPaymentResponse)]
@@ -2149,11 +2279,31 @@ pub struct ClaimHtlcPaymentResponse {
     pub payment: Payment,
 }
 
+#[macros::extern_wasm_bindgen(breez_sdk_spark::FetchHtlcPaymentsRequest)]
+pub struct FetchHtlcPaymentsRequest {
+    pub payment_hash: String,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::HtlcPayment)]
+pub struct HtlcPayment {
+    pub id: String,
+    pub payment_type: PaymentType,
+    pub amount_sats: u64,
+    pub timestamp: u64,
+    pub htlc_details: SparkHtlcDetails,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::FetchHtlcPaymentsResponse)]
+pub struct FetchHtlcPaymentsResponse {
+    pub payments: Vec<HtlcPayment>,
+}
+
 #[macros::extern_wasm_bindgen(breez_sdk_spark::LnurlReceiveMetadata)]
 pub struct LnurlReceiveMetadata {
     pub nostr_zap_request: Option<String>,
     pub nostr_zap_receipt: Option<String>,
     pub sender_comment: Option<String>,
+    pub lightning_address: Option<String>,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::OptimizationMode)]
@@ -2243,6 +2393,8 @@ pub enum ConversionInfo {
         delivered_amount: Option<u128>,
         #[serde(default)]
         external_tx_hash: Option<String>,
+        #[serde(default)]
+        refund_tx_hash: Option<String>,
         status: ConversionStatus,
         fee_amount: Option<u128>,
         service_fee_amount: Option<u128>,
@@ -2334,6 +2486,9 @@ pub enum BuyBitcoinRequest {
     CashApp {
         amount_sats: u64,
     },
+    MtPelerin {
+        amount: MtPelerinAmount,
+    },
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::MoonpayDelivery)]
@@ -2345,6 +2500,12 @@ pub enum MoonpayDelivery {
         amount: u128,
         fee_mode: Option<CrossChainFeeMode>,
     },
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::MtPelerinAmount)]
+pub enum MtPelerinAmount {
+    Destination { amount_sats: u64 },
+    Source { amount: u64, currency: String },
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::BuyBitcoinResponse)]
@@ -2416,6 +2577,98 @@ pub struct BridgeToCashAppRequest {
 pub struct BridgeToCashAppResponse {
     pub payment_request: String,
     pub info: CrossChainReceiveInfo,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::BridgingConfig)]
+pub struct BridgingConfig {
+    pub api_key: String,
+    /// Not supported on WASM: setting this always fails validation.
+    pub proxy: Option<ProxyConfig>,
+    pub cross_chain_config: Option<CrossChainConfig>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::GetBridgeRoutesRequest)]
+pub struct GetBridgeRoutesRequest {
+    pub recipient: String,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::GetBridgeRoutesResponse)]
+pub struct GetBridgeRoutesResponse {
+    pub routes: Vec<BridgeRoutePair>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::BridgeRoutePair)]
+pub struct BridgeRoutePair {
+    pub provider: CrossChainProvider,
+    pub source: BridgeRoutePairSide,
+    pub destination: BridgeRoutePairSide,
+    pub limits: Option<CrossChainRouteLimits>,
+    pub amount_side: BridgeAmountSide,
+    pub requested_amount: Option<u128>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::BridgeAmountSide)]
+pub enum BridgeAmountSide {
+    Source,
+    Destination,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::BridgeRoutePairSide)]
+pub struct BridgeRoutePairSide {
+    pub chain: String,
+    pub chain_id: Option<String>,
+    pub asset: String,
+    pub contract_address: Option<String>,
+    pub decimals: u8,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::CreateBridgeRequest)]
+pub struct CreateBridgeRequest {
+    pub recipient: String,
+    pub route: BridgeRoutePair,
+    pub amount: Option<u128>,
+    pub refund_address: Option<String>,
+    pub fee_policy: Option<FeePolicy>,
+    pub max_slippage_bps: Option<u32>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::CreateBridgeResponse)]
+pub struct CreateBridgeResponse {
+    pub bridge_id: String,
+    pub status_token: Option<String>,
+    pub payment_request: String,
+    pub info: CrossChainReceiveInfo,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::GetBridgeStatusRequest)]
+pub struct GetBridgeStatusRequest {
+    pub bridge_id: String,
+    pub status_token: Option<String>,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::BridgeStatus)]
+pub enum BridgeStatus {
+    Created,
+    Pending,
+    Refunding,
+    Completed,
+    Refunded,
+    Failed,
+    Expired,
+}
+
+#[macros::extern_wasm_bindgen(breez_sdk_spark::GetBridgeStatusResponse)]
+pub struct GetBridgeStatusResponse {
+    pub status: BridgeStatus,
+    pub provider_status: Option<String>,
+    pub order_id: Option<String>,
+    pub amount_in: Option<u128>,
+    pub amount_out: Option<u128>,
+    pub deposit_tx_hash: Option<String>,
+    pub delivery_tx_hash: Option<String>,
+    pub delivery_payment_hash: Option<String>,
+    pub refund_tx_hash: Option<String>,
+    pub error_code: Option<String>,
 }
 
 #[macros::extern_wasm_bindgen(breez_sdk_spark::Contact)]

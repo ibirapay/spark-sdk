@@ -1,10 +1,9 @@
-import 'dart:async';
 import 'dart:io';
 
-import 'package:breez_sdk_spark_flutter/breez_sdk_spark.dart';
-import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'package:breez_sdk_spark_flutter/breez_sdk_spark_dart.dart';
 
 import 'advanced.dart';
+import 'bridging.dart';
 import 'commands.dart';
 import 'contacts.dart';
 import 'issuer.dart';
@@ -13,6 +12,7 @@ import 'persistence.dart';
 import 'readline.dart';
 import 'serialization.dart';
 import 'stable_balance.dart';
+import 'token_allowances.dart';
 import 'webhooks.dart';
 
 /// Parses `HOST:PORT` into a [ProxyConfig]. Splits from the right so an IPv6
@@ -46,10 +46,9 @@ Future<void> runCli({
   CliPasskeyConfig? passkeyConfig,
   bool serverMode = false,
   String? lnurlDomain,
+  String? realTimeSyncServerUrl,
   ProxyConfig? proxy,
 }) async {
-  await BreezSdkSparkLib.init(externalLibrary: ExternalLibrary.open(_nativeLibPath()));
-
   final dir = Directory(dataDir);
   if (!dir.existsSync()) {
     dir.createSync(recursive: true);
@@ -97,6 +96,10 @@ Future<void> runCli({
     config = config.copyWith(lnurlDomain: lnurlDomain);
   }
 
+  if (realTimeSyncServerUrl != null) {
+    config = config.copyWith(realTimeSyncServerUrl: realTimeSyncServerUrl);
+  }
+
   if (proxy != null) {
     config = config.copyWith(proxy: proxy);
   }
@@ -110,13 +113,13 @@ Future<void> runCli({
     seed = await resolvePasskeySeed(passkeyConfig, dataDir, apiKey, proxy);
   } else {
     final mnemonic = persistence.getOrCreateMnemonic();
-    seed = Seed.mnemonic(mnemonic: mnemonic, passphrase: null);
+    seed = MnemonicSeed(mnemonic: mnemonic, passphrase: null);
   }
 
-  var builder = SdkBuilder(config: config, seed: seed);
+  final builder = SdkBuilder(config: config, seed: seed);
 
   if (chainApiUrl != null) {
-    builder = builder.withRestChainService(
+    await builder.withRestChainService(
       url: chainApiUrl,
       apiType: chainApiType ?? ChainApiType.esplora,
       credentials: null,
@@ -134,34 +137,30 @@ Future<void> runCli({
       'Using default SQLite storage instead.',
     );
   }
-  builder = builder.withDefaultStorage(storageDir: dataDir);
+  await builder.withDefaultStorage(storageDir: dataDir);
 
   if (accountNumber != null) {
-    builder = builder.withAccountNumber(accountNumber: accountNumber);
+    await builder.withAccountNumber(accountNumber: accountNumber);
   }
 
   final sdk = await builder.build();
 
-  // Listen for events in the background
-  StreamSubscription<SdkEvent>? eventSub;
-  try {
-    final eventStream = sdk.addEventListener().asBroadcastStream();
-    eventSub = eventStream.listen((event) {
-      try {
-        stderr.writeln('Event: ${serialize(event)}');
-      } catch (_) {
-        stderr.writeln('Event: $event');
-      }
-    });
-  } catch (e) {
-    stderr.writeln('Warning: could not subscribe to events: $e');
-  }
+  await sdk.addEventListener(listener: _CliEventListener());
 
   final tokenIssuer = sdk.getTokenIssuer();
 
   await _runRepl(sdk, tokenIssuer, networkEnum, persistence);
+}
 
-  eventSub?.cancel();
+class _CliEventListener implements EventListener {
+  @override
+  Future<void> onEvent(SdkEvent event) async {
+    try {
+      stderr.writeln('Event: ${serializeCompact(event)}');
+    } catch (_) {
+      stderr.writeln('Event: $event');
+    }
+  }
 }
 
 Future<void> _runRepl(
@@ -188,10 +187,12 @@ Future<void> _runRepl(
   final allCommands = [
     ...commandNames,
     ...advancedCommandNames,
+    ...bridgingCommandNames,
     ...issuerCommandNames,
     ...contactsCommandNames,
     ...webhookCommandNames,
     ...stableBalanceCommandNames,
+    ...tokenAllowanceCommandNames,
     'exit',
     'quit',
     'help',
@@ -200,7 +201,7 @@ Future<void> _runRepl(
 
   while (true) {
     try {
-      final line = rl.readLine(promptStr)?.trim();
+      final line = (await rl.readLine(promptStr))?.trim();
       if (line == null) {
         // EOF (CTRL-D)
         stdout.writeln('CTRL-D');
@@ -223,6 +224,8 @@ Future<void> _runRepl(
 
       if (cmdName == 'advanced') {
         await dispatchAdvancedCommand(cmdArgs, sdk);
+      } else if (cmdName == 'bridging') {
+        await dispatchBridgingCommand(cmdArgs, sdk);
       } else if (cmdName == 'issuer') {
         await dispatchIssuerCommand(cmdArgs, tokenIssuer);
       } else if (cmdName == 'contacts') {
@@ -231,6 +234,8 @@ Future<void> _runRepl(
         await dispatchWebhookCommand(cmdArgs, sdk);
       } else if (cmdName == 'stable-balance') {
         await dispatchStableBalanceCommand(cmdArgs, sdk);
+      } else if (cmdName == 'token-allowances') {
+        await dispatchTokenAllowanceCommand(cmdArgs, sdk);
       } else if (registry.containsKey(cmdName)) {
         final entry = registry[cmdName]!;
         await entry.handler(sdk, tokenIssuer, cmdArgs);
@@ -266,6 +271,9 @@ void _printHelp(Map<String, CommandEntry> registry) {
     '  ${'advanced <subcommand>'.padRight(40)} Expert-only commands (use \'advanced help\' for details)',
   );
   stdout.writeln(
+    '  ${'bridging <subcommand>'.padRight(40)} Bridging commands (use \'bridging help\' for details)',
+  );
+  stdout.writeln(
     '  ${'issuer <subcommand>'.padRight(40)} Token issuer commands (use \'issuer help\' for details)',
   );
   stdout.writeln(
@@ -276,6 +284,9 @@ void _printHelp(Map<String, CommandEntry> registry) {
   );
   stdout.writeln(
     '  ${'stable-balance <subcommand>'.padRight(40)} Stable balance commands (use \'stable-balance help\' for details)',
+  );
+  stdout.writeln(
+    '  ${'token-allowances <subcommand>'.padRight(40)} Token allowance commands (use \'token-allowances help\' for details)',
   );
   stdout.writeln('  ${'exit / quit'.padRight(40)} Exit the CLI');
   stdout.writeln('  ${'help'.padRight(40)} Show this help message');
@@ -316,21 +327,13 @@ List<String> _splitArgs(String line) {
   return args;
 }
 
-/// Prompt user for input and return the trimmed response.
-String prompt(String message, {String? defaultValue}) {
-  if (defaultValue != null) {
-    stdout.write('$message[$defaultValue] ');
-  } else {
-    stdout.write(message);
+/// Prompt user for input and return the trimmed response. Piped (non-TTY)
+/// stdin gets no prompt text, so the output that follows starts its own line.
+Future<String> prompt(String message, {String? defaultValue}) async {
+  if (stdin.hasTerminal) {
+    stdout.write(defaultValue != null ? '$message[$defaultValue] ' : message);
   }
-  final line = stdin.readLineSync()?.trim() ?? '';
+  final line = (await input.readLine())?.trim() ?? '';
   if (line.isEmpty && defaultValue != null) return defaultValue;
   return line;
-}
-
-/// Resolve the path to the native library built by `make setup`.
-String _nativeLibPath() {
-  final ext = Platform.isMacOS ? 'dylib' : 'so';
-  return '../../../../../../../packages/flutter/rust/target/release/'
-      'libbreez_sdk_spark_flutter.$ext';
 }

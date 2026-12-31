@@ -2,7 +2,7 @@
 
 # API Overview
 
-- [About Breez SDK - Spark](guide/about_breez_sdk_spark.md)
+- [About Breez SDK](guide/about_breez_sdk_spark.md)
 - [Getting started](guide/getting_started.md)
   - [Installing the SDK](guide/install.md)
     - [iOS/Swift](guide/install_ios_swift.md)
@@ -12,6 +12,7 @@
     - [React Native/Expo](guide/install_react_native.md)
     - [Rust](guide/install_rust.md)
     - [Flutter](guide/install_flutter.md)
+      - [Migrating to uniffi-dart](guide/flutter_migration.md)
     - [Go](guide/install_go.md)
     - [Python](guide/install_python.md)
     - [C#](guide/install_csharp.md)
@@ -56,6 +57,7 @@
 - [Cash App and USDC/USDT](guide/cash_app.md)
   - [Cash App to USDC/USDT](guide/cash_app_to_usdc_usdt.md)
   - [USDC/USDT to Cash App](guide/usdc_usdt_to_cash_app.md)
+- [Bridging USDC/USDT](guide/bridging.md)
 - [End-user fees](guide/end-user_fees.md)
 - [Handling tokens](guide/tokens.md)
   - [Token payments](guide/token_payments.md)
@@ -77,6 +79,7 @@
   - [Managing webhooks](guide/webhooks.md)
   - [Recovering funds](guide/recover_funds.md)
 - [Moving to production](guide/moving_to_production.md)
+- [Reporting an issue](guide/reporting_an_issue.md)
 
 ---
 

@@ -10,8 +10,48 @@ use crate::{
     sdk::{BreezSdk, PendingLightningSend},
     signer::{ExternalPrepareTransferRequest, ExternalPreparedTransfer},
     token_conversion::{ConversionAmount, TokenConversionResponse},
-    utils::fees::fee_overpayment,
+    utils::fees::{
+        bolt11_conversion_floor, bolt11_conversion_min_amount_out, bolt11_deducts_fees,
+        bolt11_fee_from_held_sats, bolt11_fees_included_total, bolt11_route_fee,
+        conversion_fee_for_delivered, ensure_sats_cover_fee, fee_overpayment,
+        fees_included_amount_to_send, fees_included_receiver_amount,
+    },
 };
+
+/// Whether a Bolt11 send prefers the Spark route, and how long it waits for
+/// completion. Without Bolt11 options the SDK's configured preference applies.
+fn bolt11_send_preferences(
+    options: Option<&SendPaymentOptions>,
+    default_prefer_spark: bool,
+) -> (bool, Option<u32>) {
+    match options {
+        Some(SendPaymentOptions::Bolt11Invoice {
+            prefer_spark,
+            completion_timeout_secs,
+        }) => (*prefer_spark, *completion_timeout_secs),
+        Some(
+            SendPaymentOptions::BitcoinAddress { .. } | SendPaymentOptions::SparkAddress { .. },
+        )
+        | None => (default_prefer_spark, None),
+    }
+}
+
+/// The least a conversion must deliver for a Bolt11 send, sized with the fee of
+/// the route the send takes, or tokens get converted for a fee that is never
+/// paid.
+fn bolt11_min_amount_out(
+    amount: u128,
+    options: Option<&SendPaymentOptions>,
+    default_prefer_spark: bool,
+    spark_transfer_fee_sats: Option<u64>,
+    lightning_fee_sats: u64,
+    fee_policy: FeePolicy,
+    invoice_amount_msat: Option<u64>,
+) -> u128 {
+    let (prefer_spark, _) = bolt11_send_preferences(options, default_prefer_spark);
+    let (_, fee_sats) = bolt11_route_fee(prefer_spark, spark_transfer_fee_sats, lightning_fee_sats);
+    bolt11_conversion_min_amount_out(amount, fee_sats, fee_policy, invoice_amount_msat)
+}
 
 pub(super) async fn send(
     sdk: &BreezSdk,
@@ -24,42 +64,46 @@ pub(super) async fn send(
 ) -> Result<SendPaymentResponse, SdkError> {
     // Determine routing preference and actual fee before calculating the send amount,
     // so FeesIncluded deducts the correct fee (Spark=0 vs Lightning).
-    let (prefer_spark, completion_timeout_secs) = match request.options {
-        Some(SendPaymentOptions::Bolt11Invoice {
-            prefer_spark,
-            completion_timeout_secs,
-        }) => (prefer_spark, completion_timeout_secs),
-        _ => (sdk.config.prefer_spark_over_lightning, None),
-    };
-    let is_spark_route = prefer_spark && spark_transfer_fee_sats.is_some();
-    let fee_sats = if is_spark_route {
-        spark_transfer_fee_sats.unwrap_or(0)
-    } else {
-        lightning_fee_sats
-    };
+    let (prefer_spark, completion_timeout_secs) = bolt11_send_preferences(
+        request.options.as_ref(),
+        sdk.config.prefer_spark_over_lightning,
+    );
+    let (is_spark_route, mut fee_sats) =
+        bolt11_route_fee(prefer_spark, spark_transfer_fee_sats, lightning_fee_sats);
 
-    // Handle FeesIncluded: deduct fees from the total balance.
-    // Applies to both amountless invoices and fixed-amount invoices with amount_override
-    // (send-all-with-conversion via LNURL — overpays the invoice to drain the wallet).
+    // Handle FeesIncluded: deduct fees from the total balance. Applies to
+    // amountless invoices, and to fixed-amount invoices with amount_override
+    // (a conversion run on its input, as an LNURL payment in tokens does).
     let is_fees_included = request.prepare_response.fee_policy == FeePolicy::FeesIncluded;
-    let amount_to_send = if is_fees_included
-        && (invoice_details.amount_msat.is_none() || amount_override.is_some())
-    {
-        let total_sats: u64 = match amount_override {
-            Some(sat_balance) => sat_balance,
-            None => amount.try_into()?,
-        };
+    let amount_to_send = if bolt11_deducts_fees(
+        request.prepare_response.fee_policy,
+        invoice_details.amount_msat,
+        amount_override.is_some(),
+    ) {
+        let prepared_sats: u64 = amount.try_into()?;
+        let total_sats = bolt11_fees_included_total(
+            amount_override.unwrap_or(prepared_sats),
+            prepared_sats,
+            invoice_details.amount_msat,
+        );
         // Spark route: deduct known fee directly (often 0).
         // Lightning route: re-estimate fees via calculate_fees_included_amount
         // which handles fee changes between prepare and send.
         let amt = if is_spark_route {
             total_sats.saturating_sub(fee_sats)
         } else {
+            // On an amountless invoice a conversion can deliver more sats than
+            // prepare quoted the fee on. The accepted fee is also the most the
+            // payment may pay.
+            if request.prepare_response.conversion_estimate.is_some() {
+                fee_sats = conversion_fee_for_delivered(fee_sats, prepared_sats, total_sats);
+            }
             calculate_fees_included_amount(
                 sdk,
                 &invoice_details.invoice.bolt11,
                 total_sats,
                 fee_sats,
+                fee_sats.saturating_sub(lightning_fee_sats),
             )
             .await?
         };
@@ -123,7 +167,7 @@ pub(super) async fn send_signed(
     completion_timeout_secs: Option<u32>,
 ) -> Result<SendPaymentResponse, SdkError> {
     let amount_to_send = if fee_policy == FeePolicy::FeesIncluded {
-        receiver_amount_with_overpayment(sdk, bolt11, amount_sat, fee_sat).await?
+        receiver_amount_with_overpayment(sdk, bolt11, amount_sat, fee_sat, 0).await?
     } else {
         amount_sat
     };
@@ -162,19 +206,16 @@ pub(super) async fn send_signed(
 
 /// For `FeesIncluded` + amountless Bolt11: calculates the amount to send
 /// (`receiver_amount` + any overpayment from fee decrease).
+/// `fee_allowance` is the part of `stored_fee` above the prepared fee.
 async fn calculate_fees_included_amount(
     sdk: &BreezSdk,
     invoice: &str,
     user_amount: u64,
     stored_fee: u64,
+    fee_allowance: u64,
 ) -> Result<u64, SdkError> {
-    let receiver_amount = user_amount.saturating_sub(stored_fee);
-    if receiver_amount == 0 {
-        return Err(SdkError::InvalidInput(
-            "Amount too small to cover fees".to_string(),
-        ));
-    }
-    receiver_amount_with_overpayment(sdk, invoice, receiver_amount, stored_fee).await
+    let receiver_amount = fees_included_receiver_amount(user_amount, stored_fee)?;
+    receiver_amount_with_overpayment(sdk, invoice, receiver_amount, stored_fee, fee_allowance).await
 }
 
 async fn receiver_amount_with_overpayment(
@@ -182,29 +223,46 @@ async fn receiver_amount_with_overpayment(
     invoice: &str,
     receiver_amount: u64,
     stored_fee: u64,
+    fee_allowance: u64,
 ) -> Result<u64, SdkError> {
     let current_fee = sdk
         .spark_wallet
         .fetch_lightning_send_fee_estimate(invoice, Some(receiver_amount))
         .await?;
 
-    let overpayment = fee_overpayment(stored_fee, current_fee)?;
-    if overpayment > 0 {
-        info!(
-            overpayment_sats = overpayment,
-            stored_fee_sats = stored_fee,
-            current_fee_sats = current_fee,
-            "FeesIncluded fee overpayment applied for Bolt11"
-        );
+    let overpayment = fee_overpayment(stored_fee, current_fee, fee_allowance)?;
+    if overpayment == 0 {
+        return Ok(receiver_amount);
     }
 
-    Ok(receiver_amount.saturating_add(overpayment))
+    // The fee grows with the amount, so the overpaid amount can cost more than
+    // `current_fee` and take the send over the total it was prepared with.
+    let overpaid_fee = sdk
+        .spark_wallet
+        .fetch_lightning_send_fee_estimate(
+            invoice,
+            Some(receiver_amount.saturating_add(overpayment)),
+        )
+        .await?;
+    let amount_to_send =
+        fees_included_amount_to_send(receiver_amount, stored_fee, overpayment, overpaid_fee);
+    info!(
+        overpayment_sats = amount_to_send.saturating_sub(receiver_amount),
+        stored_fee_sats = stored_fee,
+        current_fee_sats = current_fee,
+        overpaid_fee_sats = overpaid_fee,
+        "FeesIncluded fee overpayment for Bolt11"
+    );
+
+    Ok(amount_to_send)
 }
 
 /// Runs the token conversion for a Bolt11 send, returning the conversion response
-/// and its `OngoingPayment` purpose. `AmountIn` passes through; `MinAmountOut` is
-/// expanded to cover the routing fee (Spark transfer when preferred and available,
-/// otherwise Lightning) so the converter delivers enough to complete the send.
+/// and its `OngoingPayment` purpose. For a fixed-amount invoice, `AmountIn` becomes
+/// `AmountInWithMinOut`, floored at the invoice plus the route fee less the
+/// `held_sats` the send adds to the conversion's output. `MinAmountOut` adds
+/// the routing fee (Spark transfer when preferred and available, otherwise
+/// Lightning), unless the send takes the fee out of the amount.
 #[expect(clippy::too_many_arguments)]
 pub(in crate::sdk::payments) async fn convert_token(
     sdk: &BreezSdk,
@@ -215,26 +273,50 @@ pub(in crate::sdk::payments) async fn convert_token(
     request: &SendPaymentRequest,
     token_identifier: Option<&String>,
     conversion_amount: ConversionAmount,
+    held_sats: u128,
+    approved_amount_in: Option<u128>,
 ) -> Result<(TokenConversionResponse, ConversionPurpose), SdkError> {
     let purpose = ConversionPurpose::OngoingPayment {
         payment_request: invoice_details.invoice.bolt11.clone(),
     };
 
+    let (prefer_spark, _) = bolt11_send_preferences(
+        request.options.as_ref(),
+        sdk.config.prefer_spark_over_lightning,
+    );
+    let (_, fee_sats) = bolt11_route_fee(prefer_spark, spark_transfer_fee_sats, lightning_fee_sats);
     let conversion_amount = match conversion_amount {
-        ConversionAmount::AmountIn(_) => conversion_amount,
+        ConversionAmount::AmountIn(amount_in) => {
+            // The converted sats are the amount sent, so a fee on top has to
+            // come from sats the wallet already holds. Checked before the
+            // conversion, which cannot be undone.
+            if let Some(fee_sats) = bolt11_fee_from_held_sats(
+                request.prepare_response.fee_policy,
+                Some(prefer_spark),
+                spark_transfer_fee_sats,
+                lightning_fee_sats,
+            ) {
+                ensure_sats_cover_fee(sdk.spark_wallet.get_balance().await?, fee_sats)?;
+            }
+            match bolt11_conversion_floor(invoice_details.amount_msat, fee_sats, held_sats) {
+                Some(min_amount_out) => ConversionAmount::AmountInWithMinOut {
+                    amount_in,
+                    min_amount_out,
+                },
+                None => ConversionAmount::AmountIn(amount_in),
+            }
+        }
+        ConversionAmount::AmountInWithMinOut { .. } => conversion_amount,
         ConversionAmount::MinAmountOut(amount) => {
-            // Determine the fee to be used based on preference
-            let fee_sats = match request.options {
-                Some(SendPaymentOptions::Bolt11Invoice { prefer_spark, .. }) => {
-                    match (prefer_spark, spark_transfer_fee_sats) {
-                        (true, Some(fee)) => fee,
-                        _ => lightning_fee_sats,
-                    }
-                }
-                _ => lightning_fee_sats,
-            };
-            // The absolute minimum amount out is the lightning invoice amount plus fee
-            ConversionAmount::MinAmountOut(amount.saturating_add(u128::from(fee_sats)))
+            ConversionAmount::MinAmountOut(bolt11_min_amount_out(
+                amount,
+                request.options.as_ref(),
+                sdk.config.prefer_spark_over_lightning,
+                spark_transfer_fee_sats,
+                lightning_fee_sats,
+                request.prepare_response.fee_policy,
+                invoice_details.amount_msat,
+            ))
         }
     };
 
@@ -246,8 +328,12 @@ pub(in crate::sdk::payments) async fn convert_token(
             &purpose,
             token_identifier,
             conversion_amount,
+            approved_amount_in,
             None,
         )
         .await?;
     Ok((response, purpose))
 }
+
+#[cfg(test)]
+mod tests;

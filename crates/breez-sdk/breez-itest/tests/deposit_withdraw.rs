@@ -9,6 +9,82 @@ use tracing::{info, warn};
 // Local helpers
 // ---------------------
 
+#[cfg(not(feature = "local-itest"))]
+async fn wait_for_transaction(env: &Environment, txid: &str) -> Result<bitcoin::Transaction> {
+    for _ in 0..60 {
+        if let Ok(tx) = env.transaction(txid).await {
+            return Ok(tx);
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+    anyhow::bail!("transaction {txid} did not reach the chain")
+}
+
+/// The indexes of the outputs of `tx` that an spdk wallet with `receiver`'s
+/// keys finds as its own. The wallet decides which inputs count from the
+/// scripts of the outputs they spend, so the parents come from the chain.
+#[cfg(not(feature = "local-itest"))]
+async fn outputs_found_by_silent_payment_wallet(
+    env: &Environment,
+    tx: &bitcoin::Transaction,
+    receiver: &silentpayments::receiving::Receiver,
+    scan_secret: &bitcoin::secp256k1::SecretKey,
+) -> Result<Vec<usize>> {
+    use std::collections::{HashMap, HashSet};
+
+    use bitcoin::secp256k1::XOnlyPublicKey;
+    use silentpayments::utils::OutPoint;
+    use silentpayments::utils::receiving::{
+        calculate_ecdh_shared_secret, calculate_tweak_data, get_pubkey_from_input,
+    };
+
+    let mut input_keys = Vec::new();
+    let mut outpoints = Vec::new();
+    for input in &tx.input {
+        let previous = input.previous_output;
+        let parent = env.transaction(&previous.txid.to_string()).await?;
+        let spent = parent
+            .output
+            .get(usize::try_from(previous.vout)?)
+            .ok_or_else(|| anyhow::anyhow!("the parent of {previous} has no such output"))?;
+        if let Some(key) = get_pubkey_from_input(
+            input.script_sig.as_bytes(),
+            &input.witness.to_vec(),
+            spent.script_pubkey.as_bytes(),
+        )? {
+            input_keys.push(key);
+        }
+        outpoints.push(OutPoint::from_txid_and_vout(
+            &previous.txid.to_string(),
+            previous.vout,
+        )?);
+    }
+    let tweak_data = calculate_tweak_data(&input_keys.iter().collect::<Vec<_>>(), &outpoints)?;
+    let shared_secret = calculate_ecdh_shared_secret(&tweak_data, scan_secret);
+
+    let taproot_outputs = tx
+        .output
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| output.script_pubkey.is_p2tr())
+        .map(|(index, output)| {
+            let key = XOnlyPublicKey::from_slice(&output.script_pubkey.as_bytes()[2..])?;
+            Ok((index, key))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let keys: Vec<XOnlyPublicKey> = taproot_outputs.iter().map(|(_, key)| *key).collect();
+    let found: HashSet<XOnlyPublicKey> = receiver
+        .scan_transaction(&shared_secret, &keys)?
+        .into_values()
+        .flat_map(HashMap::into_keys)
+        .collect();
+    Ok(taproot_outputs
+        .into_iter()
+        .filter(|(_, key)| found.contains(key))
+        .map(|(index, _)| index)
+        .collect())
+}
+
 async fn wait_for_unclaimed_event(
     event_rx: &mut tokio::sync::mpsc::Receiver<SdkEvent>,
     timeout: u64,
@@ -41,7 +117,8 @@ async fn wait_for_unclaimed_event(
 /// the UTXO until the provider spends it, so the deposit stays listed. Through
 /// that window it must read as claimed rather than failed: it reaches
 /// `Claimed` once the credit lands, never carries a claim error, is never named
-/// by an `UnclaimedDeposits`, and is never deleted and re-announced.
+/// by an `UnclaimedDeposits`, and is never deleted and re-announced. The watch
+/// ends after `window` seconds, or after three syncs that find the deposit gone.
 async fn assert_settled_while_reported(
     sdk: &BreezSdk,
     event_rx: &mut tokio::sync::mpsc::Receiver<SdkEvent>,
@@ -50,6 +127,7 @@ async fn assert_settled_while_reported(
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(window);
     let mut went_absent = false;
+    let mut syncs_while_absent = 0;
     let mut saw_claimed = false;
     while tokio::time::Instant::now() < deadline {
         while let Ok(event) = event_rx.try_recv() {
@@ -93,9 +171,19 @@ async fn assert_settled_while_reported(
                 );
             }
             // The provider spent the output and both sources stopped reporting it.
-            None => went_absent = true,
+            // If the SDK deleted the row while the UTXO was still reported, its
+            // next sync announces the deposit again.
+            None => {
+                went_absent = true;
+                if syncs_while_absent == 3 {
+                    break;
+                }
+                sdk.sync_wallet(SyncWalletRequest {}).await?;
+                syncs_while_absent += 1;
+                continue;
+            }
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(POLL).await;
     }
     // Which branch held decides what the run proved: seeing the deposit marked
     // claimed verifies the mark, going absent only means the output was spent
@@ -223,6 +311,17 @@ async fn test_onchain_withdraw_to_static_address(#[future] env: Result<Environme
     info!("Alice withdraw status: {:?}", send_resp.payment.status);
     assert!(matches!(send_resp.payment.method, PaymentMethod::Withdraw));
     assert!(matches!(send_resp.payment.payment_type, PaymentType::Send));
+    let Some(PaymentDetails::Withdraw {
+        destination_address,
+        ..
+    }) = &send_resp.payment.details
+    else {
+        anyhow::bail!(
+            "expected withdraw details, got {:?}",
+            send_resp.payment.details
+        );
+    };
+    assert_eq!(destination_address, &bob_address);
 
     let stored_payment = alice
         .sdk
@@ -269,6 +368,104 @@ async fn test_onchain_withdraw_to_static_address(#[future] env: Result<Environme
         unclaimed.is_empty(),
         "Unclaimed deposits should be empty after auto-claim"
     );
+
+    Ok(())
+}
+
+// The local sspd does not support silent payment withdrawals.
+#[cfg(not(feature = "local-itest"))]
+#[rstest]
+#[test_log::test(tokio::test)]
+async fn test_onchain_withdraw_to_silent_payment_address(
+    #[future] env: Result<Environment>,
+) -> Result<()> {
+    let env = env.await?;
+    let mut alice = env.create_wallet().await?;
+    ensure_funded(&mut alice, 120_000).await?;
+
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let scan_secret = bitcoin::secp256k1::SecretKey::from_slice(&[21; 32])?;
+    let spend_key = bitcoin::secp256k1::SecretKey::from_slice(&[22; 32])?.public_key(&secp);
+    let receiver = silentpayments::receiving::Receiver::new(
+        silentpayments::SpVersion::ZERO,
+        scan_secret.public_key(&secp),
+        spend_key,
+        silentpayments::receiving::Label::new(scan_secret, 0),
+        silentpayments::Network::Regtest,
+    )?;
+    let address = receiver.receiving_code().to_string();
+    info!("Silent payment address: {address}");
+
+    // A BIP-353 record usually contains a URI like this one. The payer picks the
+    // silent payment address, since the SDK cannot pay the BOLT12 offer.
+    let uri = format!(
+        "bitcoin:?sp={address}&lno=lno1zcss9mk8y3wkklfvevcrszlmu23kfrxh49px20665dqwmn4p72pksese"
+    );
+    let InputType::Bip21(bip_21) = alice.sdk.parse(&uri).await? else {
+        anyhow::bail!("expected a BIP-21 URI");
+    };
+    let [
+        InputType::SilentPaymentAddress(silent_payment),
+        InputType::Bolt12Offer(_),
+    ] = &bip_21.payment_methods[..]
+    else {
+        anyhow::bail!("unexpected payment methods: {:?}", bip_21.payment_methods);
+    };
+
+    let amount = 15_000u64;
+    let prepare = alice
+        .sdk
+        .prepare_send_payment(PrepareSendPaymentRequest {
+            payment_request: PaymentRequest::Input {
+                input: silent_payment.address.clone(),
+            },
+            amount: Some(u128::from(amount)),
+            token_identifier: None,
+            conversion_options: None,
+            fee_policy: None,
+        })
+        .await?;
+    let SendPaymentMethod::BitcoinAddress {
+        address: details, ..
+    } = &prepare.payment_method
+    else {
+        anyhow::bail!(
+            "expected an on-chain send, got {:?}",
+            prepare.payment_method
+        );
+    };
+    assert_eq!(details.address, address);
+
+    let send_resp = alice
+        .sdk
+        .send_payment(SendPaymentRequest {
+            prepare_response: prepare,
+            options: None,
+            idempotency_key: None,
+        })
+        .await?;
+    assert!(matches!(send_resp.payment.method, PaymentMethod::Withdraw));
+    let Some(PaymentDetails::Withdraw {
+        tx_id,
+        vout,
+        destination_address,
+    }) = send_resp.payment.details
+    else {
+        anyhow::bail!(
+            "expected withdraw details, got {:?}",
+            send_resp.payment.details
+        );
+    };
+    assert_eq!(vout, 0);
+    assert_eq!(destination_address, address);
+
+    // The recipient's wallet finds the payout without the SSP's proof.
+    let tx = wait_for_transaction(&env, &tx_id).await?;
+    assert_eq!(
+        outputs_found_by_silent_payment_wallet(&env, &tx, &receiver, &scan_secret).await?,
+        vec![0]
+    );
+    assert_eq!(tx.output[0].value.to_sat(), amount);
 
     Ok(())
 }
@@ -326,7 +523,11 @@ async fn test_deposit_fee_manual_claim(#[future] env: Result<Environment>) -> Re
         .claim_deposit(ClaimDepositRequest {
             txid: txid_found.clone(),
             vout,
-            max_fee: Some(MaxFee::Fixed { amount: 100_000 }),
+            max_fee: Some(MaxFee {
+                onchain: MaxOnchainFee::Fixed { amount: 100_000 },
+                proportional_ppm: None,
+                fixed_sats: None,
+            }),
         })
         .await?;
     // A standard (mature) claim settles synchronously and returns the payment.
@@ -407,7 +608,11 @@ async fn test_claim_deposit_records_the_max_fee(#[future] env: Result<Environmen
     // it was held to is what the deposit now stands at. Whether that comes back as
     // a deferral or an error depends on whether the deposit has matured yet, which
     // is a race on regtest, so this asserts only that nothing was claimed.
-    let ceiling = MaxFee::Fixed { amount: 1 };
+    let ceiling = MaxFee {
+        onchain: MaxOnchainFee::Fixed { amount: 1 },
+        proportional_ppm: None,
+        fixed_sats: None,
+    };
     let refused = bob
         .sdk
         .claim_deposit(ClaimDepositRequest {
@@ -767,13 +972,14 @@ async fn test_deposit_fee_refund(#[future] env: Result<Environment>) -> Result<(
     // The replacement is on the network and the refund it displaced is gone,
     // allowing for propagation to the mempool API.
     let mut evicted = false;
-    for _ in 0..10 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
         let has_replacement = env.transaction(&replacement.tx_id).await.is_ok();
         if has_replacement && env.transaction(&refund.tx_id).await.is_err() {
             evicted = true;
             break;
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(POLL).await;
     }
     assert!(
         evicted,
@@ -950,7 +1156,11 @@ async fn test_deposit_too_small_to_claim(#[future] env: Result<Environment>) -> 
         .claim_deposit(ClaimDepositRequest {
             txid: dep.txid.clone(),
             vout: dep.vout,
-            max_fee: Some(MaxFee::Fixed { amount: 100_000 }),
+            max_fee: Some(MaxFee {
+                onchain: MaxOnchainFee::Fixed { amount: 100_000 },
+                proportional_ppm: None,
+                fixed_sats: None,
+            }),
         })
         .await;
     assert!(
@@ -1064,12 +1274,29 @@ async fn test_deposits_to_multiple_addresses(#[future] env: Result<Environment>)
     Ok(())
 }
 
+/// Whether an instant claim has taken the deposit `txid` funded: one still
+/// settling, or one whose credit has arrived.
+async fn instant_claim_made(sdk: &BreezSdk, txid: &str) -> Result<bool> {
+    let deposits = sdk
+        .list_unclaimed_deposits(ListUnclaimedDepositsRequest {})
+        .await?
+        .deposits;
+    Ok(deposits.iter().any(|deposit| {
+        deposit.txid == txid
+            && matches!(
+                deposit.instant_claim_status,
+                Some(InstantClaimStatus::Submitted { .. } | InstantClaimStatus::Claimed)
+            )
+    }))
+}
+
 /// Manual instant claim path, end to end against the deployed SSP: it exercises
 /// the ported user statement, the ECIES key-share transport, and the claim
-/// mutation. Auto-claiming is disabled by a configured `max_deposit_claim_fee` of
-/// 0, which now blocks both the instant attempt and the claim at maturity, so the
-/// manual `claim_deposit` with its own ceiling is the only thing that can claim
-/// the funded deposit.
+/// mutation. A configured `max_deposit_claim_fee` of 0 keeps the SDK from claiming
+/// the deposit on its own, both instantly and at maturity, until the SDK records
+/// the ceiling of the test's `claim_deposit` call for the deposit. From then on the
+/// SDK's background sync can claim the deposit with that ceiling too, and the test
+/// accepts a claim the sync submits.
 ///
 /// It reads the vout straight from the funding tx to claim as early as possible,
 /// but the claim does not depend on winning that race: a deposit that confirms
@@ -1122,11 +1349,17 @@ async fn test_manual_instant_deposit_claim(#[future] env: Result<Environment>) -
         .map(|(i, _)| i as u32)
         .expect("funding tx has no output paying the deposit address");
 
-    // Claim instantly, retrying only while the SSP indexes the mempool tx. A quote
-    // with no fulfillment plans leaves nothing to claim: skip. Any other error (a
-    // rejected statement, the failure worth catching) fails fast.
+    // Claim instantly, retrying only while the SSP indexes the mempool tx, and stop
+    // once an instant claim has taken the deposit, whichever claim made it. A
+    // quote with no fulfillment plans leaves nothing to claim: skip. Any other
+    // error (a rejected statement, the failure worth catching) fails fast.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let claim_resp = loop {
+        if instant_claim_made(&bob.sdk, &txid).await? {
+            break ClaimDepositResponse {
+                outcome: ClaimDepositOutcome::Submitted,
+            };
+        }
         match bob
             .sdk
             .claim_deposit(ClaimDepositRequest {
@@ -1134,18 +1367,23 @@ async fn test_manual_instant_deposit_claim(#[future] env: Result<Environment>) -
                 vout,
                 // regtest quotes a 0-conf plan, whose spread carries a 3% term:
                 // ~1_700 sats at 50k, so the ceiling has to clear that.
-                max_fee: Some(MaxFee::Fixed { amount: 3_000 }),
+                max_fee: Some(MaxFee {
+                    onchain: MaxOnchainFee::Fixed { amount: 3_000 },
+                    proportional_ppm: None,
+                    fixed_sats: None,
+                }),
             })
             .await
         {
             Ok(resp) => break resp,
-            // Two transient stages: the SSP has not indexed the tx yet
-            // ("Transaction not found"), and it has but the UTXO is not deep
-            // enough on every operator yet ("...confirmations..."). Retry only
-            // those. A submission rejection phrased with "not found"
-            // (unknown/consumed quote) falls through and fails fast.
+            // Three transient stages: the SSP has not indexed the tx yet
+            // ("Transaction not found"), it has but the UTXO is not deep enough
+            // on every operator yet ("...confirmations..."), and a background
+            // sync pass holds the deposit's claim guard. Retry only those. A
+            // submission rejection phrased with "not found" (unknown/consumed
+            // quote) falls through and fails fast.
             Err(e)
-                if {
+                if matches!(e, SdkError::DepositClaimInProgress { .. }) || {
                     let msg = e.to_string().to_lowercase();
                     msg.contains("transaction not found") || msg.contains("confirmation")
                 } =>
@@ -1159,7 +1397,17 @@ async fn test_manual_instant_deposit_claim(#[future] env: Result<Environment>) -
                 info!("instant claim not ready yet, retrying: {e}");
                 // Poll tightly: the window closes as soon as the deposit matures
                 // (regtest mines fast), so claim as early as the SSP allows.
-                sleep(Duration::from_secs(1)).await;
+                sleep(POLL).await;
+            }
+            // A call that failed transiently still recorded its fee ceiling, which
+            // lets a background sync pass claim the deposit first. The SDK reports
+            // that as an error, since this call's claim did not happen.
+            Err(e) if e.to_string().contains("already been claimed") => {
+                warn!(
+                    "SKIP early-claim assertions: a background sync pass claimed the deposit \
+                     first, with the fee ceiling an earlier attempt recorded"
+                );
+                return Ok(());
             }
             Err(e) => return Err(e.into()),
         }
@@ -1200,9 +1448,9 @@ async fn test_manual_instant_deposit_claim(#[future] env: Result<Environment>) -
     assert!(
         matches!(
             dep.instant_claim_status,
-            Some(InstantClaimStatus::Submitted { .. })
+            Some(InstantClaimStatus::Submitted { .. } | InstantClaimStatus::Claimed)
         ),
-        "instant-claimed deposit must be marked Submitted: {:?}",
+        "instant-claimed deposit must be marked Submitted or Claimed: {:?}",
         dep.instant_claim_status
     );
 
@@ -1277,7 +1525,7 @@ async fn test_fetch_claim_deposit_quote(#[future] env: Result<Environment>) -> R
         {
             break quote;
         }
-        sleep(Duration::from_secs(1)).await;
+        sleep(POLL).await;
     };
     info!("Deposit claim quote: {quote:?}");
 
@@ -1350,7 +1598,7 @@ async fn test_fetch_claim_deposit_quote(#[future] env: Result<Environment>) -> R
         if tokio::time::Instant::now() >= deadline {
             break None;
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(POLL).await;
     };
 
     match matured {
@@ -1392,7 +1640,7 @@ async fn test_fetch_claim_deposit_quote(#[future] env: Result<Environment>) -> R
         if tokio::time::Instant::now() >= deadline {
             break None;
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(POLL).await;
     };
 
     match deep {
@@ -1466,7 +1714,11 @@ async fn test_claim_deposit_rejects_concurrent_calls(
     let request = || ClaimDepositRequest {
         txid: txid.clone(),
         vout,
-        max_fee: Some(MaxFee::Fixed { amount: 3_000 }),
+        max_fee: Some(MaxFee {
+            onchain: MaxOnchainFee::Fixed { amount: 3_000 },
+            proportional_ppm: None,
+            fixed_sats: None,
+        }),
     };
     let (r1, r2) = tokio::join!(
         bob.sdk.claim_deposit(request()),
@@ -1512,7 +1764,11 @@ async fn test_zero_conf_deposit_auto_claim(#[future] env: Result<Environment>) -
     // this test funds.
     let mut bob = env
         .create_wallet_seeing_mempool(|cfg| {
-            cfg.max_deposit_claim_fee = Some(MaxFee::Fixed { amount: 3_000 });
+            cfg.max_deposit_claim_fee = Some(MaxFee {
+                onchain: MaxOnchainFee::Fixed { amount: 3_000 },
+                proportional_ppm: None,
+                fixed_sats: None,
+            });
         })
         .await?;
 
@@ -1602,8 +1858,8 @@ async fn test_zero_conf_deposit_auto_claim(#[future] env: Result<Environment>) -
 /// claimed, but the deposit is still discovered in the mempool and surfaced.
 /// That discovery is the input such an app acts on.
 ///
-/// Deterministic in a way the auto-claim test is not: with no ceiling the SSP is
-/// never asked for anything, so only the block race can cut it short, and a local
+/// Deterministic in a way the auto-claim test is not: with no ceiling the SDK never
+/// asks the SSP to claim, so only the block race can cut it short, and a local
 /// stack holds its blocks.
 #[rstest]
 #[test_log::test(tokio::test)]
@@ -1656,9 +1912,50 @@ async fn test_zero_conf_deposit_discovered_without_auto_claim(
         "the deposit amount comes from the funding transaction"
     );
 
-    // Discovery does not depend on the ceiling, but claiming does: with none
-    // configured the deposit stays unclaimed and uncredited.
-    sleep(Duration::from_secs(15)).await;
+    // Discovery does not depend on the ceiling, but claiming does. Once the SSP
+    // offers an early claim, a sync that tried one would mark the deposit before
+    // it reports the sync done, while the claim's credit would land only later.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let quote = bob
+            .sdk
+            .fetch_claim_deposit_quote(FetchClaimDepositQuoteRequest {
+                txid: txid.clone(),
+                vout: discovered.vout,
+            })
+            .await?;
+        if quote.instant.is_some() {
+            break;
+        }
+        // The SSP offers an early claim only before maturity.
+        if quote.confirmations >= quote.mature.confirmations_required {
+            anyhow::ensure!(hold.is_none(), "the deposit matured while blocks were held");
+            warn!(
+                "SKIP test_zero_conf_deposit_discovered_without_auto_claim: the deposit matured before the SSP offered an early claim"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the SSP offered no early claim of the deposit within 60 seconds"
+        );
+        sleep(POLL).await;
+    }
+    bob.sdk.sync_wallet(SyncWalletRequest {}).await?;
+    let deposit = bob
+        .sdk
+        .list_unclaimed_deposits(ListUnclaimedDepositsRequest {})
+        .await?
+        .deposits
+        .into_iter()
+        .find(|d| d.txid == txid)
+        .ok_or_else(|| {
+            anyhow::anyhow!("the deposit must stay listed for the app to claim itself")
+        })?;
+    assert_eq!(
+        deposit.instant_claim_status, None,
+        "nothing should be claimed without a fee ceiling"
+    );
     let balance = bob
         .sdk
         .get_info(GetInfoRequest {
@@ -1668,16 +1965,7 @@ async fn test_zero_conf_deposit_discovered_without_auto_claim(
         .balance_sats;
     assert_eq!(
         balance, start_balance,
-        "nothing should be claimed without a fee ceiling"
-    );
-    assert!(
-        bob.sdk
-            .list_unclaimed_deposits(ListUnclaimedDepositsRequest {})
-            .await?
-            .deposits
-            .iter()
-            .any(|d| d.txid == txid),
-        "the deposit must stay listed for the app to claim itself"
+        "nothing should be credited without a fee ceiling"
     );
 
     Ok(())

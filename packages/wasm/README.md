@@ -1,12 +1,13 @@
-# Breez SDK - Spark
+# Breez SDK
+
+## **Overview**
+
+The Breez SDK provides developers with an end-to-end solution for integrating instant, non-custodial bitcoin and stablecoins into their apps and services. It eliminates the need for third parties, simplifies the complexities of Bitcoin and Lightning, and enables seamless onboarding for billions of users to the future of value transfer.
 
 ## **What is the Breez SDK?**
 
-The Breez SDK provides developers with an end-to-end solution for integrating self-custodial Lightning into their apps and services. It eliminates the need for third parties, simplifies the complexities of Bitcoin and Lightning, and enables seamless onboarding for billions of users to the future of value transfer.
+It’s a nodeless integration that offers a non-custodial, end-to-end solution for integrating bitcoin and stablecoins, utilizing the Bitcoin-native Layer 2 Lightning & Spark, with on-chain interoperability and third-party fiat on-ramps.
 
-## **What is the Breez SDK - Spark?**
-
-It’s a nodeless integration that offers a self-custodial, end-to-end solution for integrating Lightning payments, utilizing Spark with on-chain interoperability and third-party fiat on-ramps.
 
 ## Installation
 
@@ -24,7 +25,7 @@ yarn add @breeztech/breez-sdk-spark
 
 ## Usage
 
-Head over to the Breez SDK - Spark [documentation](https://sdk-doc-spark.breez.technology/) to start implementing Lightning in your app.
+Head over to the Breez SDK [documentation](https://docs.breez.technology/) to start implementing instant bitcoin and stablecoins in your app or service.
 
 ### Web
 
@@ -84,7 +85,7 @@ export default function Wallet() {
 
 > **Note**: This package requires Node.js v22 or higher.
 
-When developing a Node.js application, use `require("@breeztech/breez-sdk-spark")` (or the explicit `@breeztech/breez-sdk-spark/nodejs` subpath). No `init()` call is needed — the WASM module loads automatically.
+When developing a Node.js application, use `require("@breeztech/breez-sdk-spark")` or `import` from it (or the explicit `@breeztech/breez-sdk-spark/nodejs` subpath). No `init()` call is needed: the WASM module loads automatically.
 
 ```js
 const {
@@ -111,7 +112,7 @@ console.log(`Balance: ${info.balanceSats} sats`);
 |---------|-------------|---------------|
 | `@breeztech/breez-sdk-spark` | Node.js / Browser (default) | CJS / ESM |
 | `@breeztech/breez-sdk-spark/web` | Browser | ESM |
-| `@breeztech/breez-sdk-spark/nodejs` | Node.js | CJS |
+| `@breeztech/breez-sdk-spark/nodejs` | Node.js | CJS / ESM |
 | `@breeztech/breez-sdk-spark/bundler` | Bundler (Webpack, Vite) | ESM |
 | `@breeztech/breez-sdk-spark/deno` | Deno | ESM |
 | `@breeztech/breez-sdk-spark/ssr` | SSR (explicit) | ESM |

@@ -23,6 +23,7 @@ public static class CommandNames
     {
         "get-info",
         "get-payment",
+        "fetch-lightning-send-status",
         "sync",
         "list-payments",
         "receive",
@@ -32,14 +33,13 @@ public static class CommandNames
         "lnurl-withdraw",
         "lnurl-auth",
         "claim-htlc-payment",
+        "fetch-htlc-payments",
         "claim-deposit",
         "fetch-claim-deposit-quote",
         "parse",
         "refund-deposit",
         "list-unclaimed-deposits",
         "buy-bitcoin",
-        "bridge-from-cash-app",
-        "bridge-to-cash-app",
         "check-lightning-address-available",
         "get-lightning-address",
         "register-lightning-address",
@@ -53,6 +53,7 @@ public static class CommandNames
         "fetch-conversion-limits",
         "get-user-settings",
         "set-user-settings",
+        "pull-payment",
         "get-spark-status",
     };
 }
@@ -80,6 +81,12 @@ public static class Commands
                 Name = "get-payment",
                 Description = "Get the payment with the given ID",
                 Run = HandleGetPayment
+            },
+            ["fetch-lightning-send-status"] = new()
+            {
+                Name = "fetch-lightning-send-status",
+                Description = "Fetch the status of this wallet's Lightning payment of a Bolt11 invoice from the operators",
+                Run = HandleFetchLightningSendStatus
             },
             ["sync"] = new()
             {
@@ -111,6 +118,12 @@ public static class Commands
                 Description = "Pay several recipients with one token transaction",
                 Run = HandlePayBatch
             },
+            ["pull-payment"] = new()
+            {
+                Name = "pull-payment",
+                Description = "Pull a payment from a wallet that granted this wallet an allowance",
+                Run = HandlePullPayment
+            },
             ["lnurl-pay"] = new()
             {
                 Name = "lnurl-pay",
@@ -134,6 +147,12 @@ public static class Commands
                 Name = "claim-htlc-payment",
                 Description = "Claim an HTLC payment",
                 Run = HandleClaimHtlcPayment
+            },
+            ["fetch-htlc-payments"] = new()
+            {
+                Name = "fetch-htlc-payments",
+                Description = "Fetch the HTLC payments locked to a payment hash from the operators",
+                Run = HandleFetchHtlcPayments
             },
             ["claim-deposit"] = new()
             {
@@ -170,18 +189,6 @@ public static class Commands
                 Name = "buy-bitcoin",
                 Description = "Buy Bitcoin using an external provider",
                 Run = HandleBuyBitcoin
-            },
-            ["bridge-from-cash-app"] = new()
-            {
-                Name = "bridge-from-cash-app",
-                Description = "Bridge from Cash App to USDC/USDT on an external chain",
-                Run = HandleBridgeFromCashApp
-            },
-            ["bridge-to-cash-app"] = new()
-            {
-                Name = "bridge-to-cash-app",
-                Description = "Bridge USDC/USDT from an external chain to a Cash App user",
-                Run = HandleBridgeToCashApp
             },
             ["check-lightning-address-available"] = new()
             {
@@ -283,10 +290,12 @@ public static class Commands
             Console.WriteLine($"  {name,-40} {registry[name].Description}");
         }
         Console.WriteLine($"  {"advanced <subcommand>",-40} Expert-only commands (use 'advanced help' for details)");
+        Console.WriteLine($"  {"bridging <subcommand>",-40} Bridging commands (use 'bridging help' for details)");
         Console.WriteLine($"  {"issuer <subcommand>",-40} Token issuer commands (use 'issuer help' for details)");
         Console.WriteLine($"  {"contacts <subcommand>",-40} Contact commands (use 'contacts help' for details)");
         Console.WriteLine($"  {"webhooks <subcommand>",-40} Webhook commands (use 'webhooks help' for details)");
         Console.WriteLine($"  {"stable-balance <subcommand>",-40} Stable balance commands (use 'stable-balance help' for details)");
+        Console.WriteLine($"  {"token-allowances <subcommand>",-40} Token allowance commands (use 'token-allowances help' for details)");
         Console.WriteLine($"  {"exit / quit",-40} Exit the CLI");
         Console.WriteLine($"  {"help",-40} Show this help message");
         Console.WriteLine();
@@ -407,6 +416,22 @@ public static class Commands
         }
 
         var result = await sdk.GetPayment(request: new GetPaymentRequest(paymentId: args[0]));
+        Serialization.PrintValue(result);
+    }
+
+    // --- fetch-lightning-send-status ---
+
+    private static async Task HandleFetchLightningSendStatus(BreezSdk sdk, Func<string, string?> readline, string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.WriteLine("Usage: fetch-lightning-send-status <invoice>");
+            return;
+        }
+
+        var result = await sdk.FetchLightningSendStatus(
+            request: new FetchLightningSendStatusRequest(invoice: args[0])
+        );
         Serialization.PrintValue(result);
     }
 
@@ -532,11 +557,14 @@ public static class Commands
         var expirySecsStr = GetFlag(args, "-e", "--expiry-secs");
         var senderPubKey = GetFlag(args, "-s", "--sender-public-key");
         var hodl = HasFlag(args, "--hodl");
+        var preimage = GetFlag(args, "--preimage");
+        var descriptionHash = GetFlag(args, "--description-hash");
         var newAddress = HasFlag(args, "--new-address");
         var crossChainMaxSlippageStr = GetFlag(args, "--cross-chain-max-slippage-bps");
         var crossChainFeesIncluded = HasFlag(args, "--cross-chain-fees-included");
         var crossChainTargetOverpayStr = GetFlag(args, "--cross-chain-target-overpay-bps");
         var crossChainToBitcoin = HasFlag(args, "--cross-chain-to-bitcoin");
+        var crossChainRefundAddress = GetFlag(args, "--cross-chain-refund-address");
 
         if (method == null)
         {
@@ -575,6 +603,17 @@ public static class Commands
                 break;
 
             case "bolt11":
+                if (hodl && preimage != null)
+                {
+                    Console.Error.WriteLine("--hodl and --preimage cannot be used together");
+                    return;
+                }
+                if (description != null && descriptionHash != null)
+                {
+                    Console.Error.WriteLine("--description and --description-hash cannot be used together");
+                    return;
+                }
+
                 ulong? amountSats = null;
                 if (amountStr != null)
                 {
@@ -586,20 +625,25 @@ public static class Commands
                 {
                     var preimageBytes = new byte[32];
                     RandomNumberGenerator.Fill(preimageBytes);
-                    var preimage = Convert.ToHexString(preimageBytes).ToLowerInvariant();
+                    var hodlPreimage = Convert.ToHexString(preimageBytes).ToLowerInvariant();
                     paymentHash = ComputeSha256Hex(preimageBytes);
 
-                    Console.WriteLine($"HODL invoice preimage: {preimage}");
+                    Console.WriteLine($"HODL invoice preimage: {hodlPreimage}");
                     Console.WriteLine($"Payment hash: {paymentHash}");
                     Console.WriteLine("Save the preimage! Use `claim-htlc-payment` with it to settle.");
                 }
 
+                Bolt11InvoiceDescription invoiceDescription = descriptionHash != null
+                    ? new Bolt11InvoiceDescription.Hash(hash: descriptionHash)
+                    : new Bolt11InvoiceDescription.Memo(memo: description ?? "");
+
                 paymentMethod = new ReceivePaymentMethod.Bolt11Invoice(
-                    description: description ?? "",
+                    description: invoiceDescription,
                     amountSats: amountSats,
                     expirySecs: ParseOptionalUint(expirySecsStr),
                     paymentHash: paymentHash,
-                    receiverIdentityPublicKey: null
+                    receiverIdentityPublicKey: null,
+                    preimage: preimage
                 );
                 break;
 
@@ -627,7 +671,8 @@ public static class Commands
                     destination: destination,
                     feeMode: feeMode,
                     maxSlippageBps: ParseOptionalUint(crossChainMaxSlippageStr),
-                    targetOverpayBps: ParseOptionalUint(crossChainTargetOverpayStr)
+                    targetOverpayBps: ParseOptionalUint(crossChainTargetOverpayStr),
+                    refundAddress: crossChainRefundAddress
                 );
                 break;
 
@@ -732,7 +777,7 @@ public static class Commands
         if (prepareResponse.paymentMethod is SendPaymentMethod.CrossChainAddress ccMethod)
         {
             var serviceFeeDenom = ServiceFeeDenomination(ccMethod.serviceFeeAsset, ccMethod.serviceFeeAssetDecimals);
-            var denomination = tokenIdentifier != null ? "token base units" : "sats";
+            var denomination = tokenIdentifier != null || prepareResponse.tokenIdentifier != null ? "token base units" : "sats";
             Console.WriteLine(
                 $"Cross-chain send: {ccMethod.amountIn} {denomination} " +
                 $"(~{ccMethod.assetAmountIn} {ccMethod.route.asset}) " +
@@ -836,6 +881,104 @@ public static class Commands
         );
 
         Serialization.PrintValue(response.payments);
+    }
+
+    // --- pull-payment ---
+
+    private static async Task HandlePullPayment(BreezSdk sdk, Func<string, string?> readline, string[] args)
+    {
+        var receiverStrs = GetAllFlags(args, "-r", "--receiver");
+        var positional = GetPositionalArgs(args);
+
+        if (positional.Length < 2 || receiverStrs.Length == 0)
+        {
+            Console.WriteLine("Usage: pull-payment <payer_address> <token_identifier> -r <receiver> [-r <receiver> ...]");
+            Console.WriteLine("  receiver format: amount (this wallet) or address:amount");
+            return;
+        }
+
+        var payerAddress = positional[0];
+        var tokenIdentifier = positional[1];
+
+        var receivers = new List<PullReceiver>();
+        foreach (var s in receiverStrs)
+        {
+            var colonIdx = s.LastIndexOf(':');
+            string? receiverAddress = null;
+            string amountStr;
+            if (colonIdx >= 0)
+            {
+                receiverAddress = s[..colonIdx];
+                amountStr = s[(colonIdx + 1)..];
+            }
+            else
+            {
+                amountStr = s;
+            }
+
+            if (!BigInteger.TryParse(amountStr, out var amount))
+            {
+                Console.Error.WriteLine($"Invalid amount in receiver '{s}'");
+                return;
+            }
+
+            receivers.Add(new PullReceiver(
+                amount: amount,
+                receiverAddress: receiverAddress
+            ));
+        }
+
+        var prepareResponse = await sdk.PreparePullPayment(
+            request: new PreparePullPaymentRequest(
+                payerAddress: payerAddress,
+                tokenIdentifier: tokenIdentifier,
+                receivers: receivers.ToArray()
+            )
+        );
+
+        Console.WriteLine($"Pulling {prepareResponse.amount} base units of {prepareResponse.tokenIdentifier} from {prepareResponse.payerAddress}");
+        foreach (var receiver in prepareResponse.receivers)
+        {
+            Console.WriteLine($"  {receiver.amount} to {receiver.receiverAddress ?? ""}");
+        }
+
+        var line = readline("Do you want to continue (y/n) [y]: ");
+        if (line != null && line.Trim().ToLower() != "" && line.Trim().ToLower() != "y")
+        {
+            Console.WriteLine("Pull cancelled");
+            return;
+        }
+
+        var retryInterval = TimeSpan.FromSeconds(5);
+        var retryWindow = TimeSpan.FromMinutes(10);
+        var deadline = DateTimeOffset.FromUnixTimeSeconds((long)prepareResponse.expiryTime).Add(retryWindow);
+
+        while (true)
+        {
+            try
+            {
+                var response = await sdk.PullPayment(
+                    request: new PullPaymentRequest(prepareResponse: prepareResponse)
+                );
+
+                if (response.status == PaymentStatus.Pending && DateTimeOffset.UtcNow < deadline)
+                {
+                    Console.WriteLine($"The pull {response.txHash} is pending, checking again in {(int)retryInterval.TotalSeconds}s");
+                    await Task.Delay(retryInterval);
+                    continue;
+                }
+
+                Serialization.PrintValue(response);
+                return;
+            }
+            catch (SdkException ex) when (
+                (ex is SdkException.NetworkException || ex is SdkException.SparkException)
+                && DateTimeOffset.UtcNow < deadline)
+            {
+                Console.WriteLine($"Sending the pull failed ({ex.Message}), trying again in {(int)retryInterval.TotalSeconds}s");
+                await Task.Delay(retryInterval);
+            }
+        }
     }
 
     // --- lnurl-pay ---
@@ -1010,14 +1153,43 @@ public static class Commands
 
     private static async Task HandleClaimHtlcPayment(BreezSdk sdk, Func<string, string?> readline, string[] args)
     {
-        if (args.Length < 1)
+        var positional = GetPositionalArgs(args);
+        var transferId = GetFlag(args, "--transfer-id");
+        var minAmountSats = ParseOptionalUlong(GetFlag(args, "--min-amount-sats"));
+        if (minAmountSats == null && args.Any(arg => arg.StartsWith("--min-amount-sats")))
         {
-            Console.WriteLine("Usage: claim-htlc-payment <preimage>");
+            Console.WriteLine("Invalid minimum amount");
             return;
         }
 
-        var result = await sdk.ClaimHtlcPayment(new ClaimHtlcPaymentRequest(preimage: args[0]));
+        if (positional.Length < 1)
+        {
+            Console.WriteLine("Usage: claim-htlc-payment <preimage> [--transfer-id <id>] [--min-amount-sats <sats>]");
+            return;
+        }
+
+        var result = await sdk.ClaimHtlcPayment(new ClaimHtlcPaymentRequest(
+            preimage: positional[0],
+            transferId: transferId,
+            minAmountSats: minAmountSats
+        ));
         Serialization.PrintValue(result.payment);
+    }
+
+    // --- fetch-htlc-payments ---
+
+    private static async Task HandleFetchHtlcPayments(BreezSdk sdk, Func<string, string?> readline, string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.WriteLine("Usage: fetch-htlc-payments <payment_hash>");
+            return;
+        }
+
+        var result = await sdk.FetchHtlcPayments(
+            request: new FetchHtlcPaymentsRequest(paymentHash: args[0])
+        );
+        Serialization.PrintValue(result);
     }
 
     // --- claim-deposit ---
@@ -1039,36 +1211,12 @@ public static class Commands
         var txid = positional[0];
         var vout = uint.Parse(positional[1]);
         var proportionalPpm = ParseOptionalUint(proportionalPpmStr);
+        var feeSat = ParseOptionalUlong(feeSatStr);
+        var satPerVbyte = ParseOptionalUlong(satPerVbyteStr);
+        var recFeeLeeway = ParseOptionalUlong(recFeeLeewayStr);
 
-        if (proportionalPpm != null && satPerVbyteStr == null && recFeeLeewayStr == null)
-        {
-            Console.Error.WriteLine("proportional_ppm requires sat_per_vbyte or recommended_fee_leeway");
-            return;
-        }
-
-        MaxFee? maxFee = null;
-        if (recFeeLeewayStr != null)
-        {
-            if (feeSatStr != null || satPerVbyteStr != null)
-            {
-                Console.WriteLine("Cannot specify fee-sat or sat-per-vbyte when using recommended fee");
-                return;
-            }
-            maxFee = new MaxFee.NetworkRecommended(leewaySatPerVbyte: ulong.Parse(recFeeLeewayStr), proportionalPpm: proportionalPpm);
-        }
-        else if (feeSatStr != null && satPerVbyteStr != null)
-        {
-            Console.WriteLine("Cannot specify both --fee-sat and --sat-per-vbyte");
-            return;
-        }
-        else if (feeSatStr != null)
-        {
-            maxFee = new MaxFee.Fixed(amount: ulong.Parse(feeSatStr));
-        }
-        else if (satPerVbyteStr != null)
-        {
-            maxFee = new MaxFee.Rate(satPerVbyte: ulong.Parse(satPerVbyteStr), proportionalPpm: proportionalPpm);
-        }
+        var maxFee = ClaimMaxFee(feeSat, satPerVbyte, recFeeLeeway, proportionalPpm);
+        if (maxFee == CLAIM_MAX_FEE_ERROR) return;
 
         var result = await sdk.ClaimDeposit(new ClaimDepositRequest(
             txid: txid,
@@ -1177,6 +1325,8 @@ public static class Commands
         var amountSatStr = GetFlag(args, "--amount-sat");
         var amountStr = GetFlag(args, "--amount");
         var feesIncluded = HasFlag(args, "--fees-included");
+        var sourceAmountStr = GetFlag(args, "--source-amount");
+        var sourceCurrency = GetFlag(args, "--source-currency");
         var redirectUrl = GetFlag(args, "--redirect-url");
 
         BuyBitcoinRequest request;
@@ -1194,6 +1344,25 @@ public static class Commands
                 request = new BuyBitcoinRequest.CashApp(
                     amountSats: cashAppAmount.Value
                 );
+                break;
+            case "mtpelerin":
+            case "mt_pelerin":
+            case "mt-pelerin":
+                MtPelerinAmount mtPelerinAmount;
+                if (amountSatStr != null)
+                {
+                    mtPelerinAmount = new MtPelerinAmount.Destination(amountSats: ulong.Parse(amountSatStr));
+                }
+                else if (sourceAmountStr != null && sourceCurrency != null)
+                {
+                    mtPelerinAmount = new MtPelerinAmount.Source(amount: ulong.Parse(sourceAmountStr), currency: sourceCurrency);
+                }
+                else
+                {
+                    Console.Error.WriteLine("--amount-sat or --source-amount is required when --provider is mtpelerin");
+                    return;
+                }
+                request = new BuyBitcoinRequest.MtPelerin(amount: mtPelerinAmount);
                 break;
             default:
                 MoonpayDelivery? delivery = null;
@@ -1226,106 +1395,9 @@ public static class Commands
         Console.WriteLine(result.url);
         if (result.crossChainInfo is { } info)
         {
-            Console.WriteLine("Delivered as USDC on Solana. Quote:");
+            Console.WriteLine("Conversion quote:");
             Serialization.PrintValue(info);
         }
-    }
-
-    // --- bridge-from-cash-app ---
-
-    private static async Task HandleBridgeFromCashApp(BreezSdk sdk, Func<string, string?> readline, string[] args)
-    {
-        var positional = GetPositionalArgs(args);
-        var amountStr = GetFlag(args, "-a", "--amount");
-        var feesIncluded = HasFlag(args, "--fees-included");
-        var maxSlippageStr = GetFlag(args, "--max-slippage-bps");
-
-        if (positional.Length < 1 || amountStr == null)
-        {
-            Console.WriteLine("Usage: bridge-from-cash-app <recipient> --amount <amount> [--fees-included] [--max-slippage-bps <bps>]");
-            return;
-        }
-
-        var recipient = positional[0];
-
-        var parsed = await sdk.Parse(recipient);
-        if (parsed is not InputType.CrossChainAddress crossChainAddr)
-        {
-            Console.Error.WriteLine("Recipient must be a cross-chain (EVM/Solana/Tron) address");
-            return;
-        }
-
-        var addressDetails = crossChainAddr.v1;
-        var address = addressDetails.address;
-        var filter = new CrossChainRouteFilter.Send(
-            addressDetails: addressDetails,
-            deliveryMethod: DeliveryMethod.Lightning
-        );
-        var route = await SelectCrossChainRoute(sdk, readline, filter);
-        if (route == null) return;
-
-        FeePolicy? feePolicy = feesIncluded ? FeePolicy.FeesIncluded : null;
-
-        var response = await sdk.BridgeFromCashApp(request: new BridgeFromCashAppRequest(
-            address: address,
-            route: route,
-            amount: BigInteger.Parse(amountStr),
-            feePolicy: feePolicy,
-            maxSlippageBps: ParseOptionalUint(maxSlippageStr)
-        ));
-
-        Console.WriteLine("Open this URL in a browser to complete the purchase:");
-        Console.WriteLine(response.url);
-        var serviceFeeDenom = ServiceFeeDenomination(response.serviceFeeAsset, response.serviceFeeAssetDecimals);
-        Console.WriteLine(
-            $"Deposit ~{response.amountSats} sats; recipient receives ~{response.estimatedOut} {response.asset}, " +
-            $"service fee {response.serviceFeeAmount} {serviceFeeDenom}, expires {response.expiresAt}");
-    }
-
-    // --- bridge-to-cash-app ---
-
-    private static async Task HandleBridgeToCashApp(BreezSdk sdk, Func<string, string?> readline, string[] args)
-    {
-        var positional = GetPositionalArgs(args);
-        var amountStr = GetFlag(args, "-a", "--amount");
-        var refundAddress = GetFlag(args, "--refund-address");
-        var feesIncluded = HasFlag(args, "--fees-included");
-        var maxSlippageStr = GetFlag(args, "--max-slippage-bps");
-
-        if (positional.Length < 1 || amountStr == null || refundAddress == null)
-        {
-            Console.WriteLine("Usage: bridge-to-cash-app <recipient> --amount <amount> --refund-address <address> [--fees-included] [--max-slippage-bps <bps>]");
-            return;
-        }
-
-        var recipient = positional[0];
-
-        var filter = new CrossChainRouteFilter.Receive(
-            contractAddress: null,
-            deliveryMethod: DeliveryMethod.Lightning
-        );
-        var route = await SelectCrossChainRoute(sdk, readline, filter);
-        if (route == null) return;
-
-        FeePolicy? feePolicy = feesIncluded ? FeePolicy.FeesIncluded : null;
-
-        var response = await sdk.BridgeToCashApp(request: new BridgeToCashAppRequest(
-            recipient: recipient,
-            route: route,
-            amount: BigInteger.Parse(amountStr),
-            feePolicy: feePolicy,
-            refundAddress: refundAddress,
-            maxSlippageBps: ParseOptionalUint(maxSlippageStr)
-        ));
-
-        var info = response.info;
-        Console.WriteLine("Ask the payer to pay:");
-        Console.WriteLine(response.paymentRequest);
-        var serviceFeeDenom = ServiceFeeDenomination(info.serviceFeeAsset, info.serviceFeeAssetDecimals);
-        Console.WriteLine(
-            $"Deposit {info.depositAmount} {route.asset} on {route.chain} to {info.depositAddress}. " +
-            $"Recipient receives ~{info.expectedReceivedAmount} sats, " +
-            $"service fee {info.serviceFeeAmount} {serviceFeeDenom}, expires at {info.expiresAt}");
     }
 
     // --- check-lightning-address-available ---
@@ -1690,7 +1762,8 @@ public static class Commands
             var route = routes[0];
             Console.WriteLine(
                 $"Auto-selected route: {route.asset} on {route.chain}" +
-                $"{MaybeTruncateAddress(route.contractAddress)} [{route.provider}]");
+                $"{MaybeTruncateAddress(route.contractAddress)} [{route.provider}]" +
+                $"{RequestedAmountLabel(route)}");
             return route;
         }
 
@@ -1700,7 +1773,8 @@ public static class Commands
             var r = routes[i];
             Console.WriteLine(
                 $"  {i + 1}. {r.asset} on {r.chain}" +
-                $"{MaybeTruncateAddress(r.contractAddress)} [{r.provider}]");
+                $"{MaybeTruncateAddress(r.contractAddress)} [{r.provider}]" +
+                $"{RequestedAmountLabel(r)}");
         }
 
         var line = readline("Select route: ");
@@ -1711,6 +1785,13 @@ public static class Commands
         }
 
         return routes[choice - 1];
+    }
+
+    private static string RequestedAmountLabel(CrossChainRoutePair route)
+    {
+        return route.requestedAmount is { } amount
+            ? $", requests {amount} base units"
+            : "";
     }
 
     private static string MaybeTruncateAddress(string? addr)
@@ -1734,5 +1815,49 @@ public static class Commands
         if (asset == null) return "sats";
         if (decimals != null) return $"{asset} ({decimals} decimals)";
         return asset;
+    }
+
+    private static readonly MaxFee CLAIM_MAX_FEE_ERROR = new MaxFee(
+        onchain: new MaxOnchainFee.Fixed(amount: 0), proportionalPpm: null, fixedSats: null);
+
+    private static MaxFee? ClaimMaxFee(ulong? feeSat, ulong? satPerVbyte, ulong? recommendedFeeLeeway, uint? proportionalPpm)
+    {
+        if (satPerVbyte != null && recommendedFeeLeeway != null)
+        {
+            Console.Error.WriteLine("Cannot specify both sat_per_vbyte and recommended_fee_leeway");
+            return CLAIM_MAX_FEE_ERROR;
+        }
+
+        if (satPerVbyte != null)
+        {
+            return new MaxFee(
+                onchain: new MaxOnchainFee.Rate(satPerVbyte: satPerVbyte.Value),
+                proportionalPpm: proportionalPpm,
+                fixedSats: feeSat);
+        }
+
+        if (recommendedFeeLeeway != null)
+        {
+            return new MaxFee(
+                onchain: new MaxOnchainFee.NetworkRecommended(leewaySatPerVbyte: recommendedFeeLeeway.Value),
+                proportionalPpm: proportionalPpm,
+                fixedSats: feeSat);
+        }
+
+        if (feeSat != null)
+        {
+            return new MaxFee(
+                onchain: new MaxOnchainFee.Fixed(amount: feeSat.Value),
+                proportionalPpm: proportionalPpm,
+                fixedSats: null);
+        }
+
+        if (proportionalPpm != null)
+        {
+            Console.Error.WriteLine("proportional_ppm requires fee_sat, sat_per_vbyte or recommended_fee_leeway");
+            return CLAIM_MAX_FEE_ERROR;
+        }
+
+        return null;
     }
 }

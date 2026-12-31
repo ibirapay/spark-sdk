@@ -34,7 +34,7 @@ extern "C" {
 
 // Helper to create a WasmStorage instance for testing using node-storage
 async fn create_test_storage(dir_name: &str) -> WasmStorage {
-    let data_dir = format!("/tmp/breez-sdk-node-storage-test-{}", dir_name);
+    let data_dir = format!("/tmp/breez-sdk-node-storage-test-{dir_name}");
 
     // Ensure the data_dir is cleared before each test
     let future = JsFuture::from(remove_dir_all(&data_dir).expect("Failed to remove test data_dir"));
@@ -50,7 +50,10 @@ async fn create_test_storage(dir_name: &str) -> WasmStorage {
 async fn test_storage() {
     let storage = create_test_storage("sqlite_storage").await;
 
-    breez_sdk_spark::storage_tests::test_storage(Box::new(storage)).await;
+    Box::pin(breez_sdk_spark::storage_tests::test_storage(Box::new(
+        storage,
+    )))
+    .await;
 }
 
 #[wasm_bindgen_test]
@@ -138,6 +141,21 @@ async fn test_sort_order() {
 }
 
 #[wasm_bindgen_test]
+async fn test_paged_payments_with_tied_timestamps() {
+    let storage = create_test_storage("paged_payments_with_tied_timestamps").await;
+
+    breez_sdk_spark::storage_tests::test_paged_payments_with_tied_timestamps(Box::new(storage))
+        .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_filtered_payments_offset() {
+    let storage = create_test_storage("filtered_payments_offset").await;
+
+    breez_sdk_spark::storage_tests::test_filtered_payments_offset(Box::new(storage)).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_payment_metadata() {
     let storage = create_test_storage("payment_request_metadata").await;
 
@@ -157,6 +175,13 @@ async fn test_payment_details_update_persistence() {
 
     breez_sdk_spark::storage_tests::test_payment_details_update_persistence(Box::new(storage))
         .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_withdraw_details() {
+    let storage = create_test_storage("withdraw_details").await;
+
+    breez_sdk_spark::storage_tests::test_withdraw_details(Box::new(storage)).await;
 }
 
 #[wasm_bindgen_test]
@@ -213,6 +238,13 @@ async fn test_contacts_crud() {
 }
 
 #[wasm_bindgen_test]
+async fn test_paged_contacts_with_tied_names() {
+    let storage = create_test_storage("paged_contacts_with_tied_names").await;
+
+    breez_sdk_spark::storage_tests::test_paged_contacts_with_tied_names(Box::new(storage)).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_cross_chain_swaps_crud() {
     let storage = create_test_storage("cross_chain_swaps_crud").await;
 
@@ -239,9 +271,10 @@ async fn test_update_boltz_status_to_completed() {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::too_many_lines)]
 async fn test_migration_from_v17_to_v18() {
     let data_dir = "/tmp/breez-sdk-node-migration-v17-to-v18-test";
-    let db_path = format!("{}/storage.sql", data_dir);
+    let db_path = format!("{data_dir}/storage.sql");
 
     // Step 1: Remove any existing test directory
     let future = JsFuture::from(remove_dir_all(data_dir).expect("Failed to remove test data_dir"));
@@ -332,7 +365,7 @@ async fn test_migration_from_v17_to_v18() {
             assert_eq!(invoice_details, None);
             assert_eq!(conversion_info, None);
         }
-        _ => panic!("Expected Token payment details, got {:?}", details),
+        _ => panic!("Expected Token payment details, got {details:?}"),
     }
 
     // Step 7: Insert a new token payment with explicit txType
@@ -342,16 +375,16 @@ async fn test_migration_from_v17_to_v18() {
         status: breez_sdk_spark::PaymentStatus::Completed,
         amount: 8000u128,
         fees: 20u128,
-        timestamp: 1234567893,
+        timestamp: 1_234_567_893,
         method: breez_sdk_spark::PaymentMethod::Token,
         details: Some(breez_sdk_spark::PaymentDetails::Token {
-            metadata: breez_sdk_spark::TokenMetadata {
+            metadata: breez_sdk_spark::PaymentTokenMetadata {
                 identifier: "another-token-id".to_string(),
                 issuer_public_key: "02".to_string() + &"b".repeat(64),
                 name: "Another Token".to_string(),
                 ticker: "ATK".to_string(),
                 decimals: 6,
-                max_supply: 2000000,
+                max_supply: 2_000_000,
                 is_freezable: true,
             },
             tx_hash: "0x1111222233334444".to_string(),
@@ -372,6 +405,7 @@ async fn test_migration_from_v17_to_v18() {
         status_filter: None,
         asset_filter: None,
         payment_details_filter: None,
+        conversion_status_filter: None,
         from_timestamp: None,
         to_timestamp: None,
         offset: None,
@@ -423,6 +457,7 @@ async fn test_migration_from_v17_to_v18() {
             tx_hash: None,
             tx_type: Some(breez_sdk_spark::TokenTransactionType::Transfer),
         }]),
+        conversion_status_filter: None,
         from_timestamp: None,
         to_timestamp: None,
         offset: None,
@@ -444,9 +479,10 @@ async fn test_migration_from_v17_to_v18() {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::too_many_lines)]
 async fn test_migration_from_v20_to_v21() {
     let data_dir = "/tmp/breez-sdk-node-migration-v20-to-v21-test";
-    let db_path = format!("{}/storage.sql", data_dir);
+    let db_path = format!("{data_dir}/storage.sql");
 
     // Step 1: Remove any existing test directory
     let future = JsFuture::from(remove_dir_all(data_dir).expect("Failed to remove test data_dir"));

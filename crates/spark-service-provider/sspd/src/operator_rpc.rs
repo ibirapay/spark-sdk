@@ -1,9 +1,13 @@
+use std::collections::HashMap;
+
 use spark::operator::rpc::spark::{
-    AdaptorPublicKeyPackage, FinalizeNodeSignaturesResponse, GetUtxosForAddressRequest,
-    GetUtxosForAddressResponse, PrepareTreeAddressRequest, PrepareTreeAddressResponse,
-    QueryNodesRequest, QueryNodesResponse,
+    AdaptorPublicKeyPackage, FinalizeNodeSignaturesResponse, PrepareTreeAddressRequest,
+    PrepareTreeAddressResponse, QueryNodesRequest, QueryNodesResponse,
+    QueryStaticDepositAddressesRequest, QueryStaticDepositAddressesResponse, TreeNodeIds,
+    query_nodes_request::Source,
 };
 use spark::operator::rpc::{HeaderInterceptor, SparkRpcClient};
+use spark::tree::{TreeNode, TreeNodeId};
 use tonic::service::interceptor::InterceptedService;
 
 pub mod proto {
@@ -168,6 +172,20 @@ pub async fn query_nodes_internal(
     .await
 }
 
+/// Unlike the public query, returns a user's static deposit addresses to a caller
+/// without read access to the user's wallet.
+pub async fn query_static_deposit_addresses_internal(
+    client: &SparkRpcClient,
+    req: QueryStaticDepositAddressesRequest,
+) -> Result<QueryStaticDepositAddressesResponse> {
+    with_auth_retry(client, |interceptor| {
+        let mut c = ssp_client(client, interceptor);
+        let req = req.clone();
+        async move { c.query_static_deposit_addresses(req).await }
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn counter_transfer(
     transfer_service: &spark::services::TransferService,
@@ -176,7 +194,7 @@ pub async fn counter_transfer(
     leaf_key_tweaks: &[spark::services::LeafKeyTweak],
     receiver_public_key: &bitcoin::secp256k1::PublicKey,
     primary_transfer_id: &spark::services::TransferId,
-    cpfp_adaptor_public_key: &bitcoin::secp256k1::PublicKey,
+    cpfp_adaptor: spark::signer::FrostAdaptor,
     expiry_time: Option<std::time::SystemTime>,
 ) -> std::result::Result<spark::services::Transfer, spark::services::ServiceError> {
     let mut prepared = transfer_service
@@ -186,7 +204,7 @@ pub async fn counter_transfer(
             receiver_public_key,
             None,
             expiry_time,
-            Some(cpfp_adaptor_public_key),
+            Some(cpfp_adaptor),
         )
         .await?;
 
@@ -201,7 +219,8 @@ pub async fn counter_transfer(
         CounterTransferRequest {
             transfer: Some(prepared.transfer_request),
             adaptor_public_keys: Some(AdaptorPublicKeyPackage {
-                adaptor_public_key: cpfp_adaptor_public_key.serialize().to_vec(),
+                adaptor_public_key: cpfp_adaptor.public_key.serialize().to_vec(),
+                adaptor_v2: cpfp_adaptor.v2,
                 ..Default::default()
             }),
             primary_transfer_id: primary_transfer_id.to_string(),
@@ -219,15 +238,56 @@ pub async fn counter_transfer(
     transfer.try_into()
 }
 
-pub async fn get_utxos_for_address(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeQuery {
+    /// The coordinator returns the nodes the SSP's wallet may see.
+    Public,
+    /// The coordinator returns nodes whatever their wallet's privacy setting.
+    Internal,
+}
+
+/// The operators refuse a node query by more ids than this.
+pub const MAX_NODE_IDS_PER_QUERY: usize = 1000;
+
+/// Leaves out a node that the coordinator does not report.
+pub async fn nodes(
     client: &SparkRpcClient,
-    req: GetUtxosForAddressRequest,
-) -> Result<GetUtxosForAddressResponse> {
-    use spark::operator::rpc::spark::spark_service_client::SparkServiceClient;
-    with_auth_retry(client, |interceptor| {
-        let mut c = SparkServiceClient::with_interceptor(client.transport().clone(), interceptor);
-        let req = req.clone();
-        async move { c.get_utxos_for_address(req).await }
-    })
-    .await
+    network: spark::Network,
+    node_ids: &[TreeNodeId],
+    include_parents: bool,
+    query: NodeQuery,
+) -> Result<Vec<TreeNode>> {
+    let network: spark::operator::rpc::spark::Network = network.into();
+    let mut nodes: HashMap<String, TreeNode> = HashMap::new();
+    for chunk in node_ids.chunks(MAX_NODE_IDS_PER_QUERY) {
+        let limit = i64::try_from(chunk.len()).unwrap_or(i64::MAX);
+        let mut offset = 0;
+        loop {
+            let request = QueryNodesRequest {
+                source: Some(Source::NodeIds(TreeNodeIds {
+                    node_ids: chunk.iter().map(ToString::to_string).collect(),
+                })),
+                include_parents,
+                limit,
+                offset,
+                network: network as i32,
+                statuses: vec![],
+            };
+            let response = match query {
+                NodeQuery::Public => client.query_nodes(request).await?,
+                NodeQuery::Internal => query_nodes_internal(client, request).await?,
+            };
+            for (id, node) in response.nodes {
+                let node = TreeNode::try_from(node)
+                    .map_err(|e| OperatorRpcError::Unexpected(format!("node {id}: {e}")))?;
+                nodes.insert(id, node);
+            }
+            // The coordinator returns a positive offset while it has more nodes.
+            if response.offset <= 0 {
+                break;
+            }
+            offset = offset.saturating_add(limit);
+        }
+    }
+    Ok(nodes.into_values().collect())
 }

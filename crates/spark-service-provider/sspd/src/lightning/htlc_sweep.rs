@@ -3,6 +3,7 @@
 //! timeout passes. The SSP sweeps such an output with the preimage as it confirms.
 
 use std::collections::BTreeMap;
+use std::iter;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,8 +14,9 @@ use bitcoin::secp256k1::{PublicKey, XOnlyPublicKey};
 use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash, TaprootBuilder};
 use bitcoin::{
-    Address, Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness, absolute::LockTime,
-    transaction::Version,
+    Address, Amount, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
+    absolute::LockTime,
+    transaction::{InputWeightPrediction, Version, predict_weight},
 };
 use spark::signer::Signer;
 use spark::utils::htlc_transactions::{create_hash_lock_script, create_htlc_taproot_address};
@@ -32,16 +34,19 @@ use super::send::EXPECTED_HTLC_TIMELOCK_BLOCKS;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Blocks wake the sweeper.
-const SWEEP_BACKUP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const SWEEP_BACKUP_INTERVAL: Duration = Duration::from_mins(10);
 
 /// BIP-341's point with no known discrete logarithm, which spark uses as the HTLC
 /// output's internal key.
 const UNSPENDABLE_INTERNAL_KEY: &str =
     "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
-/// Outpoint, empty scriptSig and sequence at 4 WU per byte, plus a witness of the
-/// element count, signature, preimage, hash lock script and control block.
-const HASH_LOCK_INPUT_WU: u64 = 41 * 4 + 1 + 65 + 33 + 70 + 66;
+const HASH_LOCK_SCRIPT_LEN: usize = 73;
+
+/// The witness elements are a signature, the preimage, the hash lock script and the
+/// control block.
+const HASH_LOCK_INPUT: InputWeightPrediction =
+    InputWeightPrediction::from_slice(0, &[64, 32, HASH_LOCK_SCRIPT_LEN, 65]);
 
 pub struct HtlcSweepDeps<R: ChainRepository> {
     pub store: Arc<dyn LightningStore>,
@@ -100,16 +105,17 @@ where
     let (script_pubkey, hash_lock_script, control_block) =
         hash_lock_spend(first, &ssp, deps.network)?;
 
-    let rate = deps.fee_rates.sat_per_kw().await?;
-    let weight = fees::TX_OVERHEAD_WU
-        .saturating_add(HASH_LOCK_INPUT_WU.saturating_mul(outputs.len() as u64))
-        .saturating_add(fees::P2TR_OUTPUT_WU);
+    let rate = deps.fee_rates.fee_rate().await?;
+    let weight = predict_weight(
+        iter::repeat_n(HASH_LOCK_INPUT, outputs.len()),
+        [fees::P2TR_SCRIPT_LEN],
+    );
     let total: u64 = outputs.iter().map(|output| output.value_sats).sum();
     let Some(value) = total
         .checked_sub(fees::fee_sats(rate, weight))
         .filter(|value| *value >= fees::P2TR_DUST_SATS)
     else {
-        warn!(send_id = %first.send_id, total, rate, "the HTLC outputs of a paid send are not worth sweeping at the current fee rate");
+        warn!(send_id = %first.send_id, total, %rate, "the HTLC outputs of a paid send are not worth sweeping at the current fee rate");
         return Ok(());
     };
     let destination = if let Some(address) = &first.sweep_address {
@@ -223,46 +229,4 @@ fn identity_path() -> bitcoin::bip32::DerivationPath {
 }
 
 #[cfg(test)]
-mod tests {
-    use bitcoin::OutPoint;
-    use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use spark::services::Preimage;
-
-    use super::*;
-
-    fn pubkey(byte: u8) -> PublicKey {
-        PublicKey::from_secret_key(
-            &Secp256k1::new(),
-            &SecretKey::from_slice(&[byte; 32]).expect("secret"),
-        )
-    }
-
-    #[test]
-    fn the_rebuilt_htlc_output_matches_spark() {
-        let output = HtlcOutput {
-            send_id: "s1".to_string(),
-            user_identity_public_key: pubkey(2),
-            preimage: Preimage::try_from(vec![5u8; 32]).unwrap(),
-            sweep_address: None,
-            outpoint: OutPoint::null(),
-            value_sats: 10_000,
-        };
-        let (script_pubkey, script, control_block) =
-            hash_lock_spend(&output, &pubkey(1), spark::Network::Regtest).unwrap();
-        assert!(control_block.verify_taproot_commitment(
-            &Secp256k1::verification_only(),
-            XOnlyPublicKey::from_slice(&script_pubkey.as_bytes()[2..]).unwrap(),
-            &script,
-        ));
-    }
-
-    #[test]
-    fn the_input_weight_matches_its_witness() {
-        let script = create_hash_lock_script(
-            &Preimage::try_from(vec![5u8; 32]).unwrap().compute_hash(),
-            &pubkey(1),
-        );
-        assert_eq!(script.len(), 69);
-        assert_eq!(HASH_LOCK_INPUT_WU, 164 + 1 + 65 + 33 + (1 + 69) + (1 + 65));
-    }
-}
+mod tests;

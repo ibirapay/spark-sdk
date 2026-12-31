@@ -26,6 +26,14 @@ use crate::ssp::graphql::queries::request_coop_exit::{
     TransferFragmentUserRequest as RequestCoopExitUserRequestFragment,
     TransferFragmentUserRequestOn as RequestCoopExitUserRequestFragmentOn,
 };
+use crate::ssp::graphql::queries::request_coop_exit_with_silent_payment_proof::{
+    CoopExitRequestFragment as RequestCoopExitWithProofCoopExitRequestFragment,
+    CurrencyAmountFragment as RequestCoopExitWithProofCurrencyAmountFragment,
+    RequestCoopExitWithSilentPaymentProofRequestCoopExitRequestSilentPaymentProof,
+    TransferFragment as RequestCoopExitWithProofTransferFragment,
+    TransferFragmentUserRequest as RequestCoopExitWithProofUserRequestFragment,
+    TransferFragmentUserRequestOn as RequestCoopExitWithProofUserRequestFragmentOn,
+};
 use crate::ssp::graphql::queries::request_lightning_receive::{
     CurrencyAmountFragment as RequestLightningReceiveCurrencyAmountFragment,
     InvoiceFragment as RequestLightningReceiveInvoiceFragment,
@@ -87,7 +95,7 @@ pub use crate::ssp::graphql::queries::request_lightning_send::RequestLightningSe
 pub use crate::ssp::graphql::queries::request_swap::RequestSwapInput;
 pub use crate::ssp::graphql::queries::request_swap::UserLeafInput;
 
-/// Config for creating a GraphQLClient
+/// Config for creating a `GraphQLClient`
 #[derive(Debug, Clone)]
 pub(crate) struct GraphQLClientConfig {
     /// Base URL for the GraphQL API
@@ -333,15 +341,16 @@ pub struct WebhookEntry {
     pub event_types: Vec<SparkWalletWebhookEventType>,
 }
 
-/// GetChallengeOutput response
+/// `GetChallengeOutput` response
 #[derive(Debug, Clone, Deserialize)]
 pub struct GetChallengeOutput {
     pub protected_challenge: String,
 }
 
-/// VerifyChallengeOutput response
-#[derive(Debug, Clone, Deserialize)]
+/// `VerifyChallengeOutput` response
+#[derive(macros::RedactedDebug, Clone, Deserialize)]
 pub struct VerifyChallengeOutput {
+    #[redact]
     pub session_token: String,
     pub valid_until: DateTime<Utc>,
 }
@@ -369,6 +378,7 @@ pub struct LightningInvoice {
 #[macros::derive_from(LeavesSwapFeeEstimateCurrencyAmountFragment)]
 #[macros::derive_from(LightningSendFeeEstimateCurrencyAmountFragment)]
 #[macros::derive_from(RequestCoopExitCurrencyAmountFragment)]
+#[macros::derive_from(RequestCoopExitWithProofCurrencyAmountFragment)]
 #[macros::derive_from(RequestSwapCurrencyAmountFragment)]
 #[macros::derive_from(RequestLightningReceiveCurrencyAmountFragment)]
 #[macros::derive_from(RequestLightningSendCurrencyAmountFragment)]
@@ -396,6 +406,7 @@ impl Default for CurrencyAmount {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[macros::derive_from(CompleteCoopExitTransferFragment)]
 #[macros::derive_from(RequestCoopExitTransferFragment)]
+#[macros::derive_from(RequestCoopExitWithProofTransferFragment)]
 #[macros::derive_from(RequestSwapTransferFragment)]
 #[macros::derive_from(RequestLightningReceiveTransferFragment)]
 #[macros::derive_from(RequestLightningSendTransferFragment)]
@@ -407,10 +418,11 @@ pub struct Transfer {
     pub user_request: Option<UserRequest>,
 }
 
-/// UserRequest structure
+/// `UserRequest` structure
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[macros::derive_from(CompleteCoopExitUserRequestFragment)]
 #[macros::derive_from(RequestCoopExitUserRequestFragment)]
+#[macros::derive_from(RequestCoopExitWithProofUserRequestFragment)]
 #[macros::derive_from(RequestSwapUserRequestFragment)]
 #[macros::derive_from(RequestLightningReceiveUserRequestFragment)]
 #[macros::derive_from(RequestLightningSendUserRequestFragment)]
@@ -447,6 +459,7 @@ macro_rules! impl_from_user_request_on {
 }
 
 impl_from_user_request_on!(RequestCoopExitUserRequestFragmentOn);
+impl_from_user_request_on!(RequestCoopExitWithProofUserRequestFragmentOn);
 impl_from_user_request_on!(RequestSwapUserRequestFragmentOn);
 impl_from_user_request_on!(RequestLightningReceiveUserRequestFragmentOn);
 impl_from_user_request_on!(RequestLightningSendUserRequestFragmentOn);
@@ -581,7 +594,7 @@ impl From<TransfersClaimStaticDepositStatus> for ClaimStaticDepositStatus {
     }
 }
 
-/// LightningReceiveRequest structure
+/// `LightningReceiveRequest` structure
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[macros::derive_from(RequestLightningReceiveLightningReceiveRequestFragment)]
 #[macros::derive_from(UserRequestLightningReceiveRequestFragment)]
@@ -597,7 +610,7 @@ pub struct LightningReceiveRequest {
     pub lightning_receive_payment_preimage: Option<String>,
 }
 
-/// LightningSendRequest structure
+/// `LightningSendRequest` structure
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[macros::derive_from(RequestLightningSendLightningSendRequestFragment)]
 #[macros::derive_from(UserRequestLightningSendRequestFragment)]
@@ -615,7 +628,7 @@ pub struct LightningSendRequest {
     pub lightning_send_payment_preimage: Option<String>,
 }
 
-/// SwapLeaf structure
+/// `SwapLeaf` structure
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[macros::derive_from(RequestSwapSwapLeafFragment)]
 #[macros::derive_from(UserRequestSwapLeafFragment)]
@@ -626,7 +639,7 @@ pub struct SwapLeaf {
     pub adaptor_signed_signature: String,
 }
 
-/// LeavesSwapRequest structure
+/// `LeavesSwapRequest` structure
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[macros::derive_from(RequestSwapLeavesSwapRequestFragment)]
 #[macros::derive_from(UserRequestLeavesSwapRequestFragment)]
@@ -646,10 +659,11 @@ pub struct LeavesSwapRequest {
     pub swap_expired_at: Option<DateTime<Utc>>,
 }
 
-/// CoopExitRequest structure
+/// `CoopExitRequest` structure
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[macros::derive_from(CompleteCoopExitCoopExitRequestFragment)]
 #[macros::derive_from(RequestCoopExitCoopExitRequestFragment)]
+#[macros::derive_from(RequestCoopExitWithProofCoopExitRequestFragment)]
 #[macros::derive_from(UserRequestCoopExitRequestFragment)]
 #[macros::derive_from(TransfersCoopExitRequestFragment)]
 pub struct CoopExitRequest {
@@ -658,6 +672,7 @@ pub struct CoopExitRequest {
     pub updated_at: DateTime<Utc>,
     pub network: BitcoinNetwork,
     pub fee: CurrencyAmount,
+    pub withdrawal_address: String,
     pub l1_broadcast_fee: CurrencyAmount,
     pub exit_status: SparkCoopExitRequestStatus,
     pub exit_expired_at: DateTime<Utc>,
@@ -667,7 +682,22 @@ pub struct CoopExitRequest {
     pub transfer: Option<Transfer>,
 }
 
-/// CoopExitFeeQuote structure
+/// `SilentPaymentProof` structure
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[macros::derive_from(
+    RequestCoopExitWithSilentPaymentProofRequestCoopExitRequestSilentPaymentProof
+)]
+pub struct SilentPaymentProof {
+    pub output_index: i64,
+    pub input_public_keys: Vec<String>,
+    pub input_outpoints: Vec<String>,
+    pub input_prevout_scripts: Vec<String>,
+    pub input_prevout_transactions: Vec<String>,
+    pub ecdh_share: String,
+    pub dleq_proof: String,
+}
+
+/// `CoopExitFeeQuote` structure
 #[derive(Debug, Clone, Deserialize)]
 #[macros::derive_from(CoopExitFeeQuoteCoopExitFeeQuoteQuote)]
 pub struct CoopExitFeeQuote {
@@ -745,237 +775,9 @@ pub struct InstantStaticDepositClaim {
     pub claim_id: String,
 }
 
-#[cfg(all(test, feature = "test-arbitrary-precision"))]
-mod tests {
-    use super::*;
-
-    /// Tests that CurrencyAmount deserializes correctly from a JSON response.
-    #[test]
-    fn test_currency_amount_json_deserialization() {
-        let json = r#"{
-            "original_value": 50000,
-            "original_unit": "MILLISATOSHI",
-            "preferred_currency_unit": "SATOSHI",
-            "preferred_currency_value_rounded": 50
-        }"#;
-
-        let amount: CurrencyAmount =
-            serde_json::from_str(json).expect("CurrencyAmount should deserialize from JSON");
-
-        assert_eq!(amount.original_value, 50000);
-        assert_eq!(amount.preferred_currency_value_rounded, 50);
-    }
-
-    /// Tests that internally tagged enums containing CurrencyAmount
-    /// deserialize correctly.
-    ///
-    /// serde_json's `arbitrary_precision` feature (a global Cargo feature)
-    /// breaks deserialization of `#[serde(tag = ...)]` enums with numeric
-    /// fields (serde-rs/json#505). The `graphql_client` crate generates
-    /// such enums for GraphQL union types (e.g., `UserRequestFragment`).
-    ///
-    /// CurrencyAmount previously contained an `f64` field
-    /// (`preferred_currency_value_approx`) which triggered this bug: the
-    /// SSP GraphQL response for transfers containing a
-    /// LightningReceiveRequest failed to deserialize, causing the sync to
-    /// silently skip HTLC status updates on the sender side.
-    /// Tests that internally tagged enums containing CurrencyAmount
-    /// deserialize correctly.
-    ///
-    /// serde_json's `arbitrary_precision` feature (a global Cargo feature)
-    /// breaks deserialization of `#[serde(tag = ...)]` enums with numeric
-    /// fields (serde-rs/json#505). The `graphql_client` crate generates
-    /// such enums for GraphQL union types (e.g., `UserRequestFragment`).
-    ///
-    /// CurrencyAmount previously contained an `f64` field
-    /// (`preferred_currency_value_approx`) which triggered this bug: the
-    /// SSP GraphQL response for transfers containing a
-    /// LightningReceiveRequest failed to deserialize, causing the sync to
-    /// silently skip HTLC status updates on the sender side.
-    /// Exhaustive check of numeric types inside `#[serde(tag = ...)]` enums
-    /// with `arbitrary_precision` (enabled as a dev-dependency).
-    ///
-    /// serde-rs/json#505 documents that `arbitrary_precision` breaks numeric
-    /// deserialization inside tagged enums. With our current serde_json
-    /// version only `f64` is affected; integer types work. This test guards
-    /// against regressions if future serde_json versions change behavior.
-    #[test]
-    fn test_tagged_enum_with_all_numeric_types() {
-        #[derive(serde::Deserialize, Debug)]
-        #[serde(tag = "t")]
-        enum Numeric {
-            U64 { v: u64 },
-            I64 { v: i64 },
-            U32 { v: u32 },
-            I32 { v: i32 },
-            Usize { v: usize },
-        }
-
-        let cases: &[(&str, &str)] = &[
-            (r#"{"t":"U64","v":42}"#, "u64"),
-            (r#"{"t":"I64","v":-5}"#, "i64"),
-            (r#"{"t":"U32","v":42}"#, "u32"),
-            (r#"{"t":"I32","v":-5}"#, "i32"),
-            (r#"{"t":"Usize","v":42}"#, "usize"),
-        ];
-
-        for (json, label) in cases {
-            let result: Result<Numeric, _> = serde_json::from_str(json);
-            assert!(
-                result.is_ok(),
-                "{label} in tagged enum failed with arbitrary_precision: {:?}",
-                result.err()
-            );
-        }
-
-        // f64 is known broken with arbitrary_precision (serde-rs/json#505).
-        // Verify it still fails so we know if a future serde_json version
-        // fixes it (at which point we could safely re-add Float fields).
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "t")]
-        enum WithFloat {
-            F { v: f64 },
-        }
-        let f64_result: Result<WithFloat, _> = serde_json::from_str(r#"{"t":"F","v":3.14}"#);
-        assert!(
-            f64_result.is_err(),
-            "f64 in tagged enum now works with arbitrary_precision — \
-             serde-rs/json#505 may be fixed; re-evaluate whether \
-             preferred_currency_value_approx can be restored"
-        );
-    }
-
-    #[test]
-    fn test_tagged_enum_with_currency_amount_deserialization() {
-        #[derive(serde::Deserialize, Debug)]
-        #[serde(tag = "__typename")]
-        enum MockUserRequest {
-            LightningReceiveRequest { id: String, amount: CurrencyAmount },
-            SparkTransfer { id: String },
-        }
-
-        let json = r#"{
-            "__typename": "LightningReceiveRequest",
-            "id": "req-123",
-            "amount": {
-                "original_value": 50000,
-                "original_unit": "MILLISATOSHI",
-                "preferred_currency_unit": "SATOSHI",
-                "preferred_currency_value_rounded": 50
-            }
-        }"#;
-
-        let result: Result<MockUserRequest, _> = serde_json::from_str(json);
-        assert!(
-            result.is_ok(),
-            "Internally tagged enum with CurrencyAmount should deserialize. \
-             Error: {:?}",
-            result.err()
-        );
-    }
-}
+#[cfg(test)]
+#[cfg(feature = "test-arbitrary-precision")]
+mod tests;
 
 #[cfg(test)]
-mod coop_exit_acceptance_tests {
-    use super::{CoopExitAcceptance, SparkCoopExitRequestStatus as Status};
-
-    /// Every status the SSP can report, so a new one added to the enum has to be
-    /// classified here rather than inheriting a catch-all.
-    const ALL: [Status; 14] = [
-        Status::Initiated,
-        Status::CompleteRequestReceived,
-        Status::InboundTransferChecked,
-        Status::TxBroadcasted,
-        Status::OnChainTxConfirmed,
-        Status::InboundTransferClaimingFailed,
-        Status::Succeeded,
-        Status::ExpiringScheduled,
-        Status::ExpiringFailed,
-        Status::Expired,
-        Status::FailingScheduled,
-        Status::FailingFailed,
-        Status::Failed,
-        Status::Unknown,
-    ];
-
-    #[test]
-    fn an_initiated_exit_is_not_yet_the_provider_s_to_pay_out() {
-        // The transfer has committed, but the provider was never asked to
-        // broadcast, so nothing is owed on chain yet.
-        assert_eq!(
-            Status::Initiated.acceptance(),
-            CoopExitAcceptance::AwaitingCompletion
-        );
-    }
-
-    #[test]
-    fn an_accepted_exit_pays_out_without_the_client() {
-        for status in [
-            Status::CompleteRequestReceived,
-            Status::InboundTransferChecked,
-            Status::TxBroadcasted,
-            Status::OnChainTxConfirmed,
-            Status::Succeeded,
-        ] {
-            assert_eq!(
-                status.acceptance(),
-                CoopExitAcceptance::Accepted,
-                "{status:?} should be accepted"
-            );
-        }
-    }
-
-    #[test]
-    fn an_exit_that_has_been_given_up_on_is_not_accepted() {
-        for status in [
-            Status::InboundTransferClaimingFailed,
-            Status::ExpiringFailed,
-            Status::Expired,
-            Status::FailingFailed,
-            Status::Failed,
-        ] {
-            assert_eq!(
-                status.acceptance(),
-                CoopExitAcceptance::Failed,
-                "{status:?} should read as failed"
-            );
-        }
-    }
-
-    #[test]
-    fn an_exit_queued_to_be_given_up_on_can_still_be_completed() {
-        // The provider schedules expiry within seconds of a completion request
-        // failing, but still honours one that arrives before the scheduled job
-        // runs. Reading these as settled is what leaves a withdrawal stranded
-        // with its funds committed.
-        for status in [Status::ExpiringScheduled, Status::FailingScheduled] {
-            assert_eq!(
-                status.acceptance(),
-                CoopExitAcceptance::AwaitingCompletion,
-                "{status:?} should still be awaiting completion"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unrecognised_status_reads_as_unfinished() {
-        // Erring towards unfinished keeps the funds visible as in-flight rather
-        // than reporting a payout the provider may never have taken on.
-        assert_eq!(
-            Status::Unknown.acceptance(),
-            CoopExitAcceptance::AwaitingCompletion
-        );
-    }
-
-    #[test]
-    fn every_status_is_classified() {
-        let (accepted, awaiting, failed) =
-            ALL.into_iter()
-                .fold((0, 0, 0), |(a, w, f), status| match status.acceptance() {
-                    CoopExitAcceptance::Accepted => (a + 1, w, f),
-                    CoopExitAcceptance::AwaitingCompletion => (a, w + 1, f),
-                    CoopExitAcceptance::Failed => (a, w, f + 1),
-                });
-        assert_eq!((accepted, awaiting, failed), (5, 4, 5));
-    }
-}
+mod coop_exit_acceptance_tests;

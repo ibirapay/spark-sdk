@@ -16,6 +16,16 @@ extern "C" {
     ) -> Result<Storage, JsValue>;
 }
 
+#[wasm_bindgen(module = "js/mysql-session-store")]
+extern "C" {
+    #[wasm_bindgen(js_name = "createMysqlSessionStore", catch)]
+    async fn create_mysql_session_store(
+        pool_config: &JsValue,
+        identity: &[u8],
+        logger: Option<&crate::logger::Logger>,
+    ) -> Result<crate::models::session_store::SessionStore, JsValue>;
+}
+
 // Import test helpers
 #[wasm_bindgen(module = "js/mysql-test-helpers.cjs")]
 extern "C" {
@@ -51,7 +61,10 @@ async fn create_test_storage(test_name: &str) -> WasmStorage {
 #[wasm_bindgen_test]
 async fn test_storage() {
     let storage = create_test_storage("my_storage").await;
-    breez_sdk_spark::storage_tests::test_storage(Box::new(storage)).await;
+    Box::pin(breez_sdk_spark::storage_tests::test_storage(Box::new(
+        storage,
+    )))
+    .await;
 }
 
 #[wasm_bindgen_test]
@@ -127,6 +140,19 @@ async fn test_sort_order() {
 }
 
 #[wasm_bindgen_test]
+async fn test_paged_payments_with_tied_timestamps() {
+    let storage = create_test_storage("my_paged_tied_timestamps").await;
+    breez_sdk_spark::storage_tests::test_paged_payments_with_tied_timestamps(Box::new(storage))
+        .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_filtered_payments_offset() {
+    let storage = create_test_storage("my_filtered_payments_offset").await;
+    breez_sdk_spark::storage_tests::test_filtered_payments_offset(Box::new(storage)).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_payment_metadata() {
     let storage = create_test_storage("my_payment_metadata").await;
     breez_sdk_spark::storage_tests::test_payment_metadata(Box::new(storage)).await;
@@ -143,6 +169,12 @@ async fn test_payment_details_update_persistence() {
     let storage = create_test_storage("my_payment_details_update").await;
     breez_sdk_spark::storage_tests::test_payment_details_update_persistence(Box::new(storage))
         .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_withdraw_details() {
+    let storage = create_test_storage("my_withdraw_details").await;
+    breez_sdk_spark::storage_tests::test_withdraw_details(Box::new(storage)).await;
 }
 
 #[wasm_bindgen_test]
@@ -186,6 +218,12 @@ async fn test_contacts_crud() {
 }
 
 #[wasm_bindgen_test]
+async fn test_paged_contacts_with_tied_names() {
+    let storage = create_test_storage("my_paged_contacts_tied_names").await;
+    breez_sdk_spark::storage_tests::test_paged_contacts_with_tied_names(Box::new(storage)).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_cross_chain_swaps_crud() {
     let storage = create_test_storage("my_cross_chain_swaps_crud").await;
     breez_sdk_spark::storage_tests::test_cross_chain_swaps_crud(Box::new(storage)).await;
@@ -213,4 +251,61 @@ async fn test_update_boltz_status_to_completed() {
 async fn test_sync_storage() {
     let storage = create_test_storage("my_sync_storage").await;
     breez_sdk_spark::storage_tests::test_sync_storage(Box::new(storage)).await;
+}
+
+async fn create_test_session_store(test_name: &str) -> breez_sdk_spark::SessionStoreAdapter {
+    let conn_string = create_test_connection_string(test_name)
+        .await
+        .expect("Failed to create test connection string");
+    let pool_config = js_sys::Object::new();
+    js_sys::Reflect::set(&pool_config, &JsValue::from_str("uri"), &conn_string)
+        .expect("Failed to build pool config");
+    let session_store = create_mysql_session_store(&pool_config, &TEST_IDENTITY, None)
+        .await
+        .expect("Failed to create mysql session store");
+    breez_sdk_spark::SessionStoreAdapter::new(std::sync::Arc::new(
+        crate::models::session_store::WasmSessionStore { session_store },
+    ))
+}
+
+#[wasm_bindgen_test]
+async fn mysql_session_refresh_round_trip() {
+    let store = create_test_session_store("mysql_session_refresh_round_trip").await;
+    spark_wallet::session_store_tests::test_refresh_token_round_trip(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn mysql_session_overwrite_refresh() {
+    let store = create_test_session_store("mysql_session_overwrite_refresh").await;
+    spark_wallet::session_store_tests::test_overwrite_clears_refresh_token(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn mysql_session_get_session_not_found() {
+    let store = create_test_session_store("mysql_session_get_session_not_found").await;
+    spark_wallet::session_store_tests::test_get_session_not_found(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn mysql_session_set_and_get() {
+    let store = create_test_session_store("mysql_session_set_and_get").await;
+    spark_wallet::session_store_tests::test_set_and_get(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn mysql_session_overwrite_session() {
+    let store = create_test_session_store("mysql_session_overwrite_session").await;
+    spark_wallet::session_store_tests::test_overwrite_session(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn mysql_session_sessions_are_isolated_by_key() {
+    let store = create_test_session_store("mysql_session_sessions_are_isolated_by_key").await;
+    spark_wallet::session_store_tests::test_sessions_are_isolated_by_key(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn mysql_session_get_after_unrelated_set() {
+    let store = create_test_session_store("mysql_session_get_after_unrelated_set").await;
+    spark_wallet::session_store_tests::test_get_after_unrelated_set(&store).await;
 }

@@ -17,12 +17,23 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Where new code starts for the line rules and the lints that hold new code only.
+# A PR's merge commit or a push has it as its first parent. A dispatched run checks
+# out a branch tip, whose new code is everything since main.
+env:
+  NEW_CODE_BASE: ${{ github.event_name == 'workflow_dispatch' && 'origin/main' || 'HEAD^1' }}
+  NEW_CODE_DEPTH: ${{ github.event_name == 'workflow_dispatch' && '0' || '2' }}
+  # The gobley commit `crates/breez-sdk/bindings/Makefile` pins, for the cache key.
+  GOBLEY_REF: 9d658a6750f44d690e4143e609ba3dd65df432e8
+
 jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ env.NEW_CODE_DEPTH }}
 
       - name: Setup build environment
         uses: ./.github/actions/setup-build
@@ -35,95 +46,116 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
       - name: Run Clippy
-        run: make cargo-clippy-check
+        run: cargo xtask clippy --base "$NEW_CODE_BASE"
 
-  fmt:
-    name: Format
+  # The checks that take under a minute each, in one job: as jobs of their own
+  # they held a runner each, from a pool every job of the run waits on. Each
+  # step runs even when one before it fails, so a run reports every failure.
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Run Format Check
-        run: make fmt-check
-
-  passkey-core-sync:
-    name: Passkey core sync
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ env.NEW_CODE_DEPTH }}
 
       - name: Setup build environment
         uses: ./.github/actions/setup-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify CredentialManagerPrfCore copies are in sync
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: make fmt-check
+
+      - name: Install PyYAML if the runner has none
+        run: python3 -c "import yaml" || (sudo apt-get update -q && sudo apt-get install -y -q python3-yaml)
+
+      - name: Workflow scripts
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s .github/scripts/tests -v
+
+      - name: Passkey core sync
+        if: ${{ !cancelled() }}
         run: cargo xtask sync-passkey-core --check
 
-  ios-cocoapods-compile:
-    name: iOS CocoaPods compile
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
+      # Read when the job runs rather than from the event, so a re-run after
+      # editing the PR's title or body sees the edit.
+      - name: Read the PR
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" > "$RUNNER_TEMP/pr.json"
 
-      # Only Flutter.xcframework is needed, so this job skips setup-build.
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: 3.47.4
+      - name: Repository rules
+        if: ${{ !cancelled() }}
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          args=(--base "$NEW_CODE_BASE")
+          if [ "$IS_PR" = true ]; then
+            jq -r '.title + "\n\n" + (.body // "")' "$RUNNER_TEMP/pr.json" > "$RUNNER_TEMP/pr.txt"
+            args+=(--pr-text "$RUNNER_TEMP/pr.txt")
+          fi
+          cargo xtask check-rules "${args[@]}"
 
-      - name: Fetch Flutter iOS artifacts
-        run: flutter precache --ios
+      - name: Dependencies
+        if: ${{ !cancelled() }}
+        run: make deps-check
 
-      - name: Typecheck Flutter & React Native iOS sources as CocoaPods builds them
-        run: ./scripts/check-ios-cocoapods.sh
-
-  rn-post-ubrn-check:
-    name: RN post-ubrn sync
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Verify post-ubrn patches are in sync
-        working-directory: packages/react-native
-        run: node ./scripts/post-ubrn.js --check
-
-  rn-expo-plugin:
-    name: RN Expo plugin
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: packages/react-native
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node
+      # The RN package pins an older Node than the other checks here, so its
+      # steps come first and the second setup-node replaces it.
+      - name: Setup Node for React Native
         uses: actions/setup-node@v4
         with:
           node-version-file: packages/react-native/.nvmrc
 
       # Skips the postinstall hook, which downloads release artifacts keyed off
       # a `checksums` field that only exists in the published package.json.
-      - name: Install dependencies
-        run: yarn --mode=skip-build
-
-      - name: Build the Expo config plugin
-        run: yarn plugin:build
+      - name: RN Expo plugin
+        if: ${{ !cancelled() }}
+        working-directory: packages/react-native
+        run: |
+          yarn --mode=skip-build
+          yarn plugin:build
 
       # A bare `@expo/config-plugins` require fails from Expo SDK 56 onward,
       # where the package is nested under `expo/` instead of hoisted.
       - name: Verify config-plugins is resolved through expo
+        if: ${{ !cancelled() }}
+        working-directory: packages/react-native
         run: |
           if grep -rnE "(require\(|from )['\"]@expo/config-plugins(/|['\"])" plugin/build; then
             echo "::error::plugin/build must resolve config-plugins via 'expo/config-plugins'"
             exit 1
           fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: RN post-ubrn sync
+        if: ${{ !cancelled() }}
+        working-directory: packages/react-native
+        run: node ./scripts/post-ubrn.js --check
+
+      - name: Docs lint
+        if: ${{ !cancelled() }}
+        run: make docs-lint
+
+      - name: Wasm JS lint
+        if: ${{ !cancelled() }}
+        run: make wasm-js-lint
+
+      - name: Wasm JS test
+        if: ${{ !cancelled() }}
+        run: make wasm-js-test
+
+      - name: Check git status
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/check-git-status
 
   # The local cluster runs an operator whose code is not public, from a private
   # image a pull request from a fork has no token for. So the jobs that run it
@@ -144,20 +176,20 @@ jobs:
           rust-cache-shared-key: itest
           rust-cache-save: 'false'
 
-      # The key comes from the fixtures themselves rather than a list of paths
-      # kept in step with them here. A cluster refuses a snapshot whose manifest
-      # disagrees with it, and this is that same manifest, so the cache cannot
-      # hold something the suites will then reject.
+      # The key is the manifest a cluster checks its snapshot against, which xtask
+      # works out with the cluster's own code rather than from a list of paths kept
+      # in step with it here.
       - name: Work out which snapshot this tree needs
         id: snapshot
         run: |
-          key=$(cargo run --quiet -p spark-itest --bin itest-bootstrap-snapshot-key)
+          key=$(cargo --quiet xtask itest-bootstrap-snapshot-key)
           echo "key=itest-bootstrap-snapshot-encrypted-${{ runner.os }}-$key" >> "$GITHUB_OUTPUT"
 
       # The operators' dumps hold the private operator's migrations, and a pull
       # request from a fork can restore this repository's caches and anyone can
-      # download its artifacts. So the snapshot is cached and handed on only
-      # encrypted, with a key forks get no copy of.
+      # download its artifacts. So the snapshot is cached only encrypted, with a
+      # key forks get no copy of. The itest jobs restore it from that cache, or
+      # build it themselves while it is not there yet.
       - name: Restore the snapshot
         id: cache
         uses: actions/cache/restore@v4
@@ -174,6 +206,7 @@ jobs:
           build: 'true'
           registry-token: ${{ secrets.ITEST_REGISTRY_TOKEN }}
 
+      # Checks the capture too, so the cache holds only a snapshot that passed.
       - name: Build the snapshot
         if: steps.cache.outputs.cache-hit != 'true'
         run: make capture-itest-state
@@ -200,14 +233,6 @@ jobs:
           path: /tmp/itest-snapshot/state-snapshot.tar.enc
           key: ${{ steps.snapshot.outputs.key }}
 
-      - name: Hand the snapshot to the itest jobs
-        uses: actions/upload-artifact@v4
-        with:
-          name: itest-state-snapshot
-          path: /tmp/itest-snapshot/state-snapshot.tar.enc
-          overwrite: true
-          retention-days: 1
-
   itest-images:
     name: Itest images
     runs-on: ubuntu-latest
@@ -231,19 +256,51 @@ jobs:
           images: ldk-server sspd
           build: 'true'
 
-  itest:
-    name: Integration test (${{ matrix.backend.name }})
+  storage-changes:
+    name: Storage changes
     runs-on: ubuntu-latest
-    needs: [state-snapshot, itest-images]
+    outputs:
+      run-sql: ${{ steps.check.outputs.run-sql }}
+    steps:
+      # Depth 2 gives the first parent: the base branch for a PR's merge commit.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+
+      # The itest-sql label runs them on any pull request. It is read when the
+      # job runs, so a re-run after adding it sees it.
+      - name: Check what the pull request changes
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          run_sql=true
+          if [ "$IS_PR" = true ]; then
+            run_sql=false
+            if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.labels[].name' | grep -qx itest-sql; then
+              run_sql=true
+            elif git diff --name-only HEAD^1 HEAD | grep -qE \
+                '^(crates/spark-postgres/|crates/spark-mysql/|crates/spark/src/(tree|token|session_store)/|crates/spark-itest/src/backend\.rs$)'; then
+              run_sql=true
+            fi
+          fi
+          echo "run-sql=$run_sql" >> "$GITHUB_OUTPUT"
+
+  itest:
+    name: Integration test (${{ matrix.backend.name }}, ${{ matrix.shard }})
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
-    continue-on-error: ${{ matrix.backend.allow-failure }}
     strategy:
       fail-fast: false
       matrix:
         backend:
-          - { name: in-memory, target: itest,             allow-failure: false }
-          - { name: postgres,  target: spark-itest-pg,    allow-failure: true }
-          - { name: mysql,     target: spark-itest-mysql, allow-failure: true }
+          - { name: in-memory, target: itest }
+        # On one runner the suites take over an hour. Each breez-itest suite
+        # names its shard in crates/breez-sdk/breez-itest/local-suites.txt.
+        shard: [spark, exit, breez-1, breez-2]
     env:
       FAUCET_USERNAME: ${{ secrets.FAUCET_USERNAME }}
       FAUCET_PASSWORD: ${{ secrets.FAUCET_PASSWORD }}
@@ -255,20 +312,70 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download the state snapshot
-        uses: actions/download-artifact@v4
+      - name: Restore the state snapshot
+        uses: ./.github/actions/itest-state-snapshot
         with:
-          name: itest-state-snapshot
-          path: /tmp/itest-snapshot
+          snapshot-key: ${{ secrets.ITEST_SNAPSHOT_KEY }}
 
-      - name: Decrypt the state snapshot
-        env:
-          SNAPSHOT_KEY: ${{ secrets.ITEST_SNAPSHOT_KEY }}
+      - name: Load the itest images
+        uses: ./.github/actions/itest-images
+        with:
+          registry-token: ${{ secrets.ITEST_REGISTRY_TOKEN }}
+
+      # rtsync, in this shard, starts the lnurl server. Without the cached image
+      # it compiles the server inside the test.
+      - name: Restore lnurl server image
+        if: matrix.shard == 'breez-1'
+        id: lnurl-image
+        uses: ./.github/actions/lnurl-image-cache
+
+      - name: Run Tests
+        run: make ${{ matrix.backend.target }} SHARD=${{ matrix.shard }}
+
+      - name: Export lnurl server image for caching
+        if: matrix.shard == 'breez-1' && steps.lnurl-image.outputs.cache-hit != 'true'
         run: |
-          set -o pipefail
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:SNAPSHOT_KEY \
-            -in /tmp/itest-snapshot/state-snapshot.tar.enc |
-            tar -C crates/spark-itest -xf -
+          docker image inspect breez-lnurl-built:latest > /dev/null 2>&1 \
+            && docker save breez-lnurl-built:latest -o /tmp/breez-lnurl-built.tar \
+            || echo "lnurl image was not built in this run"
+
+  itest-sql:
+    name: Integration test (${{ matrix.backend.name }}, ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    needs: storage-changes
+    # The SQL backends replace only the wallet's stores, so a pull request runs
+    # them when it changes those (see storage-changes). Every push to main does.
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
+      && needs.storage-changes.outputs.run-sql == 'true'
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        backend:
+          - { name: postgres, target: spark-itest-pg }
+          - { name: mysql,    target: spark-itest-mysql }
+        # Only spark-itest's suites read the backend switch, so a run of
+        # another shard would repeat the in-memory one.
+        shard: [spark]
+    env:
+      FAUCET_USERNAME: ${{ secrets.FAUCET_USERNAME }}
+      FAUCET_PASSWORD: ${{ secrets.FAUCET_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Builds what the in-memory itest jobs build, so it shares their cache.
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          rust-cache-shared-key: itest
+          rust-cache-save: 'false'
+
+      - name: Restore the state snapshot
+        uses: ./.github/actions/itest-state-snapshot
+        with:
+          snapshot-key: ${{ secrets.ITEST_SNAPSHOT_KEY }}
 
       - name: Load the itest images
         uses: ./.github/actions/itest-images
@@ -276,12 +383,66 @@ jobs:
           registry-token: ${{ secrets.ITEST_REGISTRY_TOKEN }}
 
       - name: Run Tests
+        run: make ${{ matrix.backend.target }} SHARD=${{ matrix.shard }}
+
+  deployed-itest:
+    name: Deployed regtest tests (in-memory)
+    runs-on: ubuntu-latest
+    # The deployed regtest's faucet takes credentials a pull request from a fork
+    # gets no copy of.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
+    env:
+      FAUCET_USERNAME: ${{ secrets.FAUCET_USERNAME }}
+      FAUCET_PASSWORD: ${{ secrets.FAUCET_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          rust-cache-shared-key: itest
+          rust-cache-save: 'false'
+
+      # Reaches the deployed regtest, so it needs neither a cluster's images nor
+      # the state snapshot they start from.
+      - name: Run Tests
+        run: make deployed-itest
+
+  deployed-itest-sql:
+    name: Deployed regtest tests (${{ matrix.backend.name }})
+    runs-on: ubuntu-latest
+    needs: storage-changes
+    # Runs when itest-sql does, for the same reason.
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
+      && needs.storage-changes.outputs.run-sql == 'true'
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        backend:
+          - { name: postgres, target: deployed-itest-pg }
+          - { name: mysql,    target: deployed-itest-mysql }
+    env:
+      FAUCET_USERNAME: ${{ secrets.FAUCET_USERNAME }}
+      FAUCET_PASSWORD: ${{ secrets.FAUCET_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          rust-cache-shared-key: itest
+          rust-cache-save: 'false'
+
+      - name: Run Tests
         run: make ${{ matrix.backend.target }}
 
   compat-itest:
     name: Signer compatibility tests
     runs-on: ubuntu-latest
-    needs: [state-snapshot, itest-images]
     if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
     steps:
       - uses: actions/checkout@v4
@@ -291,23 +452,13 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download the state snapshot
-        uses: actions/download-artifact@v4
+      - name: Restore the state snapshot
+        uses: ./.github/actions/itest-state-snapshot
         with:
-          name: itest-state-snapshot
-          path: /tmp/itest-snapshot
+          snapshot-key: ${{ secrets.ITEST_SNAPSHOT_KEY }}
 
-      - name: Decrypt the state snapshot
-        env:
-          SNAPSHOT_KEY: ${{ secrets.ITEST_SNAPSHOT_KEY }}
-        run: |
-          set -o pipefail
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:SNAPSHOT_KEY \
-            -in /tmp/itest-snapshot/state-snapshot.tar.enc |
-            tar -C crates/spark-itest -xf -
-
-      # `make compat-itest` builds the daemon's image when it is missing, for
-      # rebuilding a stale snapshot, so it is loaded here rather than built.
+      # `make compat-itest` prepares every image a snapshot capture needs, the
+      # daemon's included, so the job loads them here rather than building them.
       - name: Load the itest images
         uses: ./.github/actions/itest-images
         with:
@@ -340,7 +491,7 @@ jobs:
     env:
       FAUCET_USERNAME: ${{ secrets.FAUCET_USERNAME }}
       FAUCET_PASSWORD: ${{ secrets.FAUCET_PASSWORD }}
-      FAUCET_CONCURRENCY: "2"  # Max concurrent faucet requests (rate limiting)
+      FAUCET_CONCURRENCY: "2"  # Max concurrent faucet requests, across every test process
       RECOVERY_TEST_MNEMONIC: ${{ secrets.RECOVERY_TEST_MNEMONIC_V2 }}
       RECOVERY_TEST_EXPECTED_PAYMENTS: ${{ secrets.RECOVERY_TEST_EXPECTED_PAYMENTS_V2 }}
     steps:
@@ -355,8 +506,14 @@ jobs:
         id: lnurl-image
         uses: ./.github/actions/lnurl-image-cache
 
+      # Prebuilt, at the version the Makefile pins, rather than compiled.
+      - name: Install cargo-nextest
+        run: |
+          version=$(sed -n 's/^CARGO_NEXTEST_VERSION := //p' Makefile)
+          curl -LsSf "https://get.nexte.st/$version/linux" | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+
       - name: Run Tests
-        run: make breez-itest
+        run: make breez-itest NEXTEST=1
 
       - name: Export lnurl server image for caching
         if: steps.lnurl-image.outputs.cache-hit != 'true'
@@ -409,10 +566,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install wasm-pack
-        run: which wasm-pack || cargo install wasm-pack
+        run: which wasm-pack || cargo install wasm-pack --version 0.15.1 --locked
 
       - name: Restore lnurl server image
         id: lnurl-image
@@ -433,6 +590,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ env.NEW_CODE_DEPTH }}
 
       - name: Setup build environment
         uses: ./.github/actions/setup-build
@@ -440,24 +599,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Run Clippy
-        run: make wasm-clippy-check
-
-  wasm-js-lint:
-    name: Wasm JS lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Run ESLint
-        run: make wasm-js-lint
-
-      - name: Check git status
-        uses: ./.github/actions/check-git-status
+        run: cargo xtask wasm-clippy --base "$NEW_CODE_BASE"
 
   wasm-test:
     name: Wasm test
@@ -470,15 +612,164 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - name: Run Tests
         run: make wasm-test
 
       - name: Check git status
         uses: ./.github/actions/check-git-status
 
+  # The other checks that need Flutter or the same debug build of the bindings
+  # run here too, after Flutter's own.
   flutter:
-    name: Flutter
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Flutter and React Native (Linux)
+            os: ubuntu-latest
+            flutter: '3.50.1'
+          - name: Flutter and iOS (macOS)
+            os: macos-latest
+            flutter: '3.50.1'
+          # The oldest Flutter that packages/flutter/pubspec.yaml allows.
+          - name: Flutter 3.38.5 (Linux)
+            os: ubuntu-latest
+            flutter: '3.38.5'
+            minimum: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # Its cargo build matches the other Linux entry, which saves the cache.
+          rust-cache-save: ${{ !matrix.minimum }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.flutter }}
+      - run: flutter --version
+
+      - name: Set up just
+        uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3.1.0
+
+      - name: Install uniffi_bindgen_dart
+        uses: ./.github/actions/install-uniffi-bindgen-dart
+
+      - name: Get dependencies
+        working-directory: packages/flutter
+        run: flutter pub get
+
+      - name: Generate the Dart bindings
+        id: codegen
+        working-directory: packages/flutter
+        run: just codegen
+
+      - name: Static Analysis
+        working-directory: packages/flutter
+        if: ${{ success() || failure() }}
+        run: dart analyze --fatal-infos lib hook test
+
+      # The build hook builds the host libraries from source for the tests.
+      - name: Tests
+        working-directory: packages/flutter
+        run: flutter test
+
+      - name: Tests at the oldest dependency versions allowed
+        if: matrix.minimum
+        working-directory: packages/flutter
+        run: |
+          flutter pub downgrade
+          dart analyze --fatal-infos lib hook test
+          flutter test
+
+      - name: Check Formatting
+        if: runner.os == 'Linux' && !matrix.minimum
+        working-directory: packages/flutter
+        run: dart format -o none --set-exit-if-changed -l 110 lib/*.dart lib/src/*.dart hook test
+
+      # This step is added to ensure version recipe was run to update podspec files & Gradle script.
+      # It does not catch the case where 'packages/flutter/pubspec.yaml' wasn't updated properly.
+      - name: Update version number on podspec files & Gradle scripts
+        if: runner.os == 'Linux' && !matrix.minimum
+        working-directory: packages/flutter
+        run: just version
+
+      - name: Check git status
+        if: runner.os == 'Linux' && !matrix.minimum
+        uses: ./.github/actions/check-git-status
+
+      - name: CLI static analysis (flutter)
+        if: runner.os == 'Linux' && !matrix.minimum
+        working-directory: crates/breez-sdk/bindings/examples/cli
+        run: make check-flutter
+
+      # Each check from here on runs even when one before it fails. They come after
+      # the git status check, since they install packages into the tree.
+      - name: Flutter doc snippets
+        if: ${{ !cancelled() && steps.codegen.outcome == 'success' && runner.os == 'Linux' && !matrix.minimum }}
+        run: cargo xtask check-doc-snippets -p flutter --skip-build
+
+      - name: Setup Node.js
+        if: ${{ !cancelled() && !matrix.minimum }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: React Native doc snippets
+        if: ${{ !cancelled() && runner.os == 'Linux' && !matrix.minimum }}
+        run: cargo xtask check-doc-snippets -p react-native
+
+      - name: Flutter and React Native iOS sources, as CocoaPods builds them
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          flutter precache --ios
+          ./scripts/check-ios-cocoapods.sh
+
+      # The one job that builds the Rust library for iOS. The React Native release
+      # builds it through ubrn, which takes about 3 minutes to install and compile, so
+      # a pull request does that only when it changes what ubrn reads, or this file.
+      - name: Rust library for iOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          rustup target add aarch64-apple-ios-sim
+          if [ "$IS_PR" = true ] && git diff --quiet HEAD^1 HEAD -- packages/react-native \
+              crates/breez-sdk/bindings/Cargo.toml .github/workflows/ci.yaml; then
+            cargo build -p breez-sdk-spark-bindings --no-default-features --features mobile \
+              --target aarch64-apple-ios-sim
+          else
+            cd packages/react-native
+            yarn --mode=skip-build
+            npx patch-package
+            yarn ubrn build ios --config ubrn.config.yaml --targets aarch64-apple-ios-sim
+          fi
+
+  # The checks that generate bindings from the host's release library: the doc
+  # snippets and the language CLIs. As jobs of their own, each spent most of its
+  # time on that one build. A check runs even when one before it fails, so a run
+  # reports every failure.
+  bindings-linux:
+    name: Bindings (Linux)
     runs-on: ubuntu-latest
+    # The checks only need a library to build against, so cargo builds it without
+    # the release profile's LTO.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v4
 
@@ -486,53 +777,160 @@ jobs:
         uses: ./.github/actions/setup-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          rust-cache-shared-key: check-snippets
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          channel: stable
-          flutter-version: 3.47.4
-      - run: flutter --version
+          node-version: 24
 
-      - name: Set up just
-        uses: extractions/setup-just@v3
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
 
-      - name: Initialize the workspace
-        working-directory: packages/flutter
-        run: just setup
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
 
-      - name: Generate Dart/Flutter bindings & Check Rust package for errors
-        working-directory: packages/flutter
-        run: |
-          just codegen
-          cd rust && cargo check
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: "zulu"
+          java-version: "17"
 
-      - name: Static Analysis
-        working-directory: packages/flutter
-        if: ${{ success() || failure() }}
-        run: dart analyze --no-fatal-warnings lib
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
 
-      - name: Check Formatting
-        working-directory: packages/flutter
-        run: dart format -o none --set-exit-if-changed -l 110 lib
+      - name: Retry Gradle downloads for longer
+        uses: ./.github/actions/gradle-retries
 
-      # This step is added to ensure version recipe was run to update podspec files & Gradle script.
-      # It does not catch the case where 'packages/flutter/pubspec.yaml' wasn't updated properly.
-      - name: Update version number on podspec files & Gradle scripts
-        working-directory: packages/flutter
-        run: just version
+      - name: Cache gobley-uniffi-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/gobley-uniffi-bindgen
+          key: gobley-uniffi-bindgen-${{ env.GOBLEY_REF }}-${{ runner.os }}
 
-      - name: Check git status
-        uses: ./.github/actions/check-git-status
+      # These three take seconds and need no library.
+      - name: Python CLI
+        if: ${{ !cancelled() }}
+        run: make -C crates/breez-sdk/bindings/examples/cli check-python
 
-      - name: CLI static analysis (flutter)
-        working-directory: crates/breez-sdk/bindings/examples/cli
-        run: make check-flutter
+      - name: Wasm CLI
+        if: ${{ !cancelled() }}
+        run: make -C crates/breez-sdk/bindings/examples/cli check-wasm
 
-  cli:
-    name: CLI
-    uses: ./.github/workflows/cli-ci.yml
-    secrets: inherit
+      - name: React Native CLI
+        if: ${{ !cancelled() }}
+        run: make -C crates/breez-sdk/bindings/examples/cli check-react-native
+
+      - name: Build the library
+        id: library
+        if: ${{ !cancelled() }}
+        run: make -C crates/breez-sdk/bindings build-release
+
+      # For Go and C#, the snippets come first: the CLI's setup writes into the
+      # generated package that the snippet check copies or packs.
+      - name: Go doc snippets
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: cargo xtask check-doc-snippets -p golang
+
+      # The snippets build with the runner's Go, the CLI with the oldest it supports.
+      - name: Setup Go
+        if: ${{ !cancelled() }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.19"
+
+      - name: Go CLI
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: make -C crates/breez-sdk/bindings/examples/cli check-golang
+
+      - name: C# doc snippets
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: cargo xtask check-doc-snippets -p csharp
+
+      - name: C# CLI
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: make -C crates/breez-sdk/bindings/examples/cli check-csharp
+
+      - name: Python doc snippets
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: cargo xtask check-doc-snippets -p python
+
+      - name: Kotlin Multiplatform doc snippets
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: cargo xtask check-doc-snippets -p kotlin-multiplatform
+
+  # The macOS half of the job above. The swift CLI job stays apart: its scenarios
+  # already take it close to the longest job of the run.
+  bindings-macos:
+    name: Bindings (macOS)
+    runs-on: macos-latest
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # `kotlin_target_version` in
+      # `crates/breez-sdk/bindings/uniffi.kotlin-multiplatform.toml`.
+      KOTLIN_NATIVE_VERSION: 1.9.21
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          rust-cache-shared-key: check-snippets
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+
+      - name: Retry Gradle downloads for longer
+        uses: ./.github/actions/gradle-retries
+
+      - name: Cache Konan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ env.KOTLIN_NATIVE_VERSION }}-${{ runner.os }}
+
+      - name: Cache gobley-uniffi-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/gobley-uniffi-bindgen
+          key: gobley-uniffi-bindgen-${{ env.GOBLEY_REF }}-${{ runner.os }}
+
+      - name: Build the library
+        id: library
+        run: make -C crates/breez-sdk/bindings build-release
+
+      - name: Swift doc snippets
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: cargo xtask check-doc-snippets -p swift
+
+      - name: Generate the Kotlin Multiplatform bindings
+        id: kmp
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        run: make -C crates/breez-sdk/bindings build-kotlin-multiplatform-bindgen-host
+
+      # Compiles gobley's native source and the `.def` and cinterop bindings with
+      # the Kotlin/Native compiler, for all three iOS targets.
+      - name: Kotlin Multiplatform for iOS
+        if: ${{ !cancelled() && steps.kmp.outcome == 'success' }}
+        working-directory: crates/breez-sdk/bindings/langs/kotlin-multiplatform
+        run: ./gradlew :breez-sdk-spark-kmp:compileKotlinIosArm64 :breez-sdk-spark-kmp:compileKotlinIosX64 :breez-sdk-spark-kmp:compileKotlinIosSimulatorArm64
+
+      - name: Kotlin Multiplatform for macOS
+        if: ${{ !cancelled() && steps.kmp.outcome == 'success' }}
+        working-directory: crates/breez-sdk/bindings/langs/kotlin-multiplatform
+        run: ./gradlew :breez-sdk-spark-kmp:compileKotlinMacosArm64 :breez-sdk-spark-kmp:compileKotlinMacosX64
 
   docs:
     name: Docs

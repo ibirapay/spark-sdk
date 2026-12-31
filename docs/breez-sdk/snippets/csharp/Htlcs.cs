@@ -59,11 +59,12 @@ namespace BreezSdkSnippets
             var response = await sdk.ReceivePayment(
                 request: new ReceivePaymentRequest(
                     paymentMethod: new ReceivePaymentMethod.Bolt11Invoice(
-                        description: "HODL invoice",
+                        description: new Bolt11InvoiceDescription.Memo(memo: "HODL invoice"),
                         amountSats: 50_000UL,
                         expirySecs: null,
                         paymentHash: paymentHash,
-                        receiverIdentityPublicKey: null
+                        receiverIdentityPublicKey: null,
+                        preimage: null
                     )
                 )
             );
@@ -111,12 +112,36 @@ namespace BreezSdkSnippets
             // ANCHOR_END: list-claimable-htlc-payments
         }
 
+        async Task FetchHtlcPayments(BreezSdk sdk)
+        {
+            // ANCHOR: fetch-htlc-payments
+            var paymentHash = "<payment hash hex>";
+            var response = await sdk.FetchHtlcPayments(
+                request: new FetchHtlcPaymentsRequest(paymentHash: paymentHash)
+            );
+            var payments = response.payments;
+
+            foreach (var payment in payments)
+            {
+                Console.WriteLine($"HTLC payment ID: {payment.id}");
+            }
+            // ANCHOR_END: fetch-htlc-payments
+        }
+
         async Task ClaimHtlcPayment(BreezSdk sdk)
         {
             // ANCHOR: claim-htlc-payment
             var preimage = "<preimage hex>";
+            // Optionally, set the ID of the payment to claim
+            var optionalTransferId = "<payment id>";
+            // Optionally, set the least you expect to receive
+            var optionalMinAmountSats = 50_000UL;
             var response = await sdk.ClaimHtlcPayment(
-                request: new ClaimHtlcPaymentRequest(preimage: preimage)
+                request: new ClaimHtlcPaymentRequest(
+                    preimage: preimage,
+                    transferId: optionalTransferId,
+                    minAmountSats: optionalMinAmountSats
+                )
             );
             var payment = response.payment;
             // ANCHOR_END: claim-htlc-payment

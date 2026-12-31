@@ -55,6 +55,7 @@ pub(in crate::sdk) async fn send(
         recipient_address: recipient_address.clone(),
         token_identifier: token_identifier.clone(),
         provider_context: provider_context.clone(),
+        quote_read_token: None,
     };
 
     // Token transfers may not trigger the same wallet event path as BTC
@@ -96,7 +97,9 @@ fn expand_min_amount_out(
     source_transfer_fee_sats: u64,
 ) -> ConversionAmount {
     match conversion_amount {
-        ConversionAmount::AmountIn(_) => conversion_amount,
+        ConversionAmount::AmountIn(_) | ConversionAmount::AmountInWithMinOut { .. } => {
+            conversion_amount
+        }
         ConversionAmount::MinAmountOut(amount) => ConversionAmount::MinAmountOut(
             amount.saturating_add(u128::from(source_transfer_fee_sats)),
         ),
@@ -111,6 +114,7 @@ pub(in crate::sdk::payments) async fn convert_token(
     payment_method: &SendPaymentMethod,
     token_identifier: Option<&String>,
     conversion_amount: ConversionAmount,
+    approved_amount_in: Option<u128>,
 ) -> Result<(TokenConversionResponse, ConversionPurpose), SdkError> {
     let (recipient_address, source_transfer_fee_sats) = match payment_method {
         SendPaymentMethod::CrossChainAddress {
@@ -139,6 +143,7 @@ pub(in crate::sdk::payments) async fn convert_token(
             &purpose,
             token_identifier,
             conversion_amount,
+            approved_amount_in,
             None,
         )
         .await?;
@@ -147,43 +152,4 @@ pub(in crate::sdk::payments) async fn convert_token(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use macros::test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    #[test_all]
-    fn expand_min_amount_out_adds_source_transfer_fee_for_boltz() {
-        let expanded = expand_min_amount_out(ConversionAmount::MinAmountOut(1_000), 25);
-        match expanded {
-            ConversionAmount::MinAmountOut(v) => assert_eq!(v, 1_025),
-            other @ ConversionAmount::AmountIn(_) => {
-                panic!("expected MinAmountOut, got {other:?}")
-            }
-        }
-    }
-
-    #[test_all]
-    fn expand_min_amount_out_is_identity_when_source_transfer_fee_zero() {
-        let expanded = expand_min_amount_out(ConversionAmount::MinAmountOut(1_000), 0);
-        match expanded {
-            ConversionAmount::MinAmountOut(v) => assert_eq!(v, 1_000),
-            other @ ConversionAmount::AmountIn(_) => {
-                panic!("expected MinAmountOut, got {other:?}")
-            }
-        }
-    }
-
-    #[test_all]
-    fn expand_min_amount_out_passes_amount_in_through() {
-        let expanded = expand_min_amount_out(ConversionAmount::AmountIn(5_000_000), 25);
-        match expanded {
-            ConversionAmount::AmountIn(v) => assert_eq!(v, 5_000_000),
-            other @ ConversionAmount::MinAmountOut(_) => {
-                panic!("expected AmountIn, got {other:?}")
-            }
-        }
-    }
-}
+mod tests;

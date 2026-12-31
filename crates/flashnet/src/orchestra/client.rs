@@ -9,7 +9,8 @@ use tokio::sync::OnceCell;
 use tracing::debug;
 
 use super::models::{
-    EstimateRequest, EstimateResponse, LimitsResponse, QuoteRequest, QuoteResponse,
+    EstimateRequest, EstimateResponse, ExplorerOperationsResponse, LimitsResponse,
+    OnrampHeldResponse, OnrampOutcome, OnrampRequest, OnrampResponse, QuoteRequest, QuoteResponse,
     RouteWithLimits, StatusResponse, SubmitRequest, SubmitResponse,
 };
 use crate::cache::CacheStore;
@@ -37,13 +38,11 @@ pub struct OrchestraClient {
     config: OnceCell<OrchestraConfig>,
     http_client: Arc<dyn HttpClient>,
     cache_store: CacheStore,
-    spark_wallet: Arc<SparkWallet>,
 }
 
 impl OrchestraClient {
     pub fn new(
         config_resolver: Arc<dyn OrchestraConfigResolver>,
-        spark_wallet: Arc<SparkWallet>,
         http_client: Arc<dyn HttpClient>,
     ) -> Self {
         Self {
@@ -51,7 +50,6 @@ impl OrchestraClient {
             config: OnceCell::new(),
             http_client,
             cache_store: CacheStore::default(),
-            spark_wallet,
         }
     }
 
@@ -73,9 +71,10 @@ impl OrchestraClient {
     ///
     /// Reads `/limits` rather than `/routes`: it returns the same route set
     /// under the same filter with the bounds attached, and filtering server-side
-    /// keeps the payload a fraction of the unfiltered route list. Responses are
-    /// cached per `(chain, direction)` for [`ROUTES_TTL_MS`] so repeated
-    /// parser/UI calls are synchronous.
+    /// keeps the payload a fraction of the unfiltered route list. The request
+    /// is authenticated, so the listing leaves out routes the API key isn't
+    /// enabled for. Responses are cached per `(chain, direction)` for
+    /// [`ROUTES_TTL_MS`] so repeated parser/UI calls are synchronous.
     pub async fn filter_routes(
         &self,
         chain: &str,
@@ -110,7 +109,7 @@ impl OrchestraClient {
         };
 
         let response: LimitsResponse = self
-            .get("v1/orchestration/limits", Some(query), false)
+            .get("v1/orchestration/limits", Some(query), true)
             .await?;
         self.cache_store
             .set(&cache_key, &response, ROUTES_TTL_MS)
@@ -141,6 +140,29 @@ impl OrchestraClient {
             .await
     }
 
+    /// Create an onramp order: a quote and order in one, funded by paying the
+    /// returned BOLT11 invoice. `idempotency_key` is sent as
+    /// `X-Idempotency-Key`, and reusing it replays the same order.
+    pub async fn onramp(
+        &self,
+        request: OnrampRequest,
+        idempotency_key: String,
+    ) -> Result<OnrampOutcome, FlashnetError> {
+        debug!(
+            "Orchestra: POST /v1/orchestration/onramp (dest={}/{})",
+            request.destination_chain, request.destination_asset
+        );
+        let response = self
+            .post_raw(
+                "v1/orchestration/onramp",
+                &request,
+                true,
+                Some(idempotency_key),
+            )
+            .await?;
+        onramp_outcome(response.status, &response.body)
+    }
+
     /// Submit a quote.
     ///
     /// `idempotency_key` is sent as `X-Idempotency-Key`. Reusing a key
@@ -165,62 +187,10 @@ impl OrchestraClient {
         .await
     }
 
-    /// Send `amount_in` sats (or tokens) to the Orchestra-provided `deposit_address`
-    /// via the Spark wallet. Returns the full [`AssetTransfer`].
-    ///
-    /// `transfer_id` is threaded into the underlying Spark BTC transfer for
-    /// protocol-level idempotency on retry. Ignored on the token branch:
-    /// `spark_wallet::transfer_tokens` does not accept an idempotency token,
-    /// matching the SDK's contract that token-source sends carry no retry
-    /// guarantee.
-    pub async fn transfer_to_deposit(
-        &self,
-        deposit_address: &str,
-        amount_in: u128,
-        token_identifier: Option<&str>,
-        transfer_id: Option<TransferId>,
-    ) -> Result<AssetTransfer, FlashnetError> {
-        let receiver_address = SparkAddress::from_str(deposit_address).map_err(|e| {
-            FlashnetError::Generic(format!(
-                "Failed to parse Orchestra deposit address '{deposit_address}': {e}"
-            ))
-        })?;
-
-        match token_identifier {
-            None => {
-                // BTC sats — plain Spark transfer.
-                let amount_sats = u64::try_from(amount_in)
-                    .map_err(|e| FlashnetError::Generic(format!("amount_in exceeds u64: {e}")))?;
-                let transfer = self
-                    .spark_wallet
-                    .transfer(amount_sats, &receiver_address, transfer_id)
-                    .await?;
-                Ok(AssetTransfer::Spark(transfer))
-            }
-            Some(token_identifier) => {
-                // USDB (or other Spark token) — token transfer.
-                // `token_identifier` is already a bech32m-encoded token id (e.g. btkn1x...).
-                let token_tx = self
-                    .spark_wallet
-                    .transfer_tokens(
-                        vec![TokenRecipient::Address {
-                            token_id: token_identifier.to_string(),
-                            amount: amount_in,
-                            receiver_address,
-                        }],
-                        None,
-                        None,
-                    )
-                    .await?;
-                Ok(AssetTransfer::Token(token_tx))
-            }
-        }
-    }
-
     /// Look up an order by its id.
     ///
-    /// `read_token` is the opaque token returned by `/submit` — required by
-    /// Orchestra to authorise status reads for partner API keys.
+    /// `read_token` is the opaque token returned by `/submit` or `/onramp`,
+    /// required by Orchestra to authorise status reads for partner API keys.
     pub async fn status_by_id(
         &self,
         order_id: &str,
@@ -259,6 +229,17 @@ impl OrchestraClient {
             Some(read_token),
         )
         .await
+    }
+
+    /// Looks an order up in the public explorer by its order, quote or
+    /// transaction id. Needs no key or read token.
+    pub async fn explorer_operations(
+        &self,
+        id: &str,
+    ) -> Result<ExplorerOperationsResponse, FlashnetError> {
+        debug!("Orchestra: GET /v1/explorer/operations q={id}");
+        self.get("v1/explorer/operations", Some([("q", id)]), false)
+            .await
     }
 
     // -----------------------------------------------------------------------
@@ -344,6 +325,23 @@ impl OrchestraClient {
         S: serde::Serialize,
         D: serde::de::DeserializeOwned,
     {
+        self.post_raw(endpoint, body, authed, idempotency_key)
+            .await?
+            .json::<D>()
+            .map_err(|e| FlashnetError::Generic(format!("Failed to parse orchestra response: {e}")))
+    }
+
+    /// POSTs `body` and returns the response when its status is a success.
+    async fn post_raw<S>(
+        &self,
+        endpoint: &str,
+        body: &S,
+        authed: bool,
+        idempotency_key: Option<String>,
+    ) -> Result<platform_utils::HttpResponse, FlashnetError>
+    where
+        S: serde::Serialize,
+    {
         let config = self.config().await?;
         let url = format!("{}/{}", config.base_url, endpoint);
         let body_json = serde_json::to_string(body).map_err(|e| {
@@ -375,10 +373,75 @@ impl OrchestraClient {
             return Err(error_from_body(&response.body, response.status));
         }
 
-        response
-            .json::<D>()
-            .map_err(|e| FlashnetError::Generic(format!("Failed to parse orchestra response: {e}")))
+        Ok(response)
     }
+}
+
+/// Send `amount_in` sats (or tokens) to the Orchestra-provided `deposit_address`
+/// via `spark_wallet`. Returns the full [`AssetTransfer`].
+///
+/// `transfer_id` is threaded into the underlying Spark BTC transfer for
+/// protocol-level idempotency on retry. Ignored on the token branch:
+/// `spark_wallet::transfer_tokens` does not accept an idempotency token,
+/// matching the SDK's contract that token-source sends carry no retry
+/// guarantee.
+pub async fn transfer_to_deposit(
+    spark_wallet: &SparkWallet,
+    deposit_address: &str,
+    amount_in: u128,
+    token_identifier: Option<&str>,
+    transfer_id: Option<TransferId>,
+) -> Result<AssetTransfer, FlashnetError> {
+    let receiver_address = SparkAddress::from_str(deposit_address).map_err(|e| {
+        FlashnetError::Generic(format!(
+            "Failed to parse Orchestra deposit address '{deposit_address}': {e}"
+        ))
+    })?;
+
+    match token_identifier {
+        None => {
+            // BTC sats: plain Spark transfer.
+            let amount_sats = u64::try_from(amount_in)
+                .map_err(|e| FlashnetError::Generic(format!("amount_in exceeds u64: {e}")))?;
+            let transfer = spark_wallet
+                .transfer(amount_sats, &receiver_address, transfer_id)
+                .await?;
+            Ok(AssetTransfer::Spark(transfer))
+        }
+        Some(token_identifier) => {
+            // USDB (or other Spark token): token transfer.
+            // `token_identifier` is already a bech32m-encoded token id (e.g. btkn1x...).
+            let token_tx = spark_wallet
+                .transfer_tokens(
+                    vec![TokenRecipient::Address {
+                        token_id: token_identifier.to_string(),
+                        amount: amount_in,
+                        receiver_address,
+                    }],
+                    None,
+                    None,
+                )
+                .await?;
+            Ok(AssetTransfer::Token(token_tx))
+        }
+    }
+}
+
+/// Reads a successful `/onramp` response: `202` holds the order for screening
+/// review, any other success carries the order and its invoice.
+fn onramp_outcome(status: u16, body: &str) -> Result<OnrampOutcome, FlashnetError> {
+    let parse_error = |e: serde_json::Error| {
+        FlashnetError::Generic(format!("Failed to parse onramp response: {e}"))
+    };
+    if status == 202 {
+        let held: OnrampHeldResponse = serde_json::from_str(body).map_err(parse_error)?;
+        return Ok(OnrampOutcome::HeldForReview {
+            order_id: held.order_id,
+            status: held.status,
+        });
+    }
+    let created: OnrampResponse = serde_json::from_str(body).map_err(parse_error)?;
+    Ok(OnrampOutcome::Created(Box::new(created)))
 }
 
 /// Build a deterministic idempotency key so that retrying the same logical
@@ -393,8 +456,9 @@ pub fn derive_idempotency_key(scope: &str, key_input: &str) -> String {
 ///
 /// The amount-rejection codes become [`FlashnetError::AmountOutOfRange`], the
 /// route refusals [`FlashnetError::RouteUnavailable`], `invalid_request`
-/// [`FlashnetError::InvalidRequest`] and the affiliate codes
-/// [`FlashnetError::AffiliateRejected`], so callers can react to them without
+/// [`FlashnetError::InvalidRequest`], the affiliate codes
+/// [`FlashnetError::AffiliateRejected`] and `idempotency_in_progress`
+/// [`FlashnetError::RequestInProgress`], so callers can react to them without
 /// matching on prose. Orchestra does not include the bound it applied, so the
 /// amount error carries the direction only. Anything else keeps its message
 /// and the HTTP status.
@@ -410,7 +474,7 @@ fn error_from_body(body: &str, status: u16) -> FlashnetError {
     };
     let reason = field("message").unwrap_or_else(|| body.to_string());
     match field("code").as_deref() {
-        Some("amount_too_small") => FlashnetError::AmountOutOfRange {
+        Some("amount_too_small" | "xchain_amount_too_small") => FlashnetError::AmountOutOfRange {
             reason,
             too_small: true,
         },
@@ -439,6 +503,7 @@ fn error_from_body(body: &str, status: u16) -> FlashnetError {
             reason,
             code: status,
         },
+        Some("idempotency_in_progress") => FlashnetError::RequestInProgress { reason },
         _ => FlashnetError::Network {
             reason,
             code: Some(status),
@@ -447,135 +512,7 @@ fn error_from_body(body: &str, status: u16) -> FlashnetError {
 }
 
 #[cfg(test)]
-mod error_body_tests {
-    use super::*;
-
-    #[test]
-    fn amount_rejections_become_typed_errors() {
-        let small = error_from_body(
-            r#"{"error":{"code":"amount_too_small","message":"Amount too small"}}"#,
-            400,
-        );
-        assert!(matches!(
-            small,
-            FlashnetError::AmountOutOfRange {
-                too_small: true,
-                ref reason
-            } if reason == "Amount too small"
-        ));
-
-        for code in ["amount_too_large", "amount_exceeds_liquidity"] {
-            let body = format!(r#"{{"error":{{"code":"{code}","message":"Amount too large"}}}}"#);
-            assert!(matches!(
-                error_from_body(&body, 400),
-                FlashnetError::AmountOutOfRange {
-                    too_small: false,
-                    ..
-                }
-            ));
-        }
-    }
-
-    #[test]
-    fn route_refusals_become_typed_errors() {
-        // Bodies as Orchestra returns them for a HyperCore estimate and an
-        // Arc to Spark BTC estimate.
-        let busy = error_from_body(
-            r#"{"error":{"code":"estimate_unavailable","message":"This route is temporarily unavailable. Please try again later."}}"#,
-            503,
-        );
-        assert!(matches!(
-            busy,
-            FlashnetError::RouteUnavailable {
-                temporary: true,
-                ..
-            }
-        ));
-        let unsupported = error_from_body(
-            r#"{"error":{"code":"unsupported_route","message":"Unsupported route"}}"#,
-            400,
-        );
-        assert!(matches!(
-            unsupported,
-            FlashnetError::RouteUnavailable {
-                temporary: false,
-                ref reason
-            } if reason == "Unsupported route"
-        ));
-    }
-
-    #[test]
-    fn affiliate_rejections_become_typed_errors() {
-        for code in ["affiliate_not_found", "affiliate_disabled"] {
-            let body = format!(r#"{{"error":{{"code":"{code}","message":"Affiliate rejected"}}}}"#);
-            assert!(
-                matches!(
-                    error_from_body(&body, 400),
-                    FlashnetError::AffiliateRejected { code: 400, ref reason }
-                        if reason == "Affiliate rejected"
-                ),
-                "{code}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_requests_keep_the_message_and_status() {
-        for message in [
-            "Unknown affiliateId: breez_3f0f749007e24b",
-            "recipientAddress is required",
-        ] {
-            let body = format!(r#"{{"error":{{"code":"invalid_request","message":"{message}"}}}}"#);
-            assert!(matches!(
-                error_from_body(&body, 400),
-                FlashnetError::InvalidRequest { code: 400, ref reason } if reason == message
-            ));
-        }
-    }
-
-    #[test]
-    fn other_errors_keep_the_message_and_status() {
-        let err = error_from_body(
-            r#"{"error":{"code":"internal_error","message":"Something broke"}}"#,
-            500,
-        );
-        assert!(matches!(
-            err,
-            FlashnetError::Network { code: Some(500), ref reason } if reason == "Something broke"
-        ));
-    }
-
-    #[test]
-    fn a_non_json_body_is_carried_through_verbatim() {
-        let err = error_from_body("upstream timeout", 502);
-        assert!(matches!(
-            err,
-            FlashnetError::Network { code: Some(502), ref reason } if reason == "upstream timeout"
-        ));
-    }
-}
+mod error_body_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Same scope + same input must always produce the same key.
-    #[test]
-    fn derive_idempotency_key_is_deterministic() {
-        let a = derive_idempotency_key("submit", "q_abc");
-        let b = derive_idempotency_key("submit", "q_abc");
-        assert_eq!(a, b);
-    }
-
-    /// Different inputs (or scopes) must produce different keys: a single
-    /// collision would conflate two logically distinct requests.
-    #[test]
-    fn derive_idempotency_key_disambiguates_inputs_and_scopes() {
-        let by_input = derive_idempotency_key("submit", "q_abc");
-        let other_input = derive_idempotency_key("submit", "q_xyz");
-        assert_ne!(by_input, other_input);
-
-        let other_scope = derive_idempotency_key("refund", "q_abc");
-        assert_ne!(by_input, other_scope);
-    }
-}
+mod tests;

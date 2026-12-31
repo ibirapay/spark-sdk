@@ -7,12 +7,13 @@
 use std::time::Duration;
 
 use bitcoin::secp256k1::PublicKey;
-use platform_utils::time::SystemTime;
 
 use crate::token::{
     GetTokenOutputsFilter, ReservationPurpose, ReservationTarget, SelectionStrategy, TokenMetadata,
     TokenOutput, TokenOutputServiceError, TokenOutputStore, TokenOutputWithPrevOut, TokenOutputs,
+    TokenOutputsPerStatus, TokenOutputsReservation,
 };
+use crate::utils::store_clock::StoreInstant;
 
 pub fn create_public_key(fill_byte: u8) -> PublicKey {
     let mut pk_bytes = [fill_byte; 33];
@@ -21,8 +22,8 @@ pub fn create_public_key(fill_byte: u8) -> PublicKey {
 }
 
 pub fn create_token_outputs(identifier_no: u8, output_amounts: Vec<u128>) -> TokenOutputs {
-    let identifier = format!("token-{}", identifier_no);
-    let ticker = format!("TK{}", identifier_no);
+    let identifier = format!("token-{identifier_no}");
+    let ticker = format!("TK{identifier_no}");
 
     let issuer_pk = create_public_key(identifier_no);
     let owner_pk = PublicKey::from_slice(&[
@@ -34,12 +35,14 @@ pub fn create_token_outputs(identifier_no: u8, output_amounts: Vec<u128>) -> Tok
     let metadata = TokenMetadata {
         identifier: identifier.clone(),
         issuer_public_key: issuer_pk,
-        name: format!("{} Token", ticker),
-        ticker: ticker.to_string(),
+        name: format!("{ticker} Token"),
+        ticker: ticker.clone(),
         decimals: 8,
         max_supply: 1_000_000,
         is_freezable: false,
         creation_entity_public_key: None,
+        // Odd tokens carry extra metadata so stores are checked with and without it.
+        extra_metadata: (identifier_no % 2 == 1).then(|| vec![0, 1, 2, 255]),
     };
 
     let outputs = output_amounts
@@ -48,16 +51,16 @@ pub fn create_token_outputs(identifier_no: u8, output_amounts: Vec<u128>) -> Tok
         .map(|(i, amount)| TokenOutputWithPrevOut {
             output: TokenOutput {
                 owner_public_key: owner_pk,
-                revocation_commitment: format!("commitment-{}", i),
+                revocation_commitment: format!("commitment-{i}"),
                 withdraw_bond_sats: 1000,
                 withdraw_relative_block_locktime: 144,
                 token_public_key: Some(issuer_pk),
-                token_identifier: identifier.to_string(),
+                token_identifier: identifier.clone(),
                 token_amount: amount,
             },
             // Derive prev_tx_hash from (identifier, amount) so distinct synthetic outputs get
             // distinct outpoints, matching real on-chain outputs (index-based would collide).
-            prev_tx_hash: format!("tx-hash-{}-{}", identifier, amount),
+            prev_tx_hash: format!("tx-hash-{identifier}-{amount}"),
             prev_tx_vout: 0,
         })
         .collect();
@@ -77,19 +80,17 @@ pub fn merge_token_outputs(sets: impl IntoIterator<Item = TokenOutputs>) -> Toke
 
 /// Returns a refresh start 10s in the future relative to the store's clock,
 /// ensuring that outputs added "now" are treated as old relative to it.
-///
-/// Sourced from `store.now()` rather than `SystemTime::now()` so the boundary
-/// shares a clock with the DB-stamped timestamps it is compared against (the
-/// application and DB-server clocks can differ, e.g. a Docker VM clock).
-pub async fn future_refresh_start(store: &dyn TokenOutputStore) -> SystemTime {
-    store.now().await.unwrap() + Duration::from_secs(10)
+pub async fn future_refresh_start(store: &dyn TokenOutputStore) -> StoreInstant {
+    let now = store.now().await.unwrap();
+    now.checked_add(Duration::from_secs(10)).unwrap()
 }
 
 /// Returns a refresh start 60s in the past relative to the store's clock,
 /// ensuring that outputs/spends recorded "now" are treated as new relative to
-/// it. See [`future_refresh_start`] for why this uses `store.now()`.
-pub async fn past_refresh_start(store: &dyn TokenOutputStore) -> SystemTime {
-    store.now().await.unwrap() - Duration::from_secs(60)
+/// it.
+pub async fn past_refresh_start(store: &dyn TokenOutputStore) -> StoreInstant {
+    let now = store.now().await.unwrap();
+    now.checked_sub(Duration::from_secs(60)).unwrap()
 }
 
 pub async fn test_set_tokens_outputs(store: &dyn TokenOutputStore) {
@@ -126,6 +127,10 @@ pub async fn test_get_token_outputs(store: &dyn TokenOutputStore) {
         .await
         .unwrap();
     assert_eq!(stored_token1.metadata.identifier, "token-1");
+    assert_eq!(
+        stored_token1.metadata.extra_metadata,
+        Some(vec![0, 1, 2, 255])
+    );
     assert_eq!(stored_token1.available.len(), 3);
 
     let pk1 = create_public_key(1);
@@ -142,6 +147,7 @@ pub async fn test_get_token_outputs(store: &dyn TokenOutputStore) {
         .await
         .unwrap();
     assert_eq!(stored_token2.metadata.identifier, "token-2");
+    assert_eq!(stored_token2.metadata.extra_metadata, None);
     assert_eq!(stored_token2.available.len(), 2);
 
     let pk2 = create_public_key(2);
@@ -1623,15 +1629,16 @@ pub async fn test_finalize_swap_marks_spent_and_tracks_completion(store: &dyn To
     assert_eq!(stored.available[0].output.token_amount, 600);
 }
 
-pub async fn test_insert_outputs_clears_spent_status(store: &dyn TokenOutputStore) {
-    let token1 = create_token_outputs(1, vec![100]);
+/// Stores token-1 outputs of 100 and 200 and reserves the output of 100 for a payment.
+async fn reserve_100_for_payment(store: &dyn TokenOutputStore) -> TokenOutputsReservation {
     store
-        .set_tokens_outputs(&token1, future_refresh_start(store).await)
+        .set_tokens_outputs(
+            &create_token_outputs(1, vec![100, 200]),
+            future_refresh_start(store).await,
+        )
         .await
         .unwrap();
-
-    // Reserve and finalize (marks as spent)
-    let reservation = store
+    store
         .reserve_token_outputs(
             &[("token-1".to_string(), ReservationTarget::MinTotalValue(100))],
             ReservationPurpose::Payment,
@@ -1639,34 +1646,100 @@ pub async fn test_insert_outputs_clears_spent_status(store: &dyn TokenOutputStor
             None,
         )
         .await
+        .unwrap()
+}
+
+async fn token_1_outputs(store: &dyn TokenOutputStore) -> TokenOutputsPerStatus {
+    store
+        .get_token_outputs(GetTokenOutputsFilter::Identifier("token-1"))
+        .await
+        .unwrap()
+}
+
+async fn token_1_balance(store: &dyn TokenOutputStore) -> u128 {
+    store
+        .get_token_balances()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(metadata, _)| metadata.identifier == "token-1")
+        .map(|(_, balance)| balance)
+        .expect("token-1 is listed")
+}
+
+fn sorted_amounts(outputs: &[TokenOutputWithPrevOut]) -> Vec<u128> {
+    let mut amounts: Vec<u128> = outputs.iter().map(|o| o.output.token_amount).collect();
+    amounts.sort_unstable();
+    amounts
+}
+
+/// Asserts that token-1's outputs are exactly `amounts`, none of them reserved, and that its
+/// balance is their sum.
+async fn assert_available(store: &dyn TokenOutputStore, amounts: &[u128]) {
+    let mut expected = amounts.to_vec();
+    expected.sort_unstable();
+    let outputs = token_1_outputs(store).await;
+    assert_eq!(sorted_amounts(&outputs.available), expected);
+    assert!(outputs.reserved_for_payment.is_empty());
+    assert!(outputs.reserved_for_swap.is_empty());
+    assert_eq!(token_1_balance(store).await, expected.iter().sum::<u128>());
+}
+
+/// The wallet reserves an output for a payment, then applies the transaction that created the
+/// output.
+pub async fn test_update_token_outputs_skips_reserved_output(store: &dyn TokenOutputStore) {
+    let reservation = reserve_100_for_payment(store).await;
+
+    store
+        .update_token_outputs(&[], &create_token_outputs(1, vec![100, 300]))
+        .await
         .unwrap();
+
+    let outputs = token_1_outputs(store).await;
+    assert_eq!(sorted_amounts(&outputs.available), vec![200, 300]);
+    assert_eq!(sorted_amounts(&outputs.reserved_for_payment), vec![100]);
+    assert_eq!(token_1_balance(store).await, 500);
+
+    store.finalize_reservation(&reservation.id).await.unwrap();
+    assert_available(store, &[200, 300]).await;
+}
+
+/// The wallet spends an output, then applies the transaction that created the output.
+pub async fn test_update_token_outputs_skips_spent_output(store: &dyn TokenOutputStore) {
+    let reservation = reserve_100_for_payment(store).await;
     store.finalize_reservation(&reservation.id).await.unwrap();
 
-    // Insert the same output back (simulating receiving it back)
-    let token1_back = create_token_outputs(1, vec![100]);
-    store.update_token_outputs(&[], &token1_back).await.unwrap();
-
-    // Verify it's available
-    let stored = store
-        .get_token_outputs(GetTokenOutputsFilter::Identifier("token-1"))
-        .await
-        .unwrap();
-    assert_eq!(stored.available.len(), 1);
-    assert_eq!(stored.available[0].output.token_amount, 100);
-
-    // Now a stale refresh should not remove it (spent status was cleared)
-    let old_refresh = past_refresh_start(store).await;
-    let token1_refresh = create_token_outputs(1, vec![100, 200]);
     store
-        .set_tokens_outputs(&token1_refresh, old_refresh)
+        .update_token_outputs(&[], &create_token_outputs(1, vec![100, 300]))
         .await
         .unwrap();
+    assert_available(store, &[200, 300]).await;
 
-    let stored = store
-        .get_token_outputs(GetTokenOutputsFilter::Identifier("token-1"))
+    // The spent marker survives the update, so a refresh that started before the spend still
+    // skips the output.
+    store
+        .set_tokens_outputs(
+            &create_token_outputs(1, vec![100, 200, 300]),
+            past_refresh_start(store).await,
+        )
         .await
         .unwrap();
-    assert_eq!(stored.available.len(), 2);
+    assert_available(store, &[200, 300]).await;
+
+    // The marker also survives a refresh that started after the spend, so the store still skips
+    // the output when the wallet applies the transaction after that refresh.
+    store
+        .set_tokens_outputs(
+            &create_token_outputs(1, vec![200, 300]),
+            future_refresh_start(store).await,
+        )
+        .await
+        .unwrap();
+    store
+        .update_token_outputs(&[], &create_token_outputs(1, vec![100, 300]))
+        .await
+        .unwrap();
+    assert_available(store, &[200, 300]).await;
 }
 
 pub async fn test_remove_token_outputs_by_prev_tx_ref(store: &dyn TokenOutputStore) {
@@ -1694,7 +1767,7 @@ pub async fn test_remove_token_outputs_by_prev_tx_ref(store: &dyn TokenOutputSto
         .iter()
         .map(|o| o.output.token_amount)
         .collect();
-    amounts.sort();
+    amounts.sort_unstable();
     assert_eq!(amounts, vec![100, 300]);
 }
 
@@ -2005,6 +2078,7 @@ pub async fn test_reserve_by_outpoints_rolls_back_on_missing(store: &dyn TokenOu
 
 /// Outpoints spanning several tokens are reserved by one call, without being told
 /// which tokens they belong to.
+#[expect(clippy::similar_names)]
 pub async fn test_reserve_by_outpoints_spans_tokens(store: &dyn TokenOutputStore) {
     let token1 = create_token_outputs(1, vec![100]);
     let token2 = create_token_outputs(2, vec![500]);

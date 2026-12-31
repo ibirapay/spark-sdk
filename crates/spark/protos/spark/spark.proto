@@ -1235,6 +1235,8 @@ message TransferLeaf {
     string transfer_receiver_id = 8;
     // The sender edge this leaf came from.
     string transfer_sender_id = 9;
+    // The leaf's owner key once its staged tweaks apply. Set only for the leaf's receiver.
+    bytes pending_owner_signing_public_key = 11;
 }
 
 
@@ -2073,6 +2075,9 @@ message AdaptorPublicKeyPackage {
     bytes adaptor_public_key = 1;
     bytes direct_adaptor_public_key = 2;
     bytes direct_from_cpfp_adaptor_public_key = 3;
+    // Version 2 adaptor signing, whose FROST binding factors include the
+    // adaptor point. The caller's own signature shares must use the same version.
+    bool adaptor_v2 = 4;
 }
 
 enum TreeNodeStatus {

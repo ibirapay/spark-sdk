@@ -5,12 +5,13 @@
 use std::path::Path;
 
 use breez_sdk_spark::{
-    AssetFilter, PaymentStatus, PaymentType, SparkHtlcStatus, TokenAllowanceLimit,
+    AssetFilter, MaxOnchainFee, PaymentStatus, PaymentType, SparkHtlcStatus, TokenAllowanceLimit,
     TokenAllowanceRole, TokenTransactionType,
 };
 use clap::Parser;
 
-use super::advanced::{AdvancedCommand, FundingKindArg};
+use super::advanced::{AdvancedCommand, FundingKindArg, FundingStrategyArg};
+use super::bridging::BridgingCommand;
 use super::contacts::ContactCommand;
 use super::issuer::IssuerCommand;
 use super::stable_balance::StableBalanceCommand;
@@ -64,6 +65,17 @@ fn get_payment() {
     };
     assert_eq!(payment_id, "abc123");
     parse_err("get-payment");
+}
+
+#[test]
+fn fetch_lightning_send_status() {
+    let Command::FetchLightningSendStatus { invoice } =
+        parse_ok("fetch-lightning-send-status lnbcrt1abc")
+    else {
+        panic!("expected FetchLightningSendStatus");
+    };
+    assert_eq!(invoice, "lnbcrt1abc");
+    parse_err("fetch-lightning-send-status");
 }
 
 #[test]
@@ -221,6 +233,15 @@ fn receive_crosschain_flags() {
         panic!("expected Receive");
     };
     assert!(cross_chain_to_bitcoin);
+
+    let Command::Receive {
+        cross_chain_refund_address,
+        ..
+    } = parse_ok("receive -m crosschain -a 1000000 --cross-chain-refund-address 0xpayer")
+    else {
+        panic!("expected Receive");
+    };
+    assert_eq!(cross_chain_refund_address.as_deref(), Some("0xpayer"));
 
     parse_err("receive -m crosschain -a 1000000 --cross-chain-max-slippage-bps ten");
     parse_err("receive -m crosschain -a 1000000 --cross-chain-to-bitcoin -t btkn1abc");
@@ -403,10 +424,42 @@ fn lnurl_auth() {
 
 #[test]
 fn claim_htlc_payment() {
-    let Command::ClaimHtlcPayment { preimage } = parse_ok("claim-htlc-payment deadbeef") else {
+    let Command::ClaimHtlcPayment {
+        preimage,
+        transfer_id,
+        min_amount_sats,
+    } = parse_ok("claim-htlc-payment deadbeef")
+    else {
         panic!("expected ClaimHtlcPayment");
     };
     assert_eq!(preimage, "deadbeef");
+    assert_eq!(transfer_id, None);
+    assert_eq!(min_amount_sats, None);
+}
+
+#[test]
+fn claim_htlc_payment_with_options() {
+    let Command::ClaimHtlcPayment {
+        preimage,
+        transfer_id,
+        min_amount_sats,
+    } = parse_ok("claim-htlc-payment deadbeef --transfer-id 0193-abc --min-amount-sats 5000")
+    else {
+        panic!("expected ClaimHtlcPayment");
+    };
+    assert_eq!(preimage, "deadbeef");
+    assert_eq!(transfer_id.as_deref(), Some("0193-abc"));
+    assert_eq!(min_amount_sats, Some(5_000));
+}
+
+#[test]
+fn fetch_htlc_payments() {
+    let Command::FetchHtlcPayments { payment_hash } = parse_ok("fetch-htlc-payments cafebabe")
+    else {
+        panic!("expected FetchHtlcPayments");
+    };
+    assert_eq!(payment_hash, "cafebabe");
+    parse_err("fetch-htlc-payments");
 }
 
 #[test]
@@ -448,8 +501,63 @@ fn claim_deposit() {
     };
     assert_eq!(proportional_ppm, Some(750));
 
+    let Command::ClaimDeposit {
+        fee_sat,
+        sat_per_vbyte,
+        ..
+    } = parse_ok("claim-deposit tx1 0 --sat-per-vbyte 1 --fee-sat 500")
+    else {
+        panic!("expected ClaimDeposit");
+    };
+    assert_eq!(sat_per_vbyte, Some(1));
+    assert_eq!(fee_sat, Some(500));
+
     parse_err("claim-deposit tx1");
     parse_err("claim-deposit tx1 notanumber");
+}
+
+#[test]
+fn claim_max_fee_fee_sat_alone_is_onchain_fixed() {
+    let max_fee = super::claim_max_fee(Some(500), None, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(max_fee.onchain, MaxOnchainFee::Fixed { amount: 500 });
+    assert_eq!(max_fee.fixed_sats, None);
+}
+
+#[test]
+fn claim_max_fee_adds_fee_sat_to_a_rate() {
+    let max_fee = super::claim_max_fee(Some(500), Some(1), None, Some(750))
+        .unwrap()
+        .unwrap();
+    assert_eq!(max_fee.onchain, MaxOnchainFee::Rate { sat_per_vbyte: 1 });
+    assert_eq!(max_fee.fixed_sats, Some(500));
+    assert_eq!(max_fee.proportional_ppm, Some(750));
+}
+
+#[test]
+fn claim_max_fee_adds_fee_sat_to_a_leeway() {
+    let max_fee = super::claim_max_fee(Some(500), None, Some(2), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        max_fee.onchain,
+        MaxOnchainFee::NetworkRecommended {
+            leeway_sat_per_vbyte: 2
+        }
+    );
+    assert_eq!(max_fee.fixed_sats, Some(500));
+}
+
+#[test]
+fn claim_max_fee_rejects_rate_with_leeway_and_ppm_alone() {
+    assert!(super::claim_max_fee(None, Some(1), Some(2), None).is_err());
+    assert!(super::claim_max_fee(None, None, None, Some(750)).is_err());
+    assert!(
+        super::claim_max_fee(None, None, None, None)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -511,6 +619,8 @@ fn buy_bitcoin() {
         amount_sat,
         amount,
         fees_included,
+        source_amount,
+        source_currency,
         redirect_url,
     } = parse_ok("buy-bitcoin")
     else {
@@ -520,6 +630,8 @@ fn buy_bitcoin() {
     assert!(amount_sat.is_none());
     assert!(amount.is_none());
     assert!(!fees_included);
+    assert!(source_amount.is_none());
+    assert!(source_currency.is_none());
     assert!(redirect_url.is_none());
 
     let Command::BuyBitcoin {
@@ -550,49 +662,71 @@ fn buy_bitcoin() {
 
     parse_err("buy-bitcoin --amount 25000000 --amount-sat 10000");
     parse_err("buy-bitcoin --fees-included");
+
+    let Command::BuyBitcoin {
+        provider,
+        source_amount,
+        source_currency,
+        ..
+    } = parse_ok("buy-bitcoin --provider mtpelerin --source-amount 100 --source-currency EUR")
+    else {
+        panic!("expected BuyBitcoin");
+    };
+    assert_eq!(provider, "mtpelerin");
+    assert_eq!(source_amount, Some(100));
+    assert_eq!(source_currency.as_deref(), Some("EUR"));
+
+    parse_err("buy-bitcoin --source-amount 100");
+    parse_err("buy-bitcoin --source-currency EUR");
+    parse_err("buy-bitcoin --source-amount 100 --source-currency EUR --amount-sat 10000");
 }
 
 #[test]
 fn bridge_from_cash_app() {
-    let Command::BridgeFromCashApp {
+    let Command::Bridging(BridgingCommand::FromCashApp {
         recipient,
         amount,
+        refund_address,
         fees_included,
         max_slippage_bps,
-    } = parse_ok("bridge-from-cash-app 0xabc --amount 1000000")
+    }) = parse_ok("bridging from-cash-app 0xabc --amount 1000000")
     else {
-        panic!("expected BridgeFromCashApp");
+        panic!("expected bridging from-cash-app");
     };
     assert_eq!(recipient, "0xabc");
-    assert_eq!(amount, 1_000_000);
+    assert_eq!(amount, Some(1_000_000));
+    assert!(refund_address.is_none());
     assert!(!fees_included);
     assert!(max_slippage_bps.is_none());
 
-    let Command::BridgeFromCashApp {
+    let Command::Bridging(BridgingCommand::FromCashApp {
+        refund_address,
         fees_included,
         max_slippage_bps,
         ..
-    } = parse_ok(
-        "bridge-from-cash-app 0xabc --amount 500000 --fees-included --max-slippage-bps 1000",
+    }) = parse_ok(
+        "bridging from-cash-app 0xabc --amount 500000 --refund-address $alice --fees-included \
+         --max-slippage-bps 1000",
     )
     else {
-        panic!("expected BridgeFromCashApp");
+        panic!("expected bridging from-cash-app");
     };
+    assert_eq!(refund_address.as_deref(), Some("$alice"));
     assert!(fees_included);
     assert_eq!(max_slippage_bps, Some(1000));
 }
 
 #[test]
 fn bridge_to_cash_app() {
-    let Command::BridgeToCashApp {
+    let Command::Bridging(BridgingCommand::ToCashApp {
         recipient,
         amount,
         refund_address,
         fees_included,
         max_slippage_bps,
-    } = parse_ok("bridge-to-cash-app $alice --amount 1000000 --refund-address 0xabc")
+    }) = parse_ok("bridging to-cash-app $alice --amount 1000000 --refund-address 0xabc")
     else {
-        panic!("expected BridgeToCashApp");
+        panic!("expected bridging to-cash-app");
     };
     assert_eq!(recipient, "$alice");
     assert_eq!(amount, 1_000_000);
@@ -600,16 +734,16 @@ fn bridge_to_cash_app() {
     assert!(!fees_included);
     assert!(max_slippage_bps.is_none());
 
-    let Command::BridgeToCashApp {
+    let Command::Bridging(BridgingCommand::ToCashApp {
         fees_included,
         max_slippage_bps,
         ..
-    } = parse_ok(
-        "bridge-to-cash-app alice --amount 500000 --refund-address 0xabc --fees-included \
+    }) = parse_ok(
+        "bridging to-cash-app $alice --amount 500000 --refund-address 0xabc --fees-included \
          --max-slippage-bps 1000",
     )
     else {
-        panic!("expected BridgeToCashApp");
+        panic!("expected bridging to-cash-app");
     };
     assert!(fees_included);
     assert_eq!(max_slippage_bps, Some(1000));
@@ -808,6 +942,7 @@ fn issuer_subcommands() {
         decimals,
         is_freezable,
         max_supply,
+        extra_metadata,
     }) = parse_ok("issuer create-token MyToken MTK 6 -f 1000000")
     else {
         panic!("expected CreateToken");
@@ -817,6 +952,14 @@ fn issuer_subcommands() {
     assert_eq!(decimals, 6);
     assert!(is_freezable);
     assert_eq!(max_supply, 1_000_000);
+    assert_eq!(extra_metadata, None);
+
+    let Command::Issuer(IssuerCommand::CreateToken { extra_metadata, .. }) =
+        parse_ok(r#"issuer create-token MyToken MTK 6 1000000 -e '{"icon":"x"}'"#)
+    else {
+        panic!("expected CreateToken");
+    };
+    assert_eq!(extra_metadata.as_deref(), Some(r#"{"icon":"x"}"#));
 
     assert!(matches!(
         parse_ok("issuer mint-token 500"),
@@ -931,6 +1074,7 @@ fn advanced_recover_funds() {
     let Command::Advanced(AdvancedCommand::RecoverFunds {
         fee_rate,
         funding_kind,
+        funding_strategy,
         destination,
         all,
         leaf_ids,
@@ -941,6 +1085,7 @@ fn advanced_recover_funds() {
     };
     assert_eq!(fee_rate, 5);
     assert!(matches!(funding_kind, FundingKindArg::P2tr));
+    assert!(matches!(funding_strategy, FundingStrategyArg::PerBranch));
     assert_eq!(destination, "bcrt1qdest");
     assert!(!all);
     assert!(leaf_ids.is_empty());
@@ -969,8 +1114,22 @@ fn advanced_recover_funds() {
     assert_eq!(leaf_ids, ["leaf-1", "leaf-2"]);
     assert_eq!(output_file.as_deref(), Some(Path::new("recovery.json")));
 
+    let Command::Advanced(AdvancedCommand::RecoverFunds {
+        funding_strategy, ..
+    }) = parse_ok(
+        "advanced recover-funds --fee-rate 5 --destination bcrt1qdest \
+         --funding-strategy per-node",
+    )
+    else {
+        panic!("expected Advanced RecoverFunds");
+    };
+    assert!(matches!(funding_strategy, FundingStrategyArg::PerNode));
+
     parse_err("advanced recover-funds --destination bcrt1qdest");
     parse_err("advanced recover-funds --fee-rate 5");
+    parse_err(
+        "advanced recover-funds --fee-rate 5 --destination bcrt1qdest --funding-strategy per-leaf",
+    );
     parse_err("advanced recover-funds --fee-rate 5 --destination bcrt1qdest --funding-kind p2sh");
     parse_err("advanced recover-funds --fee-rate 5 --destination bcrt1qdest --all --leaf leaf-1");
 }
@@ -1114,4 +1273,58 @@ fn token_allowance_commands() {
     };
     assert_eq!(receivers.len(), 2);
     parse_err("pull-payment 02aa btkn1x");
+}
+
+#[test]
+fn bridging_create() {
+    let Command::Bridging(BridgingCommand::Create {
+        recipient,
+        amount,
+        refund_address,
+        fees_included,
+        max_slippage_bps,
+    }) = parse_ok(
+        "bridging create spark1abc --amount 1000000 --refund-address 0xabc --fees-included \
+         --max-slippage-bps 50",
+    )
+    else {
+        panic!("expected bridging create");
+    };
+    assert_eq!(recipient, "spark1abc");
+    assert_eq!(amount, Some(1_000_000));
+    assert_eq!(refund_address.as_deref(), Some("0xabc"));
+    assert!(fees_included);
+    assert_eq!(max_slippage_bps, Some(50));
+
+    let Command::Bridging(BridgingCommand::Create {
+        refund_address,
+        fees_included,
+        ..
+    }) = parse_ok("bridging create 0xabc --amount 1")
+    else {
+        panic!("expected bridging create");
+    };
+    assert_eq!(refund_address, None);
+    assert!(!fees_included);
+
+    // Without an amount, the route's requested amount is paid.
+    let Command::Bridging(BridgingCommand::Create { amount, .. }) =
+        parse_ok("bridging create spark1abc")
+    else {
+        panic!("expected bridging create");
+    };
+    assert_eq!(amount, None);
+}
+
+#[test]
+fn bridging_status() {
+    let Command::Bridging(BridgingCommand::Status {
+        bridge_id,
+        status_token,
+    }) = parse_ok("bridging status q_1 --status-token rt_1")
+    else {
+        panic!("expected bridging status");
+    };
+    assert_eq!(bridge_id, "q_1");
+    assert_eq!(status_token.as_deref(), Some("rt_1"));
 }

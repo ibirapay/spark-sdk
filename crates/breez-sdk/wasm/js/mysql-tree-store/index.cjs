@@ -23,7 +23,7 @@ try {
     mysql = require("mysql2/promise");
   } catch (fallbackError) {
     const loadError = new Error(
-      `mysql2 not found. Please install it in your project: npm install mysql2@^3.11.0\n` +
+      `mysql2 not found. Please install it in your project: npm install mysql2@^3.11.1\n` +
         `Original error: ${error.message}\nFallback error: ${fallbackError.message}`
     );
     loadError.code = fallbackError.code;
@@ -358,6 +358,26 @@ class MysqlTreeStore {
       if (error instanceof TreeStoreError) throw error;
       throw new TreeStoreError(
         `Failed to get leaves missing exit chains: ${error.message}`,
+        error
+      );
+    }
+  }
+
+  /**
+   * Ids of the reservations made for a swap.
+   * @returns {Promise<Array<string>>}
+   */
+  async swapReservationIds() {
+    try {
+      const [rows] = await this.pool.query(
+        "SELECT id FROM brz_tree_reservations WHERE user_id = ? AND purpose = 'Swap'",
+        [this.identity]
+      );
+      return rows.map((r) => r.id);
+    } catch (error) {
+      if (error instanceof TreeStoreError) throw error;
+      throw new TreeStoreError(
+        `Failed to get swap reservation ids: ${error.message}`,
         error
       );
     }
@@ -1074,7 +1094,8 @@ class MysqlTreeStore {
       );
       if (amountLeaves === null) return null;
 
-      if (targetAmounts.feeSats != null && targetAmounts.feeSats > 0) {
+      // A zero fee fails selection, as in Rust: there is no exact match for 0.
+      if (targetAmounts.feeSats != null) {
         const amountIds = new Set(amountLeaves.map((l) => l.id));
         const remaining = leaves.filter((l) => !amountIds.has(l.id));
         const feeLeaves = this._selectLeavesByExactAmount(
@@ -1118,7 +1139,10 @@ class MysqlTreeStore {
       const idx = remaining.findIndex((l) => l.value === denomination);
       if (idx === -1) return null;
       selected.push(remaining[idx]);
-      remaining.splice(idx, 1);
+      // Rust's `swap_remove`: the last leaf takes the place of the one taken, which
+      // decides which of several equal leaves later denominations take.
+      const last = remaining.pop();
+      if (idx < remaining.length) remaining[idx] = last;
     }
 
     return selected;
@@ -1170,7 +1194,8 @@ class MysqlTreeStore {
   }
 
   _isPowerOfTwo(value) {
-    return value > 0 && (value & (value - 1)) === 0;
+    // Not `value & (value - 1)`: bitwise operators keep only the low 32 bits.
+    return value > 0 && 2 ** Math.round(Math.log2(value)) === value;
   }
 
   async _calculatePendingBalance(conn) {
@@ -1316,12 +1341,12 @@ class MysqlTreeStore {
     for (const id of leafIds) {
       params.push(this.identity, id);
     }
-    // Suppress duplicate-PK errors only — unlike INSERT IGNORE, real
-    // problems (FK violations, NOT NULL violations, type errors) still
-    // propagate.
+    // A leaf spent again keeps the later time: a refresh that started between
+    // the two spends still reports it. Unlike INSERT IGNORE, real problems
+    // (FK violations, NOT NULL violations, type errors) still propagate.
     await conn.query(
       `INSERT INTO brz_tree_spent_leaves (user_id, leaf_id, spent_at) VALUES ${valueClauses}
-       ON DUPLICATE KEY UPDATE leaf_id = leaf_id`,
+       ON DUPLICATE KEY UPDATE spent_at = UTC_TIMESTAMP(6)`,
       params
     );
   }
@@ -1486,6 +1511,10 @@ function createMysqlPool(config) {
     connectionLimit: config.maxPoolSize,
     connectTimeout: (config.createTimeoutSecs || 0) * 1000 || 10000,
     idleTimeout: (config.recycleTimeoutSecs || 0) * 1000 || 10000,
+    // mysql2 runs its idle check only while maxIdle is below connectionLimit,
+    // so a pool of one keeps its connection open. Not 0, which closes every
+    // free connection within a second.
+    maxIdle: Math.max(config.maxPoolSize - 1, 1),
     waitForConnections: true,
     // Serialize JS `Date` parameters as UTC strings rather than host-local
     // time. Paired with explicit `UTC_TIMESTAMP(6)` on the server side, this

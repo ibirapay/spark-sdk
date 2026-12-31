@@ -1,4 +1,5 @@
 mod api;
+mod bridging;
 mod buy;
 mod chain_queries;
 mod contacts;
@@ -15,28 +16,36 @@ mod runtime;
 mod ssp;
 mod sync;
 mod sync_coordinator;
+#[cfg(all(test, feature = "sqlite", not(target_family = "wasm")))]
+pub(crate) mod test_sdk;
 mod token_allowances;
 mod unilateral_exit;
 mod unilateral_exit_backup;
 mod watchtower_exit;
 
-pub(crate) use helpers::partner_id;
+pub use bridging::{
+    BridgeAmountSide, BridgeRoutePair, BridgeRoutePairSide, BridgeStatus, BridgingClient,
+    BridgingConfig, CreateBridgeRequest, CreateBridgeResponse, GetBridgeRoutesRequest,
+    GetBridgeRoutesResponse, GetBridgeStatusRequest, GetBridgeStatusResponse,
+    default_bridging_config, new_bridging_client,
+};
+pub(crate) use helpers::{fill_lnurl_success_action, partner_id};
 pub(crate) use lightning_sender::{LightningSender, PendingLightningSend};
 pub(crate) use runtime::{RuntimeEvent, SdkRuntime, runtime_from_config};
 pub(crate) use sync_coordinator::SyncCoordinator;
 
 use bitflags::bitflags;
 use breez_sdk_common::{buy::moonpay::MoonpayProvider, fiat::FiatService};
-use platform_utils::HttpClient;
 use platform_utils::tokio;
+use platform_utils::{HttpClient, HttpResponse};
 use spark_wallet::SparkWallet;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell, oneshot, watch};
 
 use crate::{
-    BitcoinChainService, LeafOptimizationConfig, Logger, Network, TokenOptimizationConfig,
-    error::SdkError, events::EventEmitter, lnurl::LnurlServerClient, logger, models::Config,
-    models::SparkConfig, persist::Storage, rewards::RewardsDelegator,
+    BitcoinChainService, LeafOptimizationConfig, Logger, Network, SyncError,
+    TokenOptimizationConfig, error::SdkError, events::EventEmitter, lnurl::LnurlServerClient,
+    logger, models::Config, models::SparkConfig, persist::Storage, rewards::RewardsDelegator,
     signer::lnurl_auth::LnurlAuthSignerAdapter, stable_balance::StableBalance,
     token_conversion::TokenConverter,
 };
@@ -46,6 +55,8 @@ pub(crate) const BREEZ_SYNC_SERVICE_URL: &str = "https://datasync.breez.technolo
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 pub(crate) const BREEZ_SYNC_SERVICE_URL: &str = "https://datasync.breez.technology:442";
+
+const SPARK_STATUS_URL: &str = "https://status.spark.money/api/v1/status";
 
 pub(crate) const CLAIM_TX_SIZE_VBYTES: u64 = 99;
 pub(crate) const SYNC_PAGING_LIMIT: u32 = 100;
@@ -114,6 +125,8 @@ pub struct BreezSdk {
     /// and explicit `claim_deposit` calls.
     pub(crate) claim_guards: deposits::ClaimGuards,
     pub(crate) initial_synced_watcher: watch::Receiver<bool>,
+    /// The latest wallet sync's failure, cleared when one succeeds.
+    pub(crate) last_sync_error: Arc<Mutex<Option<SyncError>>>,
     /// Parses payment inputs over the SDK's own transports, so lightning-address
     /// and LNURL lookups honour the proxy and ride the redirect-validating
     /// LNURL client (their hosts are chosen by remote parties).
@@ -125,11 +138,47 @@ pub struct BreezSdk {
     pub(crate) stable_balance: Option<Arc<StableBalance>>,
     pub(crate) buy_bitcoin_provider: Arc<MoonpayProvider>,
     pub(crate) cross_chain_context: crate::cross_chain::CrossChainContext,
-    /// Shared helper for paying LN invoices and persisting the resulting
-    /// payment rows. Reused by cross-chain providers (e.g. Boltz) that
-    /// need to pay an LN invoice as part of a larger flow.
-    #[allow(dead_code)]
+    /// The wallet-backed Orchestra service, built whether or not cross-chain
+    /// payments are enabled. Set on mainnet with background tasks on.
+    pub(crate) orchestra: Option<Arc<crate::cross_chain::OrchestraService>>,
+    /// Pays LN invoices and persists the resulting payment rows.
     pub(crate) lightning_sender: Arc<LightningSender>,
+    /// Shared by the copies the app holds and absent from the copies background
+    /// tasks hold (see [`BreezSdk::background_clone`]), so the SDK stops when
+    /// the app releases its last copy.
+    pub(crate) _shutdown_handle: Option<Arc<ShutdownHandle>>,
+}
+
+/// Signals shutdown, as `disconnect` does, when the app releases its last copy
+/// of the SDK. It may be dropped on any thread, long after the app let go, so
+/// it only sends the signal and never waits for the tasks to stop.
+pub(crate) struct ShutdownHandle {
+    shutdown_sender: watch::Sender<()>,
+}
+
+impl ShutdownHandle {
+    pub(crate) fn new(shutdown_sender: watch::Sender<()>) -> Self {
+        Self { shutdown_sender }
+    }
+}
+
+impl Drop for ShutdownHandle {
+    fn drop(&mut self) {
+        // An error means no background task is listening, so there is nothing
+        // to stop.
+        let _ = self.shutdown_sender.send(());
+    }
+}
+
+impl BreezSdk {
+    /// A copy for a background task. It doesn't keep the SDK running once the
+    /// app has released it.
+    pub(crate) fn background_clone(&self) -> Self {
+        Self {
+            _shutdown_handle: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// The parser bound to the SDK's shared HTTP client and its DNS resolver.
@@ -156,9 +205,13 @@ pub(crate) struct BreezSdkParams {
     pub stable_balance: Option<Arc<StableBalance>>,
     pub sync_coordinator: SyncCoordinator,
     pub cross_chain_context: crate::cross_chain::CrossChainContext,
+    pub orchestra: Option<Arc<crate::cross_chain::OrchestraService>>,
     pub lightning_sender: Arc<LightningSender>,
 }
 
+/// Sets up the SDK's logging: a log file in `log_dir`, an `app_logger` that
+/// receives each entry, and `log_filter` in `RUST_LOG` syntax. Calling it again
+/// replaces all three.
 #[allow(clippy::needless_pass_by_value)]
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn init_logging(
@@ -266,9 +319,10 @@ pub fn default_config(network: Network) -> Config {
         api_key: None,
         network,
         sync_interval_secs: 60, // every 1 minute
-        max_deposit_claim_fee: Some(crate::MaxFee::Rate {
-            sat_per_vbyte: 1,
+        max_deposit_claim_fee: Some(crate::MaxFee {
+            onchain: crate::MaxOnchainFee::Rate { sat_per_vbyte: 1 },
             proportional_ppm: Some(1_000),
+            fixed_sats: None,
         }),
         lnurl_domain,
         prefer_spark_over_lightning: false,
@@ -348,6 +402,10 @@ pub fn default_server_config(network: Network) -> Config {
 /// Surfaced through [`default_config`] as `Config::spark_config` so callers can read the
 /// baked-in operator and SSP endpoints and selectively override individual fields (e.g. to
 /// point at a staging environment) before passing the [`Config`] to [`connect`].
+#[expect(
+    clippy::expect_used,
+    reason = "built-in operator ids are small indexes, so they fit in u32"
+)]
 fn default_spark_config(network: Network) -> crate::models::SparkConfig {
     use crate::models::{SparkSigningOperator, SparkSspConfig};
 
@@ -470,10 +528,24 @@ pub struct GetSparkStatusRequest {
 ///
 /// This function queries the Spark status API and returns the worst status
 /// across the Spark Operators and SSP services.
+///
+/// Returns an error when the status service cannot be reached or answers with
+/// an error. This means the status is unknown, not that Spark is down.
 #[cfg_attr(feature = "uniffi", uniffi::export(async_runtime = "tokio"))]
 pub async fn get_spark_status(
     request: GetSparkStatusRequest,
 ) -> Result<crate::SparkStatus, SdkError> {
+    let http_client = crate::ProxyConfig::http_client(request.proxy.as_ref(), None)?;
+
+    let response = http_client
+        .get(SPARK_STATUS_URL.to_string(), None)
+        .await
+        .map_err(|e| SdkError::NetworkError(e.to_string()))?;
+
+    parse_spark_status(&response)
+}
+
+fn parse_spark_status(response: &HttpResponse) -> Result<crate::SparkStatus, SdkError> {
     use chrono::DateTime;
 
     #[derive(serde::Deserialize)]
@@ -502,12 +574,22 @@ pub async fn get_spark_status(
         }
     }
 
-    let http_client = crate::ProxyConfig::http_client(request.proxy.as_ref(), None)?;
+    fn severity(status: crate::ServiceStatus) -> u8 {
+        match status {
+            crate::ServiceStatus::Operational => 0,
+            crate::ServiceStatus::Unknown => 1,
+            crate::ServiceStatus::Degraded => 2,
+            crate::ServiceStatus::Partial => 3,
+            crate::ServiceStatus::Major => 4,
+        }
+    }
 
-    let response = http_client
-        .get("https://spark.money/api/v1/status".to_string(), None)
-        .await
-        .map_err(|e| SdkError::NetworkError(e.to_string()))?;
+    if !response.is_success() {
+        return Err(SdkError::NetworkError(format!(
+            "Spark status request failed with HTTP status {}",
+            response.status
+        )));
+    }
 
     let api_response: StatusApiResponse = response
         .json()
@@ -518,7 +600,7 @@ pub async fn get_spark_status(
         .iter()
         .filter(|s| s.name == "Spark Operators" || s.name == "SSP")
         .map(|s| parse_service_status(&s.status))
-        .max()
+        .max_by_key(|status| severity(*status))
         .unwrap_or(crate::ServiceStatus::Unknown);
 
     let last_updated = DateTime::parse_from_rfc3339(&api_response.last_updated)
@@ -532,132 +614,4 @@ pub async fn get_spark_status(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_server_config_disables_background_tasks() {
-        for network in [Network::Mainnet, Network::Regtest, Network::Signet] {
-            let cfg = default_server_config(network);
-            assert!(!cfg.background_tasks_enabled);
-            assert!(cfg.real_time_sync_server_url.is_none());
-            assert!(!cfg.leaf_optimization_config.auto_enabled);
-            assert!(!cfg.token_optimization_config.auto_enabled);
-        }
-    }
-
-    #[test]
-    fn default_config_enables_background_tasks() {
-        assert!(default_config(Network::Mainnet).background_tasks_enabled);
-        assert!(default_config(Network::Regtest).background_tasks_enabled);
-        assert!(default_config(Network::Signet).background_tasks_enabled);
-    }
-
-    /// The shape a local environment writes, which a wallet loads as it is.
-    #[test]
-    fn parse_spark_config_reads_an_environments_file() {
-        let json = r#"{
-          "coordinator_identifier": "01",
-          "threshold": 2,
-          "signing_operators": [
-            {
-              "id": 0,
-              "identifier": "01",
-              "address": "http://127.0.0.1:8535",
-              "identity_public_key": "02aa"
-            }
-          ],
-          "ssp_config": {
-            "base_url": "http://127.0.0.1:59049",
-            "identity_public_key": "03bb",
-            "schema_endpoint": "graphql/spark/rc"
-          },
-          "expected_withdraw_bond_sats": 10000,
-          "expected_withdraw_relative_block_locktime": 1000
-        }"#;
-
-        let config = parse_spark_config(json.to_string()).unwrap();
-
-        assert_eq!(config.threshold, 2);
-        assert_eq!(config.signing_operators.len(), 1);
-        assert_eq!(config.signing_operators[0].address, "http://127.0.0.1:8535");
-        assert_eq!(config.ssp_config.base_url, "http://127.0.0.1:59049");
-        // Absent from the file, and not required of it.
-        assert!(config.signing_operators[0].ca_cert_pem.is_none());
-        assert!(config.max_token_transaction_inputs.is_none());
-    }
-
-    #[test]
-    fn parse_spark_config_rejects_what_is_not_one() {
-        assert!(parse_spark_config("{}".to_string()).is_err());
-    }
-
-    /// Whether an impl block's body declares a public method taking `self`.
-    fn has_public_method(body: &[&str]) -> bool {
-        let next_lines = body.iter().skip(1).map(Some).chain(std::iter::once(None));
-        body.iter().zip(next_lines).any(|(line, next)| {
-            let Some(signature) = line.strip_prefix("    pub ") else {
-                return false;
-            };
-            if !signature.starts_with("fn ") && !signature.starts_with("async fn ") {
-                return false;
-            }
-            // The receiver is on the signature's first line or right after it.
-            line.contains("self") || next.is_some_and(|next| next.contains("self"))
-        })
-    }
-
-    fn rust_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                rust_files(&path, files);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                files.push(path);
-            }
-        }
-    }
-
-    /// Public `BreezSdk` methods log in their instance's span only through
-    /// `#[macros::instance_span]` on their impl block, which is easy to forget
-    /// on a new one.
-    #[test]
-    fn impl_blocks_with_public_methods_have_an_instance_span() {
-        let mut files = Vec::new();
-        rust_files(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut files,
-        );
-        let mut missing = Vec::new();
-        for path in files {
-            let source = std::fs::read_to_string(&path).unwrap();
-            let lines: Vec<&str> = source.lines().collect();
-            for (i, line) in lines.iter().enumerate() {
-                if !line.starts_with("impl BreezSdk") {
-                    continue;
-                }
-                let body: Vec<&str> = lines[i..]
-                    .iter()
-                    .skip(1)
-                    .copied()
-                    .take_while(|l| *l != "}")
-                    .collect();
-                if !has_public_method(&body) {
-                    continue;
-                }
-                let has_attribute = lines[..i]
-                    .iter()
-                    .rev()
-                    .take_while(|l| l.starts_with("#[") || l.starts_with("///"))
-                    .any(|l| *l == "#[macros::instance_span]");
-                if !has_attribute {
-                    missing.push(format!("{}:{}", path.display(), i.saturating_add(1)));
-                }
-            }
-        }
-        assert!(
-            missing.is_empty(),
-            "impl blocks missing #[macros::instance_span]: {missing:?}"
-        );
-    }
-}
+mod tests;

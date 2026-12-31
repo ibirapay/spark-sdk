@@ -1,16 +1,19 @@
 use breez_sdk_common::input;
 
 use crate::{
-    ConversionEstimate, ConversionOptions, ConversionType, CrossChainFeeMode, CrossChainRoutePair,
-    FeePolicy, SendPaymentMethod,
+    ConversionEstimate, ConversionOptions, ConversionPurpose, ConversionType, CrossChainFeeMode,
+    CrossChainRoutePair, FeePolicy, SendPaymentMethod,
     cross_chain::{
-        SparkAsset, convert_destination_amount_to_sats, fetch_btc_usd_rate, inflate_target_amount,
-        rescale_decimals, resolve_target_overpay_bps,
+        SparkAsset, convert_destination_amount_to_sats_rounded_up,
+        convert_sats_to_destination_amount, fetch_btc_usd_rate, inflate_target_amount,
+        is_usd_stable_asset, rescale_decimals, resolve_target_overpay_bps,
     },
     error::SdkError,
     models::PrepareSendPaymentResponse,
+    persist::ObjectCacheRepository,
     sdk::BreezSdk,
     token_conversion::ConversionAmount,
+    utils::token::get_tokens_metadata_cached_or_query,
 };
 
 use super::super::validation::{
@@ -29,8 +32,8 @@ struct PrepareResponseOverrides {
     fee_amount: Option<u128>,
 }
 
-/// Source-token ticker + decimals from the wallet's balances. Ticker drives
-/// the USD-stable check; decimals drive the par-rescale.
+/// Source-token ticker + decimals from the wallet's balances. The ticker
+/// drives the USD-stable checks, the decimals the pricing and the par-rescale.
 struct SrcTokenMetadata {
     ticker: String,
     decimals: u32,
@@ -111,6 +114,7 @@ fn validate_route_supports_effective_source(
 async fn estimate_and_validate_conversion(
     sdk: &BreezSdk,
     opts: &ConversionOptions,
+    purpose: &ConversionPurpose,
     token_identifier: Option<&String>,
     amount: u128,
     fee_policy: FeePolicy,
@@ -118,6 +122,7 @@ async fn estimate_and_validate_conversion(
     let (estimated_sats, estimate) = conversion::estimate_sats_from_token_conversion(
         sdk,
         opts,
+        purpose,
         token_identifier,
         amount,
         fee_policy,
@@ -148,22 +153,43 @@ async fn ensure_token_balance_covers(
         return Ok(());
     };
 
+    ensure_token_balance(sdk, from_token_identifier, estimate.amount_in).await
+}
+
+/// Rejects a send paid in the stable token when its balance can't cover what
+/// the quote debits: the provider takes its fees on top of the priced amount.
+async fn ensure_quote_debit_covered(
+    sdk: &BreezSdk,
+    pays_stable_token: bool,
+    response: &PrepareSendPaymentResponse,
+) -> Result<(), SdkError> {
+    if pays_stable_token
+        && let (Some(token_id), SendPaymentMethod::CrossChainAddress { amount_in, .. }) =
+            (&response.token_identifier, &response.payment_method)
+    {
+        ensure_token_balance(sdk, token_id, *amount_in).await?;
+    }
+    Ok(())
+}
+
+/// Rejects a send whose `token_identifier` balance can't cover `need`.
+async fn ensure_token_balance(
+    sdk: &BreezSdk,
+    token_identifier: &str,
+    need: u128,
+) -> Result<(), SdkError> {
     let balances = sdk.spark_wallet.get_token_balances().await?;
-    let have = balances
-        .get(from_token_identifier)
-        .map_or(0u128, |b| b.balance);
-    if have < estimate.amount_in {
+    let have = balances.get(token_identifier).map_or(0u128, |b| b.balance);
+    if have < need {
         tracing::warn!(
-            token = %from_token_identifier,
+            token = %token_identifier,
             have,
-            need = estimate.amount_in,
-            "Cross-chain: insufficient token balance for conversion"
+            need,
+            "Cross-chain: insufficient token balance (need includes conversion and bridge fees)"
         );
-        return Err(SdkError::InvalidInput(format!(
-            "Insufficient {from_token_identifier} balance for cross-chain conversion: \
-             have {have}, need {} (includes conversion and bridge fees).",
-            estimate.amount_in
-        )));
+        return Err(SdkError::InsufficientFunds {
+            token_identifier: Some(token_identifier.to_string()),
+        });
     }
     Ok(())
 }
@@ -173,7 +199,7 @@ pub(crate) async fn prepare(
     sdk: &BreezSdk,
     address: &str,
     route: &CrossChainRoutePair,
-    amount: u128,
+    amount: Option<u128>,
     token_identifier: Option<String>,
     conversion_options: Option<ConversionOptions>,
     fee_policy: FeePolicy,
@@ -181,6 +207,10 @@ pub(crate) async fn prepare(
     target_overpay_bps: Option<u32>,
 ) -> Result<PrepareSendPaymentResponse, SdkError> {
     sdk.cross_chain_context.ensure_enabled()?;
+    let amount = match amount {
+        Some(amount) => amount,
+        None => requested_source_amount(sdk, route, token_identifier.as_ref(), fee_policy).await?,
+    };
     validate_request(amount, conversion_options.as_ref())?;
 
     let address_family = input::detect_address_family(address).ok_or_else(|| {
@@ -188,7 +218,8 @@ pub(crate) async fn prepare(
     })?;
     validate_address_family_against_route(address_family, route)?;
 
-    let known_contracts = known_token_contracts(sdk, address, address_family, route).await;
+    let known_contracts =
+        known_token_contracts(&sdk.cross_chain_context, address, address_family, route).await;
     validate_recipient_not_contract_address(address, address_family, &known_contracts)?;
 
     let provider_slippage_bps = resolve_slippage_bps(
@@ -207,7 +238,7 @@ pub(crate) async fn prepare(
     )?;
 
     // Source-selection decision tree → effective conversion options.
-    let effective_conversion_options = resolve_cross_chain_source(
+    let source = resolve_cross_chain_source(
         sdk,
         route,
         token_identifier.as_ref(),
@@ -215,6 +246,9 @@ pub(crate) async fn prepare(
         amount,
     )
     .await?;
+    let pays_stable_token = matches!(source, CrossChainSource::StableToken { .. });
+    let (token_identifier, amount, effective_conversion_options) =
+        source.apply(token_identifier, amount);
     validate_route_supports_effective_source(
         route,
         token_identifier.as_ref(),
@@ -223,7 +257,7 @@ pub(crate) async fn prepare(
 
     match (effective_conversion_options.as_ref(), fee_policy) {
         (None, _) => {
-            prepare_sats_denominated(
+            let response = prepare_sats_denominated(
                 sdk,
                 address,
                 route,
@@ -233,7 +267,9 @@ pub(crate) async fn prepare(
                 overpay_bps,
                 fee_policy,
             )
-            .await
+            .await?;
+            ensure_quote_debit_covered(sdk, pays_stable_token, &response).await?;
+            Ok(response)
         }
         // Conversion options are injected with sats denominated amount given.
         (Some(opts), _) if token_identifier.is_none() => {
@@ -383,9 +419,13 @@ async fn prepare_sats_denominated_with_conversion(
     let amm_target_sats = prepared
         .amount_in
         .saturating_add(u128::from(prepared.source_transfer_fee_sats));
+    let purpose = ConversionPurpose::OngoingPayment {
+        payment_request: address.to_string(),
+    };
     let conversion_estimate = conversion::estimate_conversion(
         sdk,
         Some(conversion_options),
+        &purpose,
         None,
         ConversionAmount::MinAmountOut(amm_target_sats),
     )
@@ -438,9 +478,13 @@ async fn prepare_token_denominated_fees_included(
     // Fetched up front: cheap wallet check before the provider quote.
     let src_meta = src_token_metadata(sdk, from_token_identifier).await?;
 
+    let purpose = ConversionPurpose::OngoingPayment {
+        payment_request: address.to_string(),
+    };
     let (sats, conversion_estimate) = estimate_and_validate_conversion(
         sdk,
         conversion_options,
+        &purpose,
         token_identifier,
         amount,
         FeePolicy::FeesIncluded,
@@ -460,11 +504,10 @@ async fn prepare_token_denominated_fees_included(
         )
         .await?;
 
-    // USD-stable pairs: surface the token-side debit. Non-stable: provider
-    // values flow through.
     let overrides = compute_conversion_overrides(
         conversion_estimate.as_ref(),
         &src_meta,
+        &route.asset,
         route.decimals.into(),
         prepared.estimated_out,
     )?;
@@ -483,15 +526,12 @@ async fn prepare_token_denominated_fees_included(
     ))
 }
 
-/// Conversion + `FeesExcluded` ("fees on top"): `amount` is the user's
-/// source-token budget (USDB base units). USD-stable parity is what lets
-/// the same magnitude double as the destination delivery target — the
-/// math below assumes that, and the non-USD gate enforces it.
+/// Conversion + `FeesExcluded` ("fees on top"): `amount` is in source-token
+/// base units, and the recipient gets its USD value in the destination asset.
 ///
-/// Pipeline: fiat-invert the (parity-equivalent) destination target to a
-/// sats target (no AMM spread), get the inflated invoice sats from the
-/// provider, then reverse-estimate the AMM to find the wallet token debit.
-/// Non-USD pairs downgrade to `FeesIncluded`.
+/// Pipeline: price the padded amount in sats at the fiat rate (no AMM
+/// spread), get the provider invoice that delivers those sats, then
+/// reverse-estimate the AMM to find the wallet token debit.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn prepare_token_denominated_fees_excluded(
     sdk: &BreezSdk,
@@ -525,24 +565,23 @@ async fn prepare_token_denominated_fees_excluded(
             "Cross-chain conversion path requires ToBitcoin options".to_string(),
         ));
     };
+    // `amount` is read in the converted token's units.
+    if token_identifier != Some(from_token_identifier) {
+        return Err(SdkError::InvalidInput(
+            "Request token identifier must match the conversion's source token".to_string(),
+        ));
+    }
     let src_meta = src_token_metadata(sdk, from_token_identifier).await?;
-
-    // Pad the user's target upward so provider slippage doesn't land delivery
-    // below the requested amount. Quoted against the inflated value; provider
-    // returns the recipient as `prepared.estimated_out` (which therefore sits
-    // slightly above the user's `amount`).
-    let target_amount = inflate_target_amount(amount, overpay_bps);
 
     // Read through the cross-chain-scoped cache so this fetch shares the TTL
     // window with the providers' own rate lookups.
     let btc_usd = fetch_btc_usd_rate(sdk.cross_chain_context.fiat_service().as_ref()).await?;
-    let sats_for_provider =
-        convert_destination_amount_to_sats(target_amount, btc_usd, route.decimals.into())?;
+    let sats_for_provider = fees_excluded_provider_sats(&src_meta, amount, overpay_bps, btc_usd)?;
     tracing::debug!(
         btc_usd,
-        target_amount,
+        src_decimals = src_meta.decimals,
         sats_for_provider,
-        "Cross-chain dispatcher: fiat-inverted to sats_for_provider"
+        "Cross-chain dispatcher: priced amount as sats_for_provider"
     );
 
     let service = sdk.cross_chain_context.get(route.provider)?;
@@ -570,9 +609,13 @@ async fn prepare_token_denominated_fees_excluded(
     let amm_target_sats = prepared
         .amount_in
         .saturating_add(u128::from(prepared.source_transfer_fee_sats));
+    let purpose = ConversionPurpose::OngoingPayment {
+        payment_request: address.to_string(),
+    };
     let conversion_estimate = conversion::estimate_conversion(
         sdk,
         Some(conversion_options),
+        &purpose,
         token_identifier,
         ConversionAmount::MinAmountOut(amm_target_sats),
     )
@@ -588,10 +631,10 @@ async fn prepare_token_denominated_fees_excluded(
 
     ensure_token_balance_covers(sdk, conversion_estimate.as_ref()).await?;
 
-    // Reuse `src_meta` from the stable-pair gate above (avoids a second wallet hit).
     let overrides = compute_conversion_overrides(
         conversion_estimate.as_ref(),
         &src_meta,
+        &route.asset,
         route.decimals.into(),
         prepared.estimated_out,
     )?;
@@ -613,6 +656,76 @@ async fn prepare_token_denominated_fees_excluded(
     ))
 }
 
+/// The prepare amount that delivers the route's `requested_amount`, in the
+/// base units of the asset paid with: at parity for a USD-stable token, and at
+/// the BTC/USD rate for sats, both rounded up.
+async fn requested_source_amount(
+    sdk: &BreezSdk,
+    route: &CrossChainRoutePair,
+    token_identifier: Option<&String>,
+    fee_policy: FeePolicy,
+) -> Result<u128, SdkError> {
+    let requested = requested_amount(route, fee_policy)?;
+    let Some(token_id) = token_identifier else {
+        let btc_usd = fetch_btc_usd_rate(sdk.cross_chain_context.fiat_service().as_ref()).await?;
+        return convert_destination_amount_to_sats_rounded_up(
+            requested,
+            btc_usd,
+            route.decimals.into(),
+        );
+    };
+    // Read from the token's metadata rather than the wallet's balances, which
+    // are empty until the first sync.
+    let src_meta = get_tokens_metadata_cached_or_query(
+        &sdk.spark_wallet,
+        &ObjectCacheRepository::new(sdk.storage.clone()),
+        &[token_id.as_str()],
+    )
+    .await?
+    .into_iter()
+    .next()
+    .ok_or_else(|| SdkError::InvalidInput(format!("Unknown source token {token_id}")))?;
+    if !is_usd_stable_asset(&src_meta.ticker) {
+        return Err(SdkError::InvalidInput(format!(
+            "The requested amount can't be paid in {}. Pay it in sats or a USD stable token.",
+            src_meta.ticker
+        )));
+    }
+    rescale_decimals_up(requested, route.decimals.into(), src_meta.decimals)
+}
+
+/// The route's `requested_amount`, which a send without an amount delivers
+/// with its fees on top.
+fn requested_amount(route: &CrossChainRoutePair, fee_policy: FeePolicy) -> Result<u128, SdkError> {
+    let requested = route.requested_amount.ok_or_else(|| {
+        SdkError::InvalidInput("Amount is required for cross-chain sends".to_string())
+    })?;
+    if fee_policy == FeePolicy::FeesIncluded {
+        return Err(SdkError::InvalidInput(
+            "FeesIncluded is not compatible with the amount the recipient requests. \
+             Set an amount to include the fees."
+                .to_string(),
+        ));
+    }
+    Ok(requested)
+}
+
+/// Rescales a USD-stable amount between precisions, rounding up so the
+/// result is never worth less than `amount`.
+fn rescale_decimals_up(
+    amount: u128,
+    src_decimals: u32,
+    dest_decimals: u32,
+) -> Result<u128, SdkError> {
+    let rescaled = rescale_decimals(amount, src_decimals, dest_decimals)?;
+    if rescale_decimals(rescaled, dest_decimals, src_decimals)? < amount {
+        return rescaled
+            .checked_add(1)
+            .ok_or_else(|| SdkError::Generic("Cross-chain: decimal rescale overflow".to_string()));
+    }
+    Ok(rescaled)
+}
+
 /// Errors if `token_id` isn't in the wallet's balances — the caller is
 /// proceeding under the assumption that the source token exists.
 async fn src_token_metadata(sdk: &BreezSdk, token_id: &str) -> Result<SrcTokenMetadata, SdkError> {
@@ -628,13 +741,36 @@ async fn src_token_metadata(sdk: &BreezSdk, token_id: &str) -> Result<SrcTokenMe
     })
 }
 
-/// Surfaces the token-side debit on the response. Routes are filtered to
-/// USD-pegged destinations at `get_cross_chain_routes`, so the par-rescale
-/// always holds. Missing estimate (no AMM step) defers to provider values.
-/// `fee_amount = asset_amount_in - provider_estimated_out`.
+/// Sats the provider leg carries so the recipient gets the USD value of
+/// `amount` (source-token base units), padded by `overpay_bps` against
+/// provider slippage. Errors unless the source token is USD-stable, so one
+/// unit is worth $1.
+fn fees_excluded_provider_sats(
+    src_meta: &SrcTokenMetadata,
+    amount: u128,
+    overpay_bps: u32,
+    btc_usd: f64,
+) -> Result<u128, SdkError> {
+    if !is_usd_stable_asset(&src_meta.ticker) {
+        return Err(SdkError::InvalidInput(
+            "Cross-chain sends with fees excluded need a USD-stable source token. \
+             Send with fees included instead."
+                .to_string(),
+        ));
+    }
+    let target = inflate_target_amount(amount, overpay_bps);
+    convert_destination_amount_to_sats_rounded_up(target, btc_usd, src_meta.decimals)
+}
+
+/// Surfaces the token debit as `amount_in`. When source and destination are
+/// both USD-stable, also restates it at par in destination units as
+/// `asset_amount_in`, with `fee_amount = asset_amount_in - provider_estimated_out`.
+/// Other pairs have no par, so those two stay the provider's. Missing estimate
+/// (no AMM step) defers to provider values.
 fn compute_conversion_overrides(
     estimate: Option<&ConversionEstimate>,
     src_meta: &SrcTokenMetadata,
+    dest_asset: &str,
     dest_decimals: u32,
     provider_estimated_out: u128,
 ) -> Result<PrepareResponseOverrides, SdkError> {
@@ -642,6 +778,18 @@ fn compute_conversion_overrides(
         tracing::debug!("Cross-chain dispatcher: no AMM estimate; deferring to provider amounts");
         return Ok(PrepareResponseOverrides::default());
     };
+    if !(is_usd_stable_asset(&src_meta.ticker) && is_usd_stable_asset(dest_asset)) {
+        tracing::debug!(
+            src_ticker = %src_meta.ticker,
+            dest_asset,
+            user_token_amount_in = estimate.amount_in,
+            "Cross-chain dispatcher: pair not USD-stable, keeping provider asset amounts"
+        );
+        return Ok(PrepareResponseOverrides {
+            amount_in: Some(estimate.amount_in),
+            ..PrepareResponseOverrides::default()
+        });
+    }
     let asset_amount_in = rescale_decimals(estimate.amount_in, src_meta.decimals, dest_decimals)?;
     let fee_amount = asset_amount_in.saturating_sub(provider_estimated_out);
     tracing::debug!(
@@ -701,16 +849,17 @@ fn build_response(
 /// accepts the user's `token_identifier`; then auto-inject `ToBitcoin` if the
 /// token is the stable-balance active token and the route accepts sats; then
 /// defer to the stable-balance sats-side auto-inject when no
-/// `token_identifier` was supplied — the inner
+/// `token_identifier` was supplied. The inner
 /// `stable_balance.get_conversion_options` checks `balance_sats >= amount` to
-/// decide whether a top-up conversion is needed.
+/// decide whether a top-up is needed, and a route that takes the stable token
+/// is paid in it directly instead.
 async fn resolve_cross_chain_source(
     sdk: &BreezSdk,
     route: &CrossChainRoutePair,
     token_identifier: Option<&String>,
     conversion_options: Option<&ConversionOptions>,
     amount: u128,
-) -> Result<Option<ConversionOptions>, SdkError> {
+) -> Result<CrossChainSource, SdkError> {
     let active_stable_token = match &sdk.stable_balance {
         Some(sb) => sb.get_active_token_identifier().await,
         None => None,
@@ -727,18 +876,98 @@ async fn resolve_cross_chain_source(
         active_stable_token.as_ref(),
         stable_max_slippage_bps,
     ) {
-        CrossChainSourceDecision::UseAsIs(opts) => Ok(opts),
+        CrossChainSourceDecision::UseAsIs(opts) => Ok(CrossChainSource::AsRequested(opts)),
         CrossChainSourceDecision::DeferToStableBalance => {
-            if let Some(stable_balance) = &sdk.stable_balance {
-                stable_balance
-                    .get_conversion_options(None, None, amount)
-                    .await
-                    .map_err(Into::into)
-            } else {
-                Ok(None)
+            let Some(stable_balance) = &sdk.stable_balance else {
+                return Ok(CrossChainSource::AsRequested(None));
+            };
+            let top_up = stable_balance
+                .get_conversion_options(None, None, amount)
+                .await?;
+            // Converting the stable token to sats would pay the provider
+            // twice, so a route that takes the token is paid in it directly.
+            if let Some(token_id) = direct_stable_token(route, top_up.as_ref())
+                && let Some(token_amount) = stable_token_amount(sdk, &token_id, amount).await
+            {
+                tracing::info!(
+                    "Cross-chain: paying {amount} sats worth in {token_id} directly instead of converting it"
+                );
+                return Ok(CrossChainSource::StableToken {
+                    token_identifier: token_id,
+                    amount: token_amount,
+                });
             }
+            Ok(CrossChainSource::AsRequested(top_up))
         }
     }
+}
+
+/// Where a cross-chain send's source funds come from.
+#[derive(Debug, PartialEq)]
+enum CrossChainSource {
+    /// The request's own source, converted first when options are set.
+    AsRequested(Option<ConversionOptions>),
+    /// The stable-balance token, spent directly in place of a sats top-up.
+    StableToken {
+        token_identifier: String,
+        amount: u128,
+    },
+}
+
+impl CrossChainSource {
+    /// The send's token, amount and conversion options with this source in
+    /// place of the request's.
+    fn apply(
+        self,
+        token_identifier: Option<String>,
+        amount: u128,
+    ) -> (Option<String>, u128, Option<ConversionOptions>) {
+        match self {
+            Self::AsRequested(options) => (token_identifier, amount, options),
+            Self::StableToken {
+                token_identifier,
+                amount,
+            } => (Some(token_identifier), amount, None),
+        }
+    }
+}
+
+/// The stable token a stable-balance top-up would convert from, when the
+/// route accepts that token as its source.
+fn direct_stable_token(
+    route: &CrossChainRoutePair,
+    top_up: Option<&ConversionOptions>,
+) -> Option<String> {
+    let ConversionType::ToBitcoin {
+        from_token_identifier,
+    } = &top_up?.conversion_type
+    else {
+        return None;
+    };
+    let accepted = route.accepted_assets.iter().any(|accepted| {
+        matches!(
+            &accepted.asset,
+            SparkAsset::Token { token_identifier } if token_identifier == from_token_identifier
+        )
+    });
+    accepted.then(|| from_token_identifier.clone())
+}
+
+/// `sats` priced in the stable token at the BTC/USD rate, when the token is
+/// USD-pegged and its balance covers it. `None` keeps the sats top-up.
+async fn stable_token_amount(sdk: &BreezSdk, token_id: &str, sats: u128) -> Option<u128> {
+    let balances = sdk.spark_wallet.get_token_balances().await.ok()?;
+    let balance = balances.get(token_id)?;
+    if !is_usd_stable_asset(&balance.token_metadata.ticker) {
+        return None;
+    }
+    let btc_usd = fetch_btc_usd_rate(sdk.cross_chain_context.fiat_service().as_ref())
+        .await
+        .inspect_err(|e| tracing::warn!("Cross-chain: keeping the sats top-up: {e}"))
+        .ok()?;
+    let amount =
+        convert_sats_to_destination_amount(sats, btc_usd, balance.token_metadata.decimals).ok()?;
+    (amount > 0 && amount <= balance.balance).then_some(amount)
 }
 
 #[derive(Debug, PartialEq)]
@@ -819,549 +1048,4 @@ fn decide_cross_chain_source(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{CrossChainProvider, cross_chain::DeliveryMethod, error::SdkError};
-    use macros::test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    // ---- validate_request ----
-
-    #[test_all]
-    fn validate_request_rejects_zero_amount() {
-        let err = validate_request(0, None).unwrap_err();
-        assert!(matches!(err, SdkError::InvalidInput(_)));
-    }
-
-    #[test_all]
-    fn validate_request_rejects_from_bitcoin_conversion() {
-        let opts = ConversionOptions {
-            conversion_type: ConversionType::FromBitcoin,
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        };
-        let err = validate_request(1000, Some(&opts)).unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(msg.contains("FromBitcoin"));
-    }
-
-    #[test_all]
-    fn validate_request_allows_to_bitcoin_conversion() {
-        let opts = ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "USDB".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        };
-        assert!(validate_request(1000, Some(&opts)).is_ok());
-    }
-
-    #[test_all]
-    fn validate_request_allows_no_conversion() {
-        assert!(validate_request(1000, None).is_ok());
-    }
-
-    // ---- decide_cross_chain_source ----
-
-    fn route_with_sources(sources: Vec<SparkAsset>) -> CrossChainRoutePair {
-        CrossChainRoutePair {
-            provider: CrossChainProvider::Orchestra,
-            chain: "base".to_string(),
-            chain_id: Some("8453".to_string()),
-            asset: "USDC".to_string(),
-            contract_address: None,
-            decimals: 6,
-            exact_out_eligible: false,
-            accepted_assets: sources
-                .into_iter()
-                .map(|asset| crate::cross_chain::CrossChainAcceptedAsset {
-                    asset,
-                    limits: None,
-                })
-                .collect(),
-            delivery_methods: vec![DeliveryMethod::Spark],
-        }
-    }
-
-    #[test_all]
-    fn source_resolution_explicit_options_win() {
-        let opts = ConversionOptions {
-            conversion_type: ConversionType::FromBitcoin,
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        };
-        let route = route_with_sources(vec![SparkAsset::Bitcoin]);
-        let result = decide_cross_chain_source(&route, None, Some(&opts), None, None);
-        assert!(matches!(result, CrossChainSourceDecision::UseAsIs(Some(_))));
-    }
-
-    #[test_all]
-    fn source_resolution_token_directly_supported() {
-        let token = "USDB".to_string();
-        let route = route_with_sources(vec![SparkAsset::Token {
-            token_identifier: "USDB".to_string(),
-        }]);
-        let result = decide_cross_chain_source(&route, Some(&token), None, None, None);
-        assert_eq!(result, CrossChainSourceDecision::UseAsIs(None));
-    }
-
-    #[test_all]
-    fn source_resolution_auto_inject_to_bitcoin_for_active_stable_token() {
-        let token = "USDB".to_string();
-        let route = route_with_sources(vec![SparkAsset::Bitcoin]);
-        let result = decide_cross_chain_source(&route, Some(&token), None, Some(&token), Some(150));
-        match result {
-            CrossChainSourceDecision::UseAsIs(Some(opts)) => {
-                assert!(matches!(
-                    opts.conversion_type,
-                    ConversionType::ToBitcoin { ref from_token_identifier } if from_token_identifier == "USDB"
-                ));
-                assert_eq!(opts.max_slippage_bps, Some(150));
-            }
-            other => panic!("expected ToBitcoin auto-inject, got {other:?}"),
-        }
-    }
-
-    #[test_all]
-    fn source_resolution_token_not_supported_no_stable() {
-        let token = "USDC".to_string();
-        let route = route_with_sources(vec![SparkAsset::Bitcoin]);
-        // Active stable is a different token → don't auto-inject.
-        let other = "USDB".to_string();
-        let result = decide_cross_chain_source(&route, Some(&token), None, Some(&other), None);
-        assert_eq!(result, CrossChainSourceDecision::UseAsIs(None));
-    }
-
-    #[test_all]
-    fn source_resolution_no_token_route_accepts_bitcoin_defers_to_stable() {
-        let route = route_with_sources(vec![SparkAsset::Bitcoin]);
-        let result = decide_cross_chain_source(&route, None, None, None, None);
-        assert_eq!(result, CrossChainSourceDecision::DeferToStableBalance);
-    }
-
-    #[test_all]
-    fn source_resolution_no_token_route_token_only() {
-        let route = route_with_sources(vec![SparkAsset::Token {
-            token_identifier: "USDB".to_string(),
-        }]);
-        let result = decide_cross_chain_source(&route, None, None, None, None);
-        assert_eq!(result, CrossChainSourceDecision::UseAsIs(None));
-    }
-
-    #[test_all]
-    fn source_resolution_explicit_options_override_token_and_stable() {
-        // Even when token is supported AND it's the active stable token, an
-        // explicit conversion_options from the caller wins.
-        let token = "USDB".to_string();
-        let explicit = ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "USDC".to_string(),
-            },
-            max_slippage_bps: Some(75),
-            completion_timeout_secs: None,
-        };
-        let route = route_with_sources(vec![
-            SparkAsset::Token {
-                token_identifier: "USDB".to_string(),
-            },
-            SparkAsset::Bitcoin,
-        ]);
-        let result =
-            decide_cross_chain_source(&route, Some(&token), Some(&explicit), Some(&token), None);
-        match result {
-            CrossChainSourceDecision::UseAsIs(Some(opts)) => {
-                // Got the caller's options verbatim, not the auto-injected
-                // ToBitcoin-from-USDB.
-                assert!(matches!(
-                    opts.conversion_type,
-                    ConversionType::ToBitcoin { ref from_token_identifier } if from_token_identifier == "USDC"
-                ));
-                assert_eq!(opts.max_slippage_bps, Some(75));
-            }
-            other => panic!("explicit options should win; got {other:?}"),
-        }
-    }
-
-    #[test_all]
-    fn source_resolution_token_directly_supported_wins_over_stable_auto_inject() {
-        // When the token is in the route's accepted_assets AND it's the
-        // active stable token, prefer the direct token path over auto-injecting
-        // ToBitcoin.
-        let token = "USDB".to_string();
-        let route = route_with_sources(vec![
-            SparkAsset::Token {
-                token_identifier: "USDB".to_string(),
-            },
-            SparkAsset::Bitcoin,
-        ]);
-        let result = decide_cross_chain_source(&route, Some(&token), None, Some(&token), Some(150));
-        assert_eq!(
-            result,
-            CrossChainSourceDecision::UseAsIs(None),
-            "direct token send should be preferred when supported"
-        );
-    }
-
-    #[test_all]
-    fn source_resolution_stable_token_but_route_token_only() {
-        // Token is the active stable, but route only accepts tokens (a
-        // different one). Can't auto-inject ToBitcoin because the route
-        // doesn't accept sats. Falls through to UseAsIs(None) and the
-        // post-validation will surface the route-mismatch error.
-        let token = "USDB".to_string();
-        let route = route_with_sources(vec![SparkAsset::Token {
-            token_identifier: "USDC".to_string(),
-        }]);
-        let result = decide_cross_chain_source(&route, Some(&token), None, Some(&token), Some(150));
-        assert_eq!(result, CrossChainSourceDecision::UseAsIs(None));
-    }
-
-    // ---- validate_route_supports_effective_source ----
-
-    #[test_all]
-    fn validate_effective_source_no_token_no_conversion_route_accepts_bitcoin() {
-        let route = route_with_sources(vec![SparkAsset::Bitcoin]);
-        assert!(validate_route_supports_effective_source(&route, None, None).is_ok());
-    }
-
-    #[test_all]
-    fn validate_effective_source_no_token_no_conversion_route_token_only_errors() {
-        let route = route_with_sources(vec![SparkAsset::Token {
-            token_identifier: "USDB".to_string(),
-        }]);
-        let err = validate_route_supports_effective_source(&route, None, None).unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(
-            msg.contains("sats") && msg.contains("USDB"),
-            "error should mention 'sats' and list supported token (got: {msg})"
-        );
-    }
-
-    #[test_all]
-    fn validate_effective_source_token_supported_directly() {
-        let token = "USDB".to_string();
-        let route = route_with_sources(vec![SparkAsset::Token {
-            token_identifier: "USDB".to_string(),
-        }]);
-        assert!(validate_route_supports_effective_source(&route, Some(&token), None).is_ok());
-    }
-
-    #[test_all]
-    fn validate_effective_source_token_unsupported_errors() {
-        let token = "USDC".to_string();
-        let route = route_with_sources(vec![
-            SparkAsset::Token {
-                token_identifier: "USDB".to_string(),
-            },
-            SparkAsset::Bitcoin,
-        ]);
-        let err = validate_route_supports_effective_source(&route, Some(&token), None).unwrap_err();
-        let SdkError::InvalidInput(msg) = err else {
-            panic!("expected InvalidInput, got {err:?}");
-        };
-        assert!(
-            msg.contains("USDC") && msg.contains("USDB") && msg.contains("sats"),
-            "error should mention unsupported token + supported list (got: {msg})"
-        );
-    }
-
-    #[test_all]
-    fn validate_effective_source_conversion_present_route_must_accept_sats() {
-        // With conversion active, the effective source is sats regardless
-        // of the user's token_identifier — so the route must accept sats.
-        let token = "USDB".to_string();
-        let opts = ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "USDB".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        };
-        let route = route_with_sources(vec![SparkAsset::Bitcoin]);
-        assert!(
-            validate_route_supports_effective_source(&route, Some(&token), Some(&opts)).is_ok(),
-            "conversion → sats should pass when route accepts sats"
-        );
-    }
-
-    #[test_all]
-    fn validate_effective_source_conversion_present_but_route_token_only_errors() {
-        // Conversion makes effective source sats, but route only accepts tokens —
-        // the user can't get there even with a conversion.
-        let token = "USDB".to_string();
-        let opts = ConversionOptions {
-            conversion_type: ConversionType::ToBitcoin {
-                from_token_identifier: "USDB".to_string(),
-            },
-            max_slippage_bps: None,
-            completion_timeout_secs: None,
-        };
-        let route = route_with_sources(vec![SparkAsset::Token {
-            token_identifier: "USDC".to_string(),
-        }]);
-        let err = validate_route_supports_effective_source(&route, Some(&token), Some(&opts))
-            .unwrap_err();
-        assert!(matches!(err, SdkError::InvalidInput(_)));
-    }
-
-    // ---- compute_conversion_overrides ----
-
-    fn estimate_with_amount_in(amount_in: u128, amount_out: u128) -> ConversionEstimate {
-        ConversionEstimate {
-            options: ConversionOptions {
-                conversion_type: ConversionType::ToBitcoin {
-                    from_token_identifier: "tok".to_string(),
-                },
-                max_slippage_bps: None,
-                completion_timeout_secs: None,
-            },
-            amount_in,
-            amount_out,
-            fee: 0,
-            amount_adjustment: None,
-        }
-    }
-
-    #[test_all]
-    fn compute_overrides_returns_default_when_estimate_is_none() {
-        let src_meta = SrcTokenMetadata {
-            ticker: "USDB".to_string(),
-            decimals: 6,
-        };
-        let overrides =
-            compute_conversion_overrides(None, &src_meta, 6, 1_000_000).expect("pure helper");
-        assert!(overrides.amount_in.is_none());
-        assert!(overrides.asset_amount_in.is_none());
-        assert!(overrides.fee_amount.is_none());
-    }
-
-    #[test_all]
-    fn compute_overrides_stable_pair_populates_all_three_fields() {
-        let est = estimate_with_amount_in(1_020_434, 1_002_502);
-        let src_meta = SrcTokenMetadata {
-            ticker: "USDB".to_string(),
-            decimals: 6,
-        };
-        let overrides = compute_conversion_overrides(Some(&est), &src_meta, 6, 1_000_000).unwrap();
-        assert_eq!(overrides.amount_in, Some(1_020_434));
-        // src/dest both 6 decimals → rescale is identity.
-        assert_eq!(overrides.asset_amount_in, Some(1_020_434));
-        // fee = asset_amount_in - provider_estimated_out
-        assert_eq!(overrides.fee_amount, Some(20_434));
-    }
-
-    #[test_all]
-    fn compute_overrides_rescales_decimals_when_source_dest_differ() {
-        // Hypothetical USDB at 8 decimals → USDC at 6 decimals.
-        let est = estimate_with_amount_in(102_043_400, 0);
-        let src_meta = SrcTokenMetadata {
-            ticker: "USDB".to_string(),
-            decimals: 8,
-        };
-        let overrides = compute_conversion_overrides(Some(&est), &src_meta, 6, 1_000_000).unwrap();
-        // 102_043_400 / 10^2 = 1_020_434
-        assert_eq!(overrides.asset_amount_in, Some(1_020_434));
-        assert_eq!(overrides.fee_amount, Some(20_434));
-    }
-
-    #[test_all]
-    fn compute_overrides_saturating_sub_clamps_when_delivery_over_input() {
-        // Edge: AMM happens to over-deliver vs provider's estimated_out.
-        let est = estimate_with_amount_in(1_000_000, 0);
-        let src_meta = SrcTokenMetadata {
-            ticker: "USDB".to_string(),
-            decimals: 6,
-        };
-        let overrides = compute_conversion_overrides(Some(&est), &src_meta, 6, 2_000_000).unwrap();
-        assert_eq!(
-            overrides.fee_amount,
-            Some(0),
-            "saturating_sub must clamp at 0 instead of underflowing"
-        );
-    }
-
-    // ---- build_response: ToBitcoin convention ----
-
-    fn mk_prepared(
-        amount_in: u128,
-        source_transfer_fee_sats: u64,
-    ) -> crate::cross_chain::CrossChainSendPrepared {
-        crate::cross_chain::CrossChainSendPrepared {
-            amount_in,
-            asset_amount_in: amount_in,
-            estimated_out: amount_in.saturating_sub(30),
-            fee_amount: 30,
-            service_fee_amount: 20,
-            service_fee_asset: None,
-            service_fee_asset_decimals: None,
-            source_transfer_fee_sats,
-            fee_mode: CrossChainFeeMode::FeesExcluded,
-            expires_at: "2099-01-01T00:00:00Z".to_string(),
-            pair: CrossChainRoutePair {
-                provider: crate::cross_chain::CrossChainProvider::Orchestra,
-                chain: "base".to_string(),
-                chain_id: Some("8453".to_string()),
-                asset: "USDC".to_string(),
-                contract_address: None,
-                decimals: 6,
-                exact_out_eligible: false,
-                accepted_assets: vec![],
-                delivery_methods: vec![],
-            },
-            recipient_address: "0xabc".to_string(),
-            token_identifier: None,
-            provider_context: crate::cross_chain::CrossChainProviderContext::Orchestra {
-                quote_id: "q1".to_string(),
-                deposit_address: "sp1...".to_string(),
-                deposit_amount: amount_in,
-            },
-        }
-    }
-
-    #[test_all]
-    fn response_token_identifier_clears_on_to_bitcoin_for_cross_chain() {
-        // ToBitcoin: cleared (outbound leg is sats). No conversion: passthrough.
-        let est = estimate_with_amount_in(1_015_000, 1_050);
-        let cleared = conversion::response_token_identifier(Some(&est), Some("USDB".to_string()));
-        assert!(cleared.is_none());
-
-        let preserved = conversion::response_token_identifier(None, Some("USDB".to_string()));
-        assert_eq!(preserved, Some("USDB".to_string()));
-    }
-
-    /// Helper for `build_response` assertions: extracts the relevant fields
-    /// off the `CrossChainAddress` variant. Panics if the variant doesn't
-    /// match.
-    fn extract_cross_chain(method: &SendPaymentMethod) -> (u128, u128, u128, u64) {
-        let SendPaymentMethod::CrossChainAddress {
-            amount_in,
-            asset_amount_in,
-            fee_amount,
-            source_transfer_fee_sats,
-            ..
-        } = method
-        else {
-            panic!("expected CrossChainAddress");
-        };
-        (
-            *amount_in,
-            *asset_amount_in,
-            *fee_amount,
-            *source_transfer_fee_sats,
-        )
-    }
-
-    #[test_all]
-    fn build_response_feesexcluded_orchestra_shape_applies_token_debit_override() {
-        // Orchestra shape: source_transfer_fee_sats = 0.
-        let prepared = mk_prepared(1_050, 0);
-        let est = estimate_with_amount_in(1_020_000, 1_050);
-        let src_meta = SrcTokenMetadata {
-            ticker: "USDB".to_string(),
-            decimals: 6,
-        };
-        let overrides =
-            compute_conversion_overrides(Some(&est), &src_meta, 6, prepared.estimated_out)
-                .expect("pure helper");
-        let response_token_identifier =
-            conversion::response_token_identifier(Some(&est), Some("USDB".to_string()));
-        let resp = build_response(
-            prepared,
-            1_050,
-            response_token_identifier,
-            Some(est),
-            FeePolicy::FeesExcluded,
-            &overrides,
-        );
-        assert_eq!(resp.amount, 1_050, "response.amount = provider invoice");
-        assert!(resp.token_identifier.is_none(), "ToBitcoin clears it");
-        let (amount_in, asset_amount_in, fee_amount, sttf) =
-            extract_cross_chain(&resp.payment_method);
-        assert_eq!(amount_in, 1_020_000, "amount_in = USDB debit");
-        assert_eq!(
-            asset_amount_in, 1_020_000,
-            "USDB in USDC base units (parity)"
-        );
-        // fee = USDB_in_USDC_units - provider_estimated_out = 1_020_000 - (1_050 - 30)
-        assert_eq!(fee_amount, 1_020_000 - 1_020);
-        assert_eq!(sttf, 0);
-    }
-
-    #[test_all]
-    fn build_response_feesexcluded_boltz_shape_applies_token_debit_override_and_carries_ln_fee() {
-        // Boltz shape: non-zero source_transfer_fee_sats for LN routing.
-        let prepared = mk_prepared(1_050, 25);
-        let est = estimate_with_amount_in(1_020_000, 1_075);
-        let src_meta = SrcTokenMetadata {
-            ticker: "USDB".to_string(),
-            decimals: 6,
-        };
-        let overrides =
-            compute_conversion_overrides(Some(&est), &src_meta, 6, prepared.estimated_out)
-                .expect("pure helper");
-        let response_token_identifier =
-            conversion::response_token_identifier(Some(&est), Some("USDB".to_string()));
-        let resp = build_response(
-            prepared,
-            1_050,
-            response_token_identifier,
-            Some(est),
-            FeePolicy::FeesExcluded,
-            &overrides,
-        );
-        assert_eq!(resp.amount, 1_050, "response.amount = invoice only");
-        assert!(resp.token_identifier.is_none());
-        let (amount_in, asset_amount_in, fee_amount, sttf) =
-            extract_cross_chain(&resp.payment_method);
-        assert_eq!(amount_in, 1_020_000, "amount_in = USDB debit (override)");
-        assert_eq!(asset_amount_in, 1_020_000);
-        assert_eq!(fee_amount, 1_020_000 - 1_020);
-        assert_eq!(
-            sttf, 25,
-            "LN routing fee carried separately for send-side MinAmountOut expansion"
-        );
-    }
-
-    #[test_all]
-    fn build_response_feesincluded_conversion_applies_token_debit_override_symmetrically() {
-        // FeesIncluded conversion: response.amount is the user's gross sats
-        // budget; payment_method still carries the USDB debit override.
-        let prepared = mk_prepared(1_050, 25);
-        let est = estimate_with_amount_in(1_020_000, 1_075);
-        let src_meta = SrcTokenMetadata {
-            ticker: "USDB".to_string(),
-            decimals: 6,
-        };
-        let overrides =
-            compute_conversion_overrides(Some(&est), &src_meta, 6, prepared.estimated_out)
-                .expect("pure helper");
-        let response_token_identifier =
-            conversion::response_token_identifier(Some(&est), Some("USDB".to_string()));
-        let resp = build_response(
-            prepared,
-            1_075,
-            response_token_identifier,
-            Some(est),
-            FeePolicy::FeesIncluded,
-            &overrides,
-        );
-        assert_eq!(
-            resp.amount, 1_075,
-            "FeesIncluded response.amount = user's gross sats budget"
-        );
-        assert!(resp.token_identifier.is_none());
-        let (amount_in, asset_amount_in, fee_amount, sttf) =
-            extract_cross_chain(&resp.payment_method);
-        assert_eq!(amount_in, 1_020_000, "amount_in = USDB debit (override)");
-        assert_eq!(asset_amount_in, 1_020_000);
-        assert_eq!(fee_amount, 1_020_000 - 1_020);
-        assert_eq!(sttf, 25);
-    }
-}
+mod tests;

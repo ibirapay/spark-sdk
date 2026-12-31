@@ -26,6 +26,12 @@ extern "C" {
 
     #[wasm_bindgen(js_name = "createOldV10Database", catch)]
     async fn create_old_v10_database(db_name: &str) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_name = "createOldWithdrawalDatabase", catch)]
+    async fn create_old_withdrawal_database(
+        db_name: &str,
+        version: u32,
+    ) -> Result<JsValue, JsValue>;
 }
 
 // Helper to create a WasmStorage instance for testing using node-storage
@@ -40,7 +46,10 @@ async fn create_test_storage(db_name: &str) -> WasmStorage {
 async fn test_storage() {
     let storage = create_test_storage("sqlite_storage").await;
 
-    breez_sdk_spark::storage_tests::test_storage(Box::new(storage)).await;
+    Box::pin(breez_sdk_spark::storage_tests::test_storage(Box::new(
+        storage,
+    )))
+    .await;
 }
 
 #[wasm_bindgen_test]
@@ -128,6 +137,21 @@ async fn test_sort_order() {
 }
 
 #[wasm_bindgen_test]
+async fn test_paged_payments_with_tied_timestamps() {
+    let storage = create_test_storage("paged_payments_with_tied_timestamps").await;
+
+    breez_sdk_spark::storage_tests::test_paged_payments_with_tied_timestamps(Box::new(storage))
+        .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_filtered_payments_offset() {
+    let storage = create_test_storage("filtered_payments_offset").await;
+
+    breez_sdk_spark::storage_tests::test_filtered_payments_offset(Box::new(storage)).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_payment_metadata() {
     let storage = create_test_storage("test_payment_metadata").await;
 
@@ -147,6 +171,13 @@ async fn test_payment_details_update_persistence() {
 
     breez_sdk_spark::storage_tests::test_payment_details_update_persistence(Box::new(storage))
         .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_withdraw_details() {
+    let storage = create_test_storage("withdraw_details").await;
+
+    breez_sdk_spark::storage_tests::test_withdraw_details(Box::new(storage)).await;
 }
 
 #[wasm_bindgen_test]
@@ -203,6 +234,13 @@ async fn test_contacts_crud() {
 }
 
 #[wasm_bindgen_test]
+async fn test_paged_contacts_with_tied_names() {
+    let storage = create_test_storage("paged_contacts_with_tied_names").await;
+
+    breez_sdk_spark::storage_tests::test_paged_contacts_with_tied_names(Box::new(storage)).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_cross_chain_swaps_crud() {
     let storage = create_test_storage("cross_chain_swaps_crud").await;
 
@@ -226,6 +264,31 @@ async fn test_insert_boltz_conversion_info() {
 async fn test_update_boltz_status_to_completed() {
     let storage = create_test_storage("update_boltz_status_to_completed").await;
     breez_sdk_spark::storage_tests::test_update_boltz_status_to_completed(Box::new(storage)).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_migration_clears_legacy_withdrawal_details() {
+    // Version 2 upgrades in one go, through the step that rewrites every
+    // payment's amounts.
+    for (db_name, version) in [("legacy_withdrawal_v23", 23), ("legacy_withdrawal_v2", 2)] {
+        create_old_withdrawal_database(db_name, version)
+            .await
+            .expect("Failed to create the old database");
+        let storage = create_test_storage(db_name).await;
+
+        let payment =
+            breez_sdk_spark::Storage::get_payment_by_id(&storage, "withdraw-legacy".to_string())
+                .await
+                .expect("Failed to get the legacy withdrawal");
+
+        assert_eq!(payment.method, breez_sdk_spark::PaymentMethod::Withdraw);
+        assert_eq!(payment.amount, 10_000, "version {version}");
+        assert!(
+            payment.details.is_none(),
+            "version {version}: {:?}",
+            payment.details
+        );
+    }
 }
 
 #[wasm_bindgen_test]
@@ -283,6 +346,7 @@ async fn test_migration_from_v2_to_v3() {
         status_filter: None,
         asset_filter: None,
         payment_details_filter: None,
+        conversion_status_filter: None,
         from_timestamp: None,
         to_timestamp: None,
         offset: None,
@@ -388,7 +452,7 @@ async fn test_migration_from_v8_to_v9() {
         timestamp: 1234567893,
         method: breez_sdk_spark::PaymentMethod::Token,
         details: Some(breez_sdk_spark::PaymentDetails::Token {
-            metadata: breez_sdk_spark::TokenMetadata {
+            metadata: breez_sdk_spark::PaymentTokenMetadata {
                 identifier: "another-token-id".to_string(),
                 issuer_public_key: "02".to_string() + &"b".repeat(64),
                 name: "Another Token".to_string(),
@@ -415,6 +479,7 @@ async fn test_migration_from_v8_to_v9() {
         status_filter: None,
         asset_filter: None,
         payment_details_filter: None,
+        conversion_status_filter: None,
         from_timestamp: None,
         to_timestamp: None,
         offset: None,
@@ -466,6 +531,7 @@ async fn test_migration_from_v8_to_v9() {
             tx_hash: None,
             tx_type: Some(breez_sdk_spark::TokenTransactionType::Transfer),
         }]),
+        conversion_status_filter: None,
         from_timestamp: None,
         to_timestamp: None,
         offset: None,

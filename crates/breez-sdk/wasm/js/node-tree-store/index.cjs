@@ -49,7 +49,7 @@ try {
     Database = require("better-sqlite3");
   } catch (fallbackError) {
     throw new Error(
-      `better-sqlite3 not found. Please install it in your project: npm install better-sqlite3@^9.2.2\n` +
+      `better-sqlite3 not found. Please install it in your project: npm install better-sqlite3@^12.2.0\n` +
         `Original error: ${error.message}\nFallback error: ${fallbackError.message}`
     );
   }
@@ -265,6 +265,25 @@ class NodeTreeStore {
       if (error instanceof TreeStoreError) throw error;
       throw new TreeStoreError(
         `Failed to get leaves missing exit chains: ${error.message}`,
+        error
+      );
+    }
+  }
+
+  /**
+   * Ids of the reservations made for a swap.
+   * @returns {Promise<Array<string>>}
+   */
+  async swapReservationIds() {
+    try {
+      const rows = this.db
+        .prepare("SELECT id FROM brz_tree_reservations WHERE purpose = 'Swap'")
+        .all();
+      return rows.map((r) => r.id);
+    } catch (error) {
+      if (error instanceof TreeStoreError) throw error;
+      throw new TreeStoreError(
+        `Failed to get swap reservation ids: ${error.message}`,
         error
       );
     }
@@ -921,10 +940,15 @@ class NodeTreeStore {
     }
   }
 
+  /**
+   * A leaf spent again keeps the later time: a refresh that started between
+   * the two spends still reports it.
+   */
   _insertSpent(ids) {
     if (!ids || ids.length === 0) return;
     const stmt = this.db.prepare(
-      "INSERT OR IGNORE INTO brz_tree_spent (id, spent_at) VALUES (?, ?)"
+      `INSERT INTO brz_tree_spent (id, spent_at) VALUES (?, ?)
+       ON CONFLICT(id) DO UPDATE SET spent_at = excluded.spent_at`
     );
     const now = Date.now();
     for (const id of ids) {
@@ -1055,7 +1079,8 @@ class NodeTreeStore {
       const amountLeaves = this._selectLeavesByExactAmount(leaves, targetAmounts.amountSats);
       if (amountLeaves === null) return null;
 
-      if (targetAmounts.feeSats != null && targetAmounts.feeSats > 0) {
+      // A zero fee fails selection, as in Rust: there is no exact match for 0.
+      if (targetAmounts.feeSats != null) {
         const amountIds = new Set(amountLeaves.map((l) => l.id));
         const remaining = leaves.filter((l) => !amountIds.has(l.id));
         const feeLeaves = this._selectLeavesByExactAmount(remaining, targetAmounts.feeSats);
@@ -1102,7 +1127,10 @@ class NodeTreeStore {
       const idx = remaining.findIndex((l) => l.value === denomination);
       if (idx === -1) return null; // Can't match this denomination
       selected.push(remaining[idx]);
-      remaining.splice(idx, 1);
+      // Rust's `swap_remove`: the last leaf takes the place of the one taken, which
+      // decides which of several equal leaves later denominations take.
+      const last = remaining.pop();
+      if (idx < remaining.length) remaining[idx] = last;
     }
 
     return selected;
@@ -1168,7 +1196,8 @@ class NodeTreeStore {
    * Check if value is a power of two.
    */
   _isPowerOfTwo(value) {
-    return value > 0 && (value & (value - 1)) === 0;
+    // Not `value & (value - 1)`: bitwise operators keep only the low 32 bits.
+    return value > 0 && 2 ** Math.round(Math.log2(value)) === value;
   }
 }
 

@@ -15,7 +15,7 @@ let
   # to the private mirror.
   sparkSrc = builtins.fetchGit {
     url = "ssh://git@github.com/breez/spark-breez.git";
-    ref = "breez";
+    ref = "breez-2026-12-03-73c1a62";
     rev = pinnedVersion (dockerDir + "/spark-so-private.dockerfile");
   };
 
@@ -43,21 +43,24 @@ rec {
     src = sparkSrc;
     modRoot = "spark";
     subPackages = [ "bin/operator" ];
+    # Docker builds the operator's image with this tag too.
+    tags = [ "frostffi" ];
     # Moves with the operator pin in spark-so-private.dockerfile.
-    vendorHash = "sha256-n37t8AERouhhN1o13HoxkVqdg0hsS3wIjUVE8Gg6bxg=";
+    vendorHash = "sha256-tAMwe237rH3I4jAMDSMv+kC6N3230LhpCR722O/3VME=";
     nativeBuildInputs = [ pkgs.pkg-config ];
-    buildInputs = [ pkgs.zeromq ];
+    buildInputs = [ pkgs.zeromq spark-frost-ffi ];
     doCheck = false;
   };
 
-  spark-frost-signer = pkgs.rustPlatform.buildRustPackage {
-    pname = "spark-frost-signer";
+  # The FROST signer as a static library, which Go links into the operator.
+  spark-frost-ffi = pkgs.rustPlatform.buildRustPackage {
+    pname = "spark-frost-ffi";
     version = builtins.substring 0 9 sparkSrc.rev;
     src = sparkSrc;
     cargoRoot = "signer";
-    buildAndTestSubdir = "signer/spark-frost-signer";
+    buildAndTestSubdir = "signer/spark-frost-ffi";
     # Moves with the operator pin in spark-so-private.dockerfile.
-    cargoHash = "sha256-HvgcvTphBXKdEUTaSCmPphsT7wPOwlJ90xus+LnDZiI=";
+    cargoHash = "sha256-sE7wxVICigKpqc/1HvjPxOVg/M3ml8tgZlTwZ4RuM5M=";
     nativeBuildInputs = [ pkgs.protobuf ];
     doCheck = false;
   };
@@ -93,9 +96,8 @@ rec {
         cargoVendorDir = craneLib.vendorCargoDeps {
           inherit src;
           outputHashes = {
-            "git+https://github.com/breez/boltz-client?rev=aea35af1628d1fb259ebf85266f96215cfdabcb5#aea35af1628d1fb259ebf85266f96215cfdabcb5" = "sha256-CYrCMsbJAX1vJE6OnNSsvc6aVmv2MfShZ9st2Z15TXw=";
             "git+https://github.com/breez/uniffi-rs?branch=v0.29.5-breez#f1133c3c7aedb4135c58ac51caeebc2d6cdf0b44" = "sha256-M0t6936nZhRCmUDoqfUX3kDKkf4kqLmudWDvyuU2Mjw=";
-            "git+https://github.com/lightsparkdev/frost?rev=9aaf1b6b9fa3c2c3c2c7c70da83061deda1a9180#9aaf1b6b9fa3c2c3c2c7c70da83061deda1a9180" = "sha256-U8KCu1wVofNQBeN4zuIgmxN5lSKj/6YXu7J4o5oIvbQ=";
+            "git+https://github.com/lightsparkdev/frost?rev=0248c4be09f878cac5c284244da36ef3a185b001#0248c4be09f878cac5c284244da36ef3a185b001" = "sha256-VBAYZrvvSFIB+NnkNF2dweXijtNG1UEA3v5mLYLZ+zs=";
           };
         };
         strictDeps = true;
@@ -119,9 +121,10 @@ rec {
         '';
       });
     in
-    { pname, crates }: craneLib.buildPackage (common // {
+    { pname, crates, features ? [ ] }: craneLib.buildPackage (common // {
       inherit pname cargoArtifacts;
-      cargoExtraArgs = crateArgs crates;
+      cargoExtraArgs = crateArgs crates
+        + lib.concatMapStrings (feature: " --features ${feature}") features;
     });
 
   sspd = workspaceBin {
@@ -132,6 +135,8 @@ rec {
   lnurl = workspaceBin {
     pname = "lnurl";
     crates = [ "lnurl" ];
+    # For --allow-insecure-webhook-urls, which local-env.nix passes.
+    features = [ "insecure" ];
   };
 
   data-sync = buildGo127Module {

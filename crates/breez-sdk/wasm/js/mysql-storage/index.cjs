@@ -31,7 +31,7 @@ try {
     mysql = require("mysql2/promise");
   } catch (fallbackError) {
     const loadError = new Error(
-      `mysql2 not found. Please install it in your project: npm install mysql2@^3.11.0\n` +
+      `mysql2 not found. Please install it in your project: npm install mysql2@^3.11.1\n` +
         `Original error: ${error.message}\nFallback error: ${fallbackError.message}`
     );
     loadError.code = fallbackError.code;
@@ -65,6 +65,8 @@ const SELECT_PAYMENT_SQL = `
            p.timestamp,
            p.method,
            p.withdraw_tx_id,
+           p.withdraw_vout,
+           p.withdraw_destination_address,
            pd.tx_id AS deposit_tx_id,
            pd.vout AS deposit_vout,
            p.spark,
@@ -88,6 +90,7 @@ const SELECT_PAYMENT_SQL = `
            lrm.nostr_zap_request AS lnurl_nostr_zap_request,
            lrm.nostr_zap_receipt AS lnurl_nostr_zap_receipt,
            lrm.sender_comment AS lnurl_sender_comment,
+           lrm.lightning_address AS lnurl_lightning_address,
            lrm.payment_hash AS lnurl_payment_hash,
            pm.parent_payment_id
       FROM brz_payments p
@@ -319,6 +322,17 @@ class MysqlStorage {
         params.push(...request.statusFilter);
       }
 
+      if (
+        request.conversionStatusFilter &&
+        request.conversionStatusFilter.length > 0
+      ) {
+        const placeholders = request.conversionStatusFilter.map(() => "?");
+        whereClauses.push(
+          `pm.conversion_status IN (${placeholders.join(", ")})`
+        );
+        params.push(...request.conversionStatusFilter);
+      }
+
       if (request.fromTimestamp != null) {
         whereClauses.push("p.timestamp >= ?");
         params.push(request.fromTimestamp);
@@ -375,8 +389,7 @@ class MysqlStorage {
           // Conversion filter — same enum shape as the Rust storage backend:
           //   "ammRefundNeeded"   → AMM conversion that needs a clawback
           //   "orchestraPending"  → Orchestra order not yet terminal
-          //   "boltzPending"      → Boltz reverse swap not yet terminal
-          //                         (lives on the Lightning hold-invoice leg)
+          //   "ammUnsettled"      → AMM conversion leg pending or needing a refund
           if (
             (paymentDetailsFilter.type === "spark" ||
               paymentDetailsFilter.type === "token" ||
@@ -394,12 +407,10 @@ class MysqlStorage {
               statusClause =
                 "JSON_UNQUOTE(JSON_EXTRACT(pm.conversion_info, '$.type')) = 'orchestra' AND \
                  JSON_UNQUOTE(JSON_EXTRACT(pm.conversion_info, '$.status')) NOT IN ('completed', 'failed', 'refunded')";
-            } else if (
-              paymentDetailsFilter.conversionFilter === "boltzPending"
-            ) {
+            } else if (paymentDetailsFilter.conversionFilter === "ammUnsettled") {
               statusClause =
-                "JSON_UNQUOTE(JSON_EXTRACT(pm.conversion_info, '$.type')) = 'boltz' AND \
-                 JSON_UNQUOTE(JSON_EXTRACT(pm.conversion_info, '$.status')) NOT IN ('completed', 'failed', 'refunded')";
+                "JSON_UNQUOTE(JSON_EXTRACT(pm.conversion_info, '$.type')) = 'amm' AND \
+                 JSON_UNQUOTE(JSON_EXTRACT(pm.conversion_info, '$.status')) IN ('pending', 'refundNeeded')";
             }
             if (statusClause) {
               paymentDetailsClauses.push(
@@ -451,13 +462,20 @@ class MysqlStorage {
         }
       }
 
-      whereClauses.push("pm.parent_payment_id IS NULL");
+      // Nested payments are listed only for unsettled conversion legs, which
+      // usually sit under the payment they serve.
+      const includesNested = (request.paymentDetailsFilter || []).some(
+        (filter) => filter.conversionFilter === "ammUnsettled"
+      );
+      if (!includesNested) {
+        whereClauses.push("pm.parent_payment_id IS NULL");
+      }
 
       const whereSql =
         whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
 
       const orderDirection = request.sortAscending ? "ASC" : "DESC";
-      const query = `${SELECT_PAYMENT_SQL} ${whereSql} ORDER BY p.timestamp ${orderDirection} LIMIT ? OFFSET ?`;
+      const query = `${SELECT_PAYMENT_SQL} ${whereSql} ORDER BY p.timestamp ${orderDirection}, p.id ${orderDirection} LIMIT ? OFFSET ?`;
 
       params.push(actualLimit, actualOffset);
       const [rows] = await this.pool.query(query, params);
@@ -510,13 +528,15 @@ class MysqlStorage {
           await this._runPaymentUpsert(conn, payment);
           shouldEmit = true;
         } else if (stored === next) {
-          console.debug(
+          this._log(
+            "DEBUG",
             `Skipping redundant payment event: id=${payment.id} status=${next}`
           );
           await this._runPaymentUpsert(conn, payment);
           shouldEmit = false;
         } else if (this._isFinalPaymentStatus(stored)) {
-          console.warn(
+          this._log(
+            "WARN",
             `Skipping payment update (would replace terminal status): id=${payment.id} stored=${stored} new=${next}`
           );
           shouldEmit = false;
@@ -566,13 +586,12 @@ class MysqlStorage {
   }
 
   async _runPaymentUpsert(conn, payment) {
-    const withdrawTxId =
-      payment.details?.type === "withdraw" ? payment.details.txId : null;
+    const withdraw = payment.details?.type === "withdraw" ? payment.details : null;
     const spark = payment.details?.type === "spark" ? 1 : null;
 
     await conn.query(
-      `INSERT INTO brz_payments (user_id, id, payment_type, status, amount, fees, timestamp, method, withdraw_tx_id, spark)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO brz_payments (user_id, id, payment_type, status, amount, fees, timestamp, method, withdraw_tx_id, withdraw_vout, withdraw_destination_address, spark)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
          payment_type=VALUES(payment_type),
          status=VALUES(status),
@@ -581,6 +600,8 @@ class MysqlStorage {
          timestamp=VALUES(timestamp),
          method=VALUES(method),
          withdraw_tx_id=VALUES(withdraw_tx_id),
+         withdraw_vout=VALUES(withdraw_vout),
+         withdraw_destination_address=VALUES(withdraw_destination_address),
          spark=VALUES(spark)`,
       [
         this.identity,
@@ -591,7 +612,9 @@ class MysqlStorage {
         payment.fees.toString(),
         payment.timestamp,
         payment.method ? toJson(payment.method) : null,
-        withdrawTxId,
+        withdraw?.txId ?? null,
+        withdraw?.vout ?? null,
+        withdraw?.destinationAddress ?? null,
         spark,
       ]
     );
@@ -690,6 +713,10 @@ class MysqlStorage {
       .update(Buffer.from(paymentId))
       .digest("hex")
       .slice(0, 32);
+  }
+
+  _log(level, line) {
+    this.logger?.log({ line, level });
   }
 
   _normalizePaymentStatus(status) {
@@ -1170,18 +1197,20 @@ class MysqlStorage {
       await this._withTransaction(async (conn) => {
         for (const item of metadata) {
           await conn.query(
-            `INSERT INTO brz_lnurl_receive_metadata (user_id, payment_hash, nostr_zap_request, nostr_zap_receipt, sender_comment)
-             VALUES (?, ?, ?, ?, ?)
+            `INSERT INTO brz_lnurl_receive_metadata (user_id, payment_hash, nostr_zap_request, nostr_zap_receipt, sender_comment, lightning_address)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                nostr_zap_request = VALUES(nostr_zap_request),
                nostr_zap_receipt = VALUES(nostr_zap_receipt),
-               sender_comment = VALUES(sender_comment)`,
+               sender_comment = VALUES(sender_comment),
+               lightning_address = VALUES(lightning_address)`,
             [
               this.identity,
               item.paymentHash,
               item.nostrZapRequest || null,
               item.nostrZapReceipt || null,
               item.senderComment || null,
+              item.lightningAddress || null,
             ]
           );
         }
@@ -1232,6 +1261,7 @@ class MysqlStorage {
           nostrZapRequest: row.lnurl_nostr_zap_request || null,
           nostrZapReceipt: row.lnurl_nostr_zap_receipt || null,
           senderComment: row.lnurl_sender_comment || null,
+          lightningAddress: row.lnurl_lightning_address || null,
         };
       }
 
@@ -1239,10 +1269,16 @@ class MysqlStorage {
         details.conversionInfo = parseJson(row.conversion_info);
       }
     } else if (row.withdraw_tx_id) {
-      details = {
-        type: "withdraw",
-        txId: row.withdraw_tx_id,
-      };
+      // A withdrawal stored before the SDK kept these values has no details
+      // until the next sync rewrites it.
+      if (row.withdraw_vout != null && row.withdraw_destination_address != null) {
+        details = {
+          type: "withdraw",
+          txId: row.withdraw_tx_id,
+          vout: Number(row.withdraw_vout),
+          destinationAddress: row.withdraw_destination_address,
+        };
+      }
     } else if (row.deposit_tx_id) {
       details = {
         type: "deposit",
@@ -1305,7 +1341,7 @@ class MysqlStorage {
         `SELECT id, name, payment_identifier, created_at, updated_at
          FROM brz_contacts
          WHERE user_id = ?
-         ORDER BY name ASC
+         ORDER BY name ASC, id ASC
          LIMIT ? OFFSET ?`,
         [this.identity, limit, offset]
       );
@@ -1513,11 +1549,7 @@ class MysqlStorage {
 
         if (deleteResult.affectedRows === 0) {
           const msg = `complete_outgoing_sync: DELETE from brz_sync_outgoing matched 0 rows (type=${record.id.type}, data_id=${record.id.dataId}, revision=${localRevision})`;
-          if (this.logger && typeof this.logger.log === "function") {
-            this.logger.log({ line: msg, level: "warn" });
-          } else {
-            console.warn(`[MysqlStorage] ${msg}`);
-          }
+          this._log("WARN", msg);
         }
 
         await conn.query(
@@ -1980,6 +2012,10 @@ function createMysqlPool(config) {
     connectionLimit: config.maxPoolSize,
     connectTimeout: (config.createTimeoutSecs || 0) * 1000 || 10000,
     idleTimeout: (config.recycleTimeoutSecs || 0) * 1000 || 10000,
+    // mysql2 runs its idle check only while maxIdle is below connectionLimit,
+    // so a pool of one keeps its connection open. Not 0, which closes every
+    // free connection within a second.
+    maxIdle: Math.max(config.maxPoolSize - 1, 1),
     waitForConnections: true,
     // Serialize JS `Date` parameters as UTC strings rather than host-local
     // time. Paired with explicit `UTC_TIMESTAMP(6)` on the server side, this

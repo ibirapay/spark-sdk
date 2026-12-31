@@ -11,7 +11,7 @@ pub use connector::Socks5Connector;
 /// Hostnames are always resolved by the proxy, never locally, so a DNS query
 /// never reveals which host is being reached. There is deliberately no knob to
 /// turn that off.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(macros::RedactedDebug, Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
     /// Proxy host. An IP address or a name resolvable on the local network:
     /// reaching the proxy itself is the one lookup that cannot go through it.
@@ -20,6 +20,7 @@ pub struct ProxyConfig {
     /// Username for SOCKS5 username/password authentication (RFC 1929).
     /// Both this and `password` must be set for authentication to be offered.
     pub username: Option<String>,
+    #[redact]
     pub password: Option<String>,
 }
 
@@ -95,49 +96,4 @@ fn percent_encode_userinfo(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn url_uses_socks5h_so_dns_stays_remote() {
-        let proxy = ProxyConfig::new("127.0.0.1", 9050);
-        assert_eq!(proxy.reqwest_url(), "socks5h://127.0.0.1:9050");
-    }
-
-    #[test]
-    fn ipv6_host_is_bracketed() {
-        let proxy = ProxyConfig::new("::1", 9050);
-        assert_eq!(proxy.address(), "[::1]:9050");
-        assert_eq!(proxy.reqwest_url(), "socks5h://[::1]:9050");
-        assert!(proxy.address().parse::<std::net::SocketAddr>().is_ok());
-    }
-
-    #[test]
-    fn already_bracketed_ipv6_host_is_left_alone() {
-        let proxy = ProxyConfig::new("[::1]", 9050);
-        assert_eq!(proxy.address(), "[::1]:9050");
-    }
-
-    #[test]
-    fn credentials_need_both_halves() {
-        let mut proxy = ProxyConfig::new("127.0.0.1", 9050);
-        proxy.username = Some("user".to_string());
-        assert_eq!(proxy.credentials(), None);
-        proxy.password = Some("pass".to_string());
-        assert_eq!(proxy.credentials(), Some(("user", "pass")));
-    }
-
-    #[test]
-    fn userinfo_specials_are_encoded() {
-        let proxy = ProxyConfig {
-            host: "127.0.0.1".to_string(),
-            port: 9050,
-            username: Some("us er".to_string()),
-            password: Some("p@ss:/word".to_string()),
-        };
-        assert_eq!(
-            proxy.reqwest_url(),
-            "socks5h://us%20er:p%40ss%3A%2Fword@127.0.0.1:9050"
-        );
-    }
-}
+mod tests;

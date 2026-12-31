@@ -49,9 +49,8 @@ pub struct RouteWithLimits {
     pub limits: RouteLimits,
 }
 
-/// Only the bounds the SDK surfaces are modelled. The `constraints` array and
-/// the `fiatUsd` / `exactOut` / `dynamicProviderLimits` groups are ignored on
-/// deserialization.
+/// Only the bounds the SDK surfaces are modelled. The `fiatUsd` / `exactOut`
+/// / `dynamicProviderLimits` groups are ignored on deserialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouteLimits {
@@ -59,6 +58,22 @@ pub struct RouteLimits {
     pub order_notional_usd: Option<UsdBounds>,
     #[serde(default)]
     pub exact_in: Option<ModeLimits>,
+    #[serde(default)]
+    pub constraints: Vec<LimitConstraint>,
+}
+
+/// A named bound on one leg of a route, e.g. `bitcoin_l1_delivery_min`, the
+/// least an on-chain Bitcoin delivery must reach the recipient with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitConstraint {
+    pub id: String,
+    /// `"source"`, `"destination"` or `"route"`.
+    #[serde(default)]
+    pub leg: Option<String>,
+    /// In the leg's base units.
+    #[serde(default)]
+    pub min_amount_smallest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +316,81 @@ impl std::fmt::Debug for ReadToken {
 }
 
 // ---------------------------------------------------------------------------
+// POST /v1/orchestration/onramp
+// ---------------------------------------------------------------------------
+
+/// An order funded over Lightning, paid from Cash App or another wallet.
+///
+/// `appFees` is not modelled: Orchestra refuses it from client keys.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnrampRequest {
+    pub destination_chain: String,
+    pub destination_asset: String,
+    pub recipient_address: String,
+    /// In the source leg's smallest units (sats).
+    pub amount: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_mode: Option<AmountMode>,
+    /// Lightning address or amountless BOLT11 invoice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refund_address: Option<String>,
+    /// Label carried by the order. Up to 64 letters, digits and `.`, `_`,
+    /// `:`, `-`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Refused on routes without fee settlement, such as Lightning to Spark.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub affiliate_ids: Vec<String>,
+}
+
+/// Links that open a wallet on the order's invoice.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentLinks {
+    pub cash_app: String,
+    #[serde(default)]
+    pub short_url: Option<String>,
+}
+
+/// A created onramp order and the invoice that funds it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnrampResponse {
+    pub order_id: String,
+    /// The order's quote. Its `deposit_address` is the BOLT11 invoice to pay,
+    /// its `expires_at` is when the invoice and order expire (a payment made
+    /// before then can still settle afterwards), and its `read_token` is bound
+    /// to the order: read it with `GET /status?id=`.
+    #[serde(flatten)]
+    pub quote: QuoteResponse,
+    #[serde(default)]
+    pub payment_links: Option<PaymentLinks>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Request fields the server dropped.
+    #[serde(default)]
+    pub ignored_fields: Vec<String>,
+}
+
+/// What `/onramp` answered.
+#[derive(Debug, Clone)]
+pub enum OnrampOutcome {
+    /// The order was created and its invoice can be paid.
+    Created(Box<OnrampResponse>),
+    /// The order is held for screening review and has no invoice to pay yet.
+    HeldForReview { order_id: String, status: String },
+}
+
+/// The `202` body of an order held for review.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OnrampHeldResponse {
+    pub order_id: String,
+    pub status: String,
+}
+
+// ---------------------------------------------------------------------------
 // POST /v1/orchestration/submit
 // ---------------------------------------------------------------------------
 
@@ -345,15 +435,19 @@ pub enum OrderStatus {
     Completed,
     Failed,
     Refunded,
+    /// Final outcome: a swap into an address-named token missed its minimum
+    /// output, so the quote's fallback stablecoin was delivered instead.
+    /// `amount_out` is unset.
+    FallbackDelivered,
+    /// The order expired without a deposit.
+    Expired,
+    /// The deposit was unconfirmed or replaced. The order can resume. A
+    /// Lightning order whose invoice expired unpaid also ends here, with
+    /// error `lightning_deposit_timeout`.
+    Unfulfilled,
     /// Catch-all for any status variant Orchestra adds in the future.
     #[serde(other)]
     Unknown,
-}
-
-impl OrderStatus {
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Refunded)
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -361,6 +455,19 @@ pub struct StatusResponse {
     pub order: Order,
     #[serde(default)]
     pub stages: Vec<Stage>,
+}
+
+/// `GET /v1/explorer/operations`: the public explorer's lookup by order,
+/// quote or transaction id.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExplorerOperationsResponse {
+    pub operations: Vec<ExplorerOperation>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExplorerOperation {
+    /// The order, with its addresses redacted.
+    pub operation: Order,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -423,6 +530,10 @@ pub struct Order {
     /// Spark transfer id the receiver sees, on Spark-destination orders.
     #[serde(default)]
     pub spark_tx_hash: Option<String>,
+    /// Payment hash of the invoice a Lightning-destination order paid.
+    /// Orchestra's published API schema leaves it out.
+    #[serde(default)]
+    pub lightning_payment_hash: Option<String>,
     #[serde(default)]
     pub refund_asset: Option<String>,
     #[serde(default)]
@@ -441,6 +552,10 @@ pub struct Order {
     pub updated_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,
+    /// The order that recovered this order's replaced deposit. It carries the
+    /// delivered result.
+    #[serde(default)]
+    pub superseded_by_operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -453,249 +568,13 @@ pub struct Stage {
 }
 
 #[cfg(test)]
-mod limits_response_tests {
-    use super::*;
-
-    /// Verbatim `/v1/orchestration/limits` entry for spark/USDB to tron/USDT,
-    /// including the groups the SDK does not model.
-    const LIVE_ENTRY: &str = r#"{"routes":[{
-        "sourceChain":"spark","sourceAsset":"USDB",
-        "destinationChain":"tron","destinationAsset":"USDT",
-        "exactOutEligible":false,"fixedEligible":true,
-        "source":{"chain":"spark","asset":"USDB","contractAddress":"btkn1xgrv","decimals":6,"chainId":null},
-        "destination":{"chain":"tron","asset":"USDT","contractAddress":"TR7NHqje","decimals":6,"chainId":"728126428"},
-        "direction":"sell",
-        "limits":{
-            "orderNotionalUsd":{"minCents":"80","maxCents":"9030000","source":"runtime_order_bounds"},
-            "exactIn":{"supported":true,"requestAmount":{"leg":"source","chain":"spark","asset":"USDB",
-                "minAmountSmallest":null,"maxAmountSmallest":null,
-                "minUsdCents":"80","maxUsdCents":"9030000"},
-                "constraints":["order_notional_usd","provider_dynamic_limits"]},
-            "exactOut":{"supported":false,"requestAmount":null,"constraints":[]},
-            "fiatUsd":null,
-            "dynamicProviderLimits":{"possible":true,"components":["relay"],"description":"..."},
-            "constraints":[{"id":"order_notional_usd","amountMode":"all","leg":"route"}]
-        }}]}"#;
-
-    #[test]
-    fn deserializes_a_live_limits_entry() {
-        let parsed: LimitsResponse = serde_json::from_str(LIVE_ENTRY).expect("live shape parses");
-        let entry = &parsed.routes[0];
-        // The route fields are flattened alongside `limits`.
-        assert_eq!(entry.route.source_chain, "spark");
-        assert_eq!(entry.route.destination.decimals, 6);
-
-        let exact_in = entry.limits.exact_in.as_ref().expect("exactIn present");
-        assert!(exact_in.supported);
-        let request = exact_in.request_amount.as_ref().expect("bounds present");
-        assert_eq!(request.min_amount_smallest, None);
-        assert_eq!(request.min_usd_cents.as_deref(), Some("80"));
-        assert_eq!(
-            entry
-                .limits
-                .order_notional_usd
-                .as_ref()
-                .and_then(|b| b.max_cents.as_deref()),
-            Some("9030000")
-        );
-    }
-
-    #[test]
-    fn survives_a_cache_round_trip() {
-        // Cached responses are re-read through serde, and the flattened `route`
-        // fields go through serde's buffered representation on the way back in.
-        let parsed: LimitsResponse = serde_json::from_str(LIVE_ENTRY).unwrap();
-        let round_tripped: LimitsResponse =
-            serde_json::from_str(&serde_json::to_string(&parsed).unwrap())
-                .expect("a cached response must re-read");
-        let entry = &round_tripped.routes[0];
-        assert_eq!(entry.route.destination.decimals, 6);
-        assert!(!entry.route.exact_out_eligible);
-        assert_eq!(
-            entry
-                .limits
-                .exact_in
-                .as_ref()
-                .and_then(|m| m.request_amount.as_ref())
-                .and_then(|r| r.min_usd_cents.as_deref()),
-            Some("80")
-        );
-    }
-}
+mod limits_response_tests;
 
 #[cfg(test)]
-mod submit_response_tests {
-    use super::*;
-
-    #[test]
-    fn debug_redacts_the_read_token() {
-        let response = SubmitResponse {
-            order_id: "ord_1".to_string(),
-            status: OrderStatus::Completed,
-            read_token: Some(ReadToken("eyJ2IjoxLCJwIjoicGFyXzAxOWQ4NmIy".to_string())),
-        };
-        let rendered = format!("{response:?}");
-        assert!(!rendered.contains("eyJ2"), "token leaked: {rendered}");
-        assert!(rendered.contains("<redacted>"), "{rendered}");
-        assert!(rendered.contains("ord_1"), "{rendered}");
-    }
-}
+mod submit_response_tests;
 
 #[cfg(test)]
-mod quote_response_tests {
-    use super::*;
-
-    /// `/v1/orchestration/quote` for $50 spark/USDB to bsc/USDC, trimmed of
-    /// display fields. `roundingFeeAmount` arrives in the destination's 18
-    /// decimals rather than `feeAsset` units.
-    const BSC_QUOTE: &str = r#"{
-        "amountIn":"50000000","appFeeAmount":"49950","appFeePlatformCutAmount":"9990",
-        "appFees":[{"affiliateId":"breez_sdk","amount":"49950","feeBps":10,
-            "platformCutAmount":"9990","recipient":"spark1pgss","recipientAmount":"39960"}],
-        "depositAddress":"spark1pgssy4sp","estimatedOut":"49850000000000000000",
-        "expiresAt":"2026-09-23T07:08:28.560Z","feeAmount":"50000","feeAmountUsd":"0.05",
-        "feeAsset":"USDC",
-        "feeAssetDetails":{"asset":"USDC","chain":"solana",
-            "chainId":"solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
-            "contractAddress":"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v","decimals":6},
-        "feeBps":10,"quoteId":"q_01a0cd16","roundingFeeAmount":"5119000000000000",
-        "route":["USDB","USDC"],"totalFeeAmount":"5119000000099950",
-        "totalFeeAmountUsd":"5119000000.09995"
-    }"#;
-
-    #[test]
-    fn deserializes_fee_asset_details_and_rounding() {
-        let quote: QuoteResponse = serde_json::from_str(BSC_QUOTE).expect("live shape parses");
-        let details = quote.fee_asset_details.expect("feeAssetDetails present");
-        assert_eq!(details.chain.as_deref(), Some("solana"));
-        assert_eq!(details.decimals, 6);
-        assert_eq!(
-            quote.rounding_fee_amount.as_deref(),
-            Some("5119000000000000")
-        );
-    }
-
-    #[test]
-    fn fee_asset_details_and_rounding_are_optional() {
-        let mut json: serde_json::Value = serde_json::from_str(BSC_QUOTE).unwrap();
-        let obj = json.as_object_mut().unwrap();
-        obj.remove("feeAssetDetails");
-        obj.remove("roundingFeeAmount");
-        let quote: QuoteResponse = serde_json::from_value(json).expect("parses without them");
-        assert!(quote.fee_asset_details.is_none());
-        assert!(quote.rounding_fee_amount.is_none());
-        assert!(quote.read_token.is_none());
-    }
-
-    #[test]
-    fn read_token_parses_and_stays_out_of_debug() {
-        let mut json: serde_json::Value = serde_json::from_str(BSC_QUOTE).unwrap();
-        json["readToken"] = serde_json::Value::from("eyJ2IjoxLCJwIjoicGFy");
-        let quote: QuoteResponse = serde_json::from_value(json).expect("parses with it");
-        assert_eq!(
-            quote.read_token,
-            Some(ReadToken("eyJ2IjoxLCJwIjoicGFy".to_string()))
-        );
-        let rendered = format!("{quote:?}");
-        assert!(!rendered.contains("eyJ2"), "token leaked: {rendered}");
-    }
-}
+mod quote_response_tests;
 
 #[cfg(test)]
-mod attribution_tests {
-    use super::*;
-
-    fn estimate(affiliate_ids: Vec<String>) -> EstimateRequest {
-        EstimateRequest {
-            source_chain: "spark".to_string(),
-            source_asset: "USDB".to_string(),
-            destination_chain: "base".to_string(),
-            destination_asset: "USDC".to_string(),
-            amount: "1000000".to_string(),
-            amount_mode: None,
-            affiliate_ids,
-            affiliate_error_mode: Some(AffiliateErrorMode::Specific),
-        }
-    }
-
-    #[test]
-    fn estimate_query_joins_affiliate_ids_with_a_comma() {
-        let query = serde_urlencoded::to_string(estimate(vec![
-            "breez_sdk".to_string(),
-            "breez_ff".to_string(),
-        ]))
-        .expect("serializes");
-        assert_eq!(
-            query,
-            "sourceChain=spark&sourceAsset=USDB&destinationChain=base\
-             &destinationAsset=USDC&amount=1000000&affiliateIds=breez_sdk%2Cbreez_ff\
-             &affiliateErrorMode=specific"
-        );
-    }
-
-    #[test]
-    fn estimate_query_omits_empty_affiliate_ids() {
-        let query = serde_urlencoded::to_string(estimate(Vec::new())).expect("serializes");
-        assert!(!query.contains("affiliateIds"), "{query}");
-    }
-
-    #[test]
-    fn an_unset_affiliate_error_mode_is_left_out() {
-        let query = serde_urlencoded::to_string(EstimateRequest {
-            affiliate_error_mode: None,
-            ..estimate(vec!["breez_sdk".to_string()])
-        })
-        .expect("serializes");
-        assert!(!query.contains("affiliateErrorMode"), "{query}");
-
-        let body = serde_json::to_value(QuoteRequest {
-            affiliate_error_mode: None,
-            ..quote(vec!["breez_sdk".to_string()], None)
-        })
-        .expect("serializes");
-        assert!(body.get("affiliateErrorMode").is_none(), "{body}");
-    }
-
-    fn quote(affiliate_ids: Vec<String>, tag: Option<&str>) -> QuoteRequest {
-        QuoteRequest {
-            source_chain: "spark".to_string(),
-            source_asset: "USDB".to_string(),
-            destination_chain: "base".to_string(),
-            destination_asset: "USDC".to_string(),
-            amount: "1000000".to_string(),
-            recipient_address: "0xabc".to_string(),
-            amount_mode: None,
-            refund_address: None,
-            slippage_bps: None,
-            zeroconf_enabled: None,
-            app_fees: Vec::new(),
-            affiliate_ids,
-            affiliate_error_mode: Some(AffiliateErrorMode::Specific),
-            tag: tag.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn quote_body_carries_affiliate_ids_as_a_list() {
-        let request = quote(vec!["breez_sdk".to_string(), "breez_ff".to_string()], None);
-        let body = serde_json::to_value(&request).expect("serializes");
-        assert_eq!(
-            body["affiliateIds"],
-            serde_json::json!(["breez_sdk", "breez_ff"])
-        );
-        assert_eq!(body["affiliateErrorMode"], "specific");
-        assert!(body.get("affiliateId").is_none());
-    }
-
-    #[test]
-    fn quote_body_carries_the_tag() {
-        let body = serde_json::to_value(quote(Vec::new(), Some("ff"))).expect("serializes");
-        assert_eq!(body["tag"], "ff");
-    }
-
-    #[test]
-    fn quote_body_omits_an_unset_tag() {
-        let body = serde_json::to_value(quote(Vec::new(), None)).expect("serializes");
-        assert!(body.get("tag").is_none(), "{body}");
-    }
-}
+mod attribution_tests;

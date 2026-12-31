@@ -21,7 +21,7 @@ use crate::{
     utils::payments::enrich_payment_conversions,
 };
 
-use super::conversion;
+use super::{conversion, validation};
 
 /// What publishing a signed package produced: one payment per recipient for a
 /// batch package, exactly one for every other kind.
@@ -112,9 +112,10 @@ pub(in crate::sdk) async fn publish_signed_package(
                 )
                 .await;
             }
-            if let Ok(Some(payment_id)) = cache.fetch_published_package(&package_id).await
-                && let Ok(payments) = batch::payments_for_published_batch(sdk, payment_id).await
-            {
+            // A published package is never broadcast again: its outputs are spent,
+            // so a failed replay returns its own error.
+            if let Ok(Some(payment_id)) = cache.fetch_published_package(&package_id).await {
+                let payments = batch::payments_for_published_batch(sdk, payment_id).await?;
                 return Ok(PublishOutcome::Replayed(payments));
             }
             let payments = batch::send_signed(sdk, token_context, signed).await?;
@@ -298,11 +299,10 @@ async fn deferred_transfer_send(
 //   3. acquire stable-balance payment guard (suppresses auto-convert)
 //   4. execute_pre_send_conversion: decide AmountIn vs MinAmountOut, dispatch to
 //      send::<type>::convert_token (per-type fee shape)
-//   5. pre_link_conversion_children (self-transfer only — parent known up front)
-//   6. complete_conversion_and_send: wait for the conversion receive payment,
+//   5. complete_conversion_and_send: wait for the conversion receive payment,
 //      compute amount_override, send_internal, link children, persist Completed,
 //      fetch payment with conversion details
-//   7. emit payment event (unless suppressed)
+//   6. emit payment event (unless suppressed)
 pub(in crate::sdk) async fn orchestrate_send(
     sdk: &BreezSdk,
     request: SendPaymentRequest,
@@ -337,6 +337,13 @@ pub(in crate::sdk) async fn orchestrate_send(
             }
             return Ok(SendPaymentResponse { payment });
         }
+    }
+    // Before conversion, so tokens are not converted for an expired invoice.
+    if let SendPaymentMethod::Bolt11Invoice {
+        invoice_details, ..
+    } = &request.prepare_response.payment_method
+    {
+        validation::validate_bolt11_invoice_not_expired(invoice_details)?;
     }
     let conversion_estimate = request.prepare_response.conversion_estimate.clone();
     // Perform the send payment, with conversion if requested

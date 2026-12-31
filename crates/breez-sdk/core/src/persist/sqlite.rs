@@ -14,11 +14,11 @@ use crate::{
     SparkHtlcStatus, TokenTransactionType,
     error::DepositClaimError,
     persist::{
-        ChainTransaction, LeafRecovery, PaymentMetadata, SetLnurlMetadataItem,
+        ChainTransaction, LeafRecovery, PaymentMetadata, PaymentUpdate, SetLnurlMetadataItem,
         StorageListPaymentsRequest, StoragePaymentDetailsFilter, StoredCrossChainSwap,
         StoredWatchtowerExitOutput, UpdateDepositPayload, UpdateLeafRecovery,
         UpdateWatchedAddressPayload, WatchedDepositAddress, WatchtowerExitRecovery,
-        parse_payment_status,
+        parse_payment_status, payment_update,
     },
     sync_storage::{
         IncomingChange, OutgoingChange, Record, RecordChange, RecordId, UnversionedRecordChange,
@@ -436,6 +436,21 @@ impl SqliteStorage {
                 leaf_id TEXT NOT NULL PRIMARY KEY,
                 txid TEXT NOT NULL
             );",
+            // The destination address and output index of a withdrawal. With the
+            // sync offset at 0, the SDK re-fetches every transfer on its next sync
+            // and fills in both columns for past withdrawals.
+            "ALTER TABLE payments ADD COLUMN withdraw_vout INTEGER;
+             ALTER TABLE payments ADD COLUMN withdraw_destination_address TEXT;
+             UPDATE settings
+             SET value = json_set(value, '$.offset', 0)
+             WHERE key = 'sync_offset' AND json_valid(value);",
+            "ALTER TABLE lnurl_receive_metadata ADD COLUMN lightning_address TEXT;",
+            // Clear the lnurl_metadata_updated_after setting so the SDK fetches the
+            // Lightning address of payments it already synced.
+            "DELETE FROM settings WHERE key = 'lnurl_metadata_updated_after';",
+            // Lets list_payments read a page in its timestamp, then id, order
+            // instead of sorting every payment.
+            "CREATE INDEX IF NOT EXISTS idx_payments_timestamp_id ON payments(timestamp, id);",
         ]
     }
 }
@@ -512,16 +527,31 @@ impl SqliteStorage {
     #[allow(clippy::too_many_lines)]
     fn insert_payment_in_tx(tx: &Transaction<'_>, payment: Payment) -> Result<(), StorageError> {
         // Compute detail columns for the main payments row
-        let (withdraw_tx_id, spark): (Option<&str>, Option<bool>) = match &payment.details {
-            Some(PaymentDetails::Withdraw { tx_id }) => (Some(tx_id.as_str()), None),
-            Some(PaymentDetails::Spark { .. }) => (None, Some(true)),
-            _ => (None, None),
-        };
+        let (withdraw_tx_id, withdraw_vout, withdraw_destination_address, spark) =
+            match &payment.details {
+                Some(PaymentDetails::Withdraw {
+                    tx_id,
+                    vout,
+                    destination_address,
+                }) => (
+                    Some(tx_id.as_str()),
+                    Some(*vout),
+                    Some(destination_address.as_str()),
+                    None,
+                ),
+                Some(PaymentDetails::Spark { .. }) => (None, None, None, Some(true)),
+                Some(
+                    PaymentDetails::Token { .. }
+                    | PaymentDetails::Lightning { .. }
+                    | PaymentDetails::Deposit { .. },
+                )
+                | None => (None, None, None, None),
+            };
 
         // Insert or update main payment record (including detail columns atomically)
         tx.execute(
-            "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method, withdraw_tx_id, spark)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method, withdraw_tx_id, withdraw_vout, withdraw_destination_address, spark)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 payment_type=excluded.payment_type,
                 status=excluded.status,
@@ -530,6 +560,8 @@ impl SqliteStorage {
                 timestamp=excluded.timestamp,
                 method=excluded.method,
                 withdraw_tx_id=excluded.withdraw_tx_id,
+                withdraw_vout=excluded.withdraw_vout,
+                withdraw_destination_address=excluded.withdraw_destination_address,
                 spark=excluded.spark",
             params![
                 payment.id,
@@ -540,6 +572,8 @@ impl SqliteStorage {
                 payment.timestamp,
                 payment.method,
                 withdraw_tx_id,
+                withdraw_vout,
+                withdraw_destination_address,
                 spark,
             ],
         )?;
@@ -680,6 +714,20 @@ impl Storage for SqliteStorage {
             }
         }
 
+        if let Some(ref conversion_status_filter) = request.conversion_status_filter
+            && !conversion_status_filter.is_empty()
+        {
+            let placeholders = conversion_status_filter
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            where_clauses.push(format!("pm.conversion_status IN ({placeholders})"));
+            for status in conversion_status_filter {
+                params.push(Box::new(status.to_string()));
+            }
+        }
+
         // Filter by timestamp range
         if let Some(from_timestamp) = request.from_timestamp {
             where_clauses.push("p.timestamp >= ?".to_string());
@@ -745,17 +793,19 @@ impl Storage for SqliteStorage {
                         params.push(Box::new(htlc_status.to_string()));
                     }
                 }
-                // Payment type discriminator — always added so the filter
-                // restricts to the correct payment kind even when no
-                // conversion-specific sub-filter is set.
+                // Payment type discriminator: restricts each filter to its own
+                // payment kind even when no sub-filter is set.
                 match payment_details_filter {
                     StoragePaymentDetailsFilter::Spark { .. } => {
                         payment_details_clauses.push("p.spark = 1".to_string());
                     }
                     StoragePaymentDetailsFilter::Token { .. } => {
-                        payment_details_clauses.push("p.spark IS NULL".to_string());
+                        payment_details_clauses
+                            .push("p.spark IS NULL AND t.tx_hash IS NOT NULL".to_string());
                     }
-                    StoragePaymentDetailsFilter::Lightning { .. } => {}
+                    StoragePaymentDetailsFilter::Lightning { .. } => {
+                        payment_details_clauses.push("l.htlc_status IS NOT NULL".to_string());
+                    }
                 }
 
                 // Filter by conversion info type + status
@@ -780,12 +830,12 @@ impl Storage for SqliteStorage {
                             "json_extract(pm.conversion_info, '$.type') = 'amm' AND \
                              json_extract(pm.conversion_info, '$.status') = 'RefundNeeded'"
                         }
+                        crate::persist::ConversionFilter::AmmUnsettled => {
+                            "json_extract(pm.conversion_info, '$.type') = 'amm' AND \
+                             json_extract(pm.conversion_info, '$.status') IN ('Pending', 'RefundNeeded')"
+                        }
                         crate::persist::ConversionFilter::OrchestraPending => {
                             "json_extract(pm.conversion_info, '$.type') = 'orchestra' AND \
-                             json_extract(pm.conversion_info, '$.status') NOT IN ('Completed', 'Failed', 'Refunded')"
-                        }
-                        crate::persist::ConversionFilter::BoltzPending => {
-                            "json_extract(pm.conversion_info, '$.type') = 'boltz' AND \
                              json_extract(pm.conversion_info, '$.status') NOT IN ('Completed', 'Failed', 'Refunded')"
                         }
                     };
@@ -826,7 +876,9 @@ impl Storage for SqliteStorage {
 
         // Exclude child payments (those with a parent_payment_id)
         // Child payments are accessed via the parent's related_payments field
-        where_clauses.push("pm.parent_payment_id IS NULL".to_string());
+        if !request.includes_nested() {
+            where_clauses.push("pm.parent_payment_id IS NULL".to_string());
+        }
 
         // Build the WHERE clause
         let where_sql = if where_clauses.is_empty() {
@@ -843,7 +895,7 @@ impl Storage for SqliteStorage {
         };
 
         let query = format!(
-            "{SELECT_PAYMENT_SQL} {where_sql} ORDER BY p.timestamp {order_direction} LIMIT {} OFFSET {}",
+            "{SELECT_PAYMENT_SQL} {where_sql} ORDER BY p.timestamp {order_direction}, p.id {order_direction} LIMIT {} OFFSET {}",
             request.limit.unwrap_or(u32::MAX),
             request.offset.unwrap_or(0)
         );
@@ -861,21 +913,18 @@ impl Storage for SqliteStorage {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored_status = Self::get_payment_status_in_tx(&tx, &payment.id)?;
 
-        // Guard against downgrading a terminal status.
-        if let Some(stored) = stored_status
-            && stored.is_final()
-            && stored != payment.status
-        {
-            warn!(
-                "Skipping payment update (would replace terminal status): id={} stored={stored:?} new={:?}",
-                payment.id, payment.status
-            );
-            tx.commit()?;
-            return Ok(false);
-        }
-
-        let same_status = stored_status == Some(payment.status);
-        if same_status {
+        let emit = match payment_update(stored_status, payment.status) {
+            PaymentUpdate::Skip => {
+                warn!(
+                    "Skipping payment update (would replace terminal status): id={} stored={stored_status:?} new={:?}",
+                    payment.id, payment.status
+                );
+                tx.commit()?;
+                return Ok(false);
+            }
+            PaymentUpdate::Write { emit } => emit,
+        };
+        if !emit {
             tracing::debug!(
                 "Skipping redundant payment event: id={} status={:?}",
                 payment.id,
@@ -884,7 +933,7 @@ impl Storage for SqliteStorage {
         }
         Self::insert_payment_in_tx(&tx, payment)?;
         tx.commit()?;
-        Ok(!same_status)
+        Ok(emit)
     }
 
     async fn insert_payment_metadata(
@@ -1012,7 +1061,7 @@ impl Storage for SqliteStorage {
             .collect();
         let rows = stmt.query_map(params.as_slice(), |row| {
             let payment = map_payment(row)?;
-            let parent_payment_id: String = row.get(32)?;
+            let parent_payment_id: String = row.get(35)?;
             Ok((parent_payment_id, payment))
         })?;
 
@@ -1332,13 +1381,14 @@ impl Storage for SqliteStorage {
         let connection = self.get_connection()?;
         for metadata in metadata {
             connection.execute(
-                "INSERT OR REPLACE INTO lnurl_receive_metadata (payment_hash, nostr_zap_request, nostr_zap_receipt, sender_comment)
-                 VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO lnurl_receive_metadata (payment_hash, nostr_zap_request, nostr_zap_receipt, sender_comment, lightning_address)
+                 VALUES (?, ?, ?, ?, ?)",
                 params![
                     metadata.payment_hash,
                     metadata.nostr_zap_request,
                     metadata.nostr_zap_receipt,
                     metadata.sender_comment,
+                    metadata.lightning_address,
                 ],
             )?;
         }
@@ -1352,7 +1402,7 @@ impl Storage for SqliteStorage {
         let limit = request.limit.unwrap_or(u32::MAX);
         let offset = request.offset.unwrap_or(0);
         let connection = self.get_connection()?;
-        let query = "SELECT id, name, payment_identifier, created_at, updated_at FROM contacts ORDER BY name ASC LIMIT ? OFFSET ?";
+        let query = "SELECT id, name, payment_identifier, created_at, updated_at FROM contacts ORDER BY name ASC, id ASC LIMIT ? OFFSET ?";
 
         let mut stmt = connection.prepare(query)?;
         let contacts = stmt
@@ -1838,7 +1888,7 @@ impl Storage for SqliteStorage {
 }
 
 /// Base query for payment lookups.
-/// Column indices 0-31 are used by `map_payment`, index 32 (`parent_payment_id`) is only used by `get_payments_by_parent_ids`.
+/// Column indices 0-34 are used by `map_payment`, index 35 (`parent_payment_id`) is only used by `get_payments_by_parent_ids`.
 const SELECT_PAYMENT_SQL: &str = "
     SELECT p.id,
            p.payment_type,
@@ -1872,6 +1922,9 @@ const SELECT_PAYMENT_SQL: &str = "
            lrm.sender_comment AS lnurl_sender_comment,
            lrm.payment_hash AS lnurl_payment_hash,
            pm.conversion_status,
+           p.withdraw_vout,
+           p.withdraw_destination_address,
+           lrm.lightning_address AS lnurl_lightning_address,
            pm.parent_payment_id
       FROM payments p
       LEFT JOIN payment_details_lightning l ON p.id = l.payment_id
@@ -1920,12 +1973,14 @@ fn map_payment(row: &Row<'_>) -> Result<Payment, rusqlite::Error> {
             let lnurl_nostr_zap_request: Option<String> = row.get(27)?;
             let lnurl_nostr_zap_receipt: Option<String> = row.get(28)?;
             let lnurl_sender_comment: Option<String> = row.get(29)?;
+            let lnurl_lightning_address: Option<String> = row.get(34)?;
             let lnurl_payment_hash: Option<String> = row.get(30)?;
             let lnurl_receive_metadata = if lnurl_payment_hash.is_some() {
                 Some(LnurlReceiveMetadata {
                     nostr_zap_request: lnurl_nostr_zap_request,
                     nostr_zap_receipt: lnurl_nostr_zap_receipt,
                     sender_comment: lnurl_sender_comment,
+                    lightning_address: lnurl_lightning_address,
                 })
             } else {
                 None
@@ -1945,7 +2000,18 @@ fn map_payment(row: &Row<'_>) -> Result<Payment, rusqlite::Error> {
                 conversion_info,
             })
         }
-        (_, Some(tx_id), _, _, _) => Some(PaymentDetails::Withdraw { tx_id }),
+        (_, Some(tx_id), _, _, _) => {
+            let vout: Option<u32> = row.get(32)?;
+            let destination_address: Option<String> = row.get(33)?;
+            // A withdrawal stored before the SDK kept these values has no details
+            // until the next sync rewrites it.
+            vout.zip(destination_address)
+                .map(|(vout, destination_address)| PaymentDetails::Withdraw {
+                    tx_id,
+                    vout,
+                    destination_address,
+                })
+        }
         (_, _, Some(tx_id), _, _) => Some(PaymentDetails::Deposit {
             tx_id,
             vout: row.get::<_, Option<u32>>(9)?.ok_or_else(|| {
@@ -2242,797 +2308,4 @@ impl FromSql for U128SqlWrapper {
 }
 
 #[cfg(test)]
-mod tests {
-
-    use crate::SqliteStorage;
-    use std::path::PathBuf;
-
-    /// Helper function to create a temporary directory for tests
-    /// Uses std library to avoid external dependency
-    fn create_temp_dir(name: &str) -> PathBuf {
-        let mut path = std::env::temp_dir();
-        // Use UUID for uniqueness to avoid conflicts between parallel tests
-        path.push(format!("breez-test-{}-{}", name, uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    #[tokio::test]
-    async fn test_storage() {
-        let temp_dir = create_temp_dir("sqlite_storage");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        Box::pin(crate::persist::tests::test_storage(Box::new(storage))).await;
-    }
-
-    #[tokio::test]
-    async fn test_watched_deposit_addresses() {
-        let temp_dir = create_temp_dir("sqlite_storage_watched_addresses");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_watched_deposit_addresses(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_leaf_recoveries() {
-        let temp_dir = create_temp_dir("sqlite_storage_leaf_recoveries");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_leaf_recoveries(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_unclaimed_deposits_crud() {
-        let temp_dir = create_temp_dir("sqlite_storage_deposits");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_unclaimed_deposits_crud(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_deposit_refunds() {
-        let temp_dir = create_temp_dir("sqlite_storage_refund_tx");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_deposit_refunds(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_instant_claim_status() {
-        let temp_dir = create_temp_dir("sqlite_storage_instant_claim");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_instant_claim_status(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_deposit_max_claim_fee() {
-        let temp_dir = create_temp_dir("sqlite_storage_max_claim_fee");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_deposit_max_claim_fee(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_payment_type_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_type_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_payment_type_filtering(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_payment_status_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_status_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_payment_status_filtering(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_payment_asset_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_asset_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_asset_filtering(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_timestamp_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_timestamp_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_timestamp_filtering(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_spark_htlc_status_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_htlc_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_spark_htlc_status_filtering(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_lightning_htlc_details_and_status_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_htlc_details");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_lightning_htlc_details_and_status_filtering(Box::new(storage))
-            .await;
-    }
-
-    #[tokio::test]
-    async fn test_conversion_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_conversion_refund_needed_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_conversion_filtering(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_token_transaction_type_filtering() {
-        let temp_dir = create_temp_dir("sqlite_storage_token_transaction_type_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_token_transaction_type_filtering(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_combined_filters() {
-        let temp_dir = create_temp_dir("sqlite_storage_combined_filter");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_combined_filters(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_sort_order() {
-        let temp_dir = create_temp_dir("sqlite_storage_sort_order");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_sort_order(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_payment_metadata() {
-        let temp_dir = create_temp_dir("sqlite_storage_payment_request_metadata");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_payment_metadata(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_payment_details_update_persistence() {
-        let temp_dir = create_temp_dir("sqlite_storage_payment_details_update");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_payment_details_update_persistence(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_payment_terminal_status_is_not_replaced() {
-        let temp_dir = create_temp_dir("sqlite_storage_payment_terminal_guard");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_payment_terminal_status_is_not_replaced(Box::new(storage))
-            .await;
-    }
-
-    #[tokio::test]
-    async fn test_sync_storage() {
-        let temp_dir = create_temp_dir("sqlite_sync_storage");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_sync_storage(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_payment_metadata_merge() {
-        let temp_dir = create_temp_dir("sqlite_payment_metadata_merge");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_payment_metadata_merge(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn test_migration_tx_type() {
-        use crate::{
-            Payment, PaymentDetails, PaymentMethod, PaymentStatus, PaymentType, Storage,
-            TokenMetadata, TokenTransactionType,
-            persist::{StorageListPaymentsRequest, StoragePaymentDetailsFilter},
-        };
-        use rusqlite::{Connection, params};
-        use rusqlite_migration::{M, Migrations};
-
-        let temp_dir = create_temp_dir("sqlite_migration_tx_type");
-        let db_path = temp_dir.join(super::DEFAULT_DB_FILENAME);
-
-        // Step 1: Create database at version 21 (before tx_type migration)
-        {
-            let mut conn = Connection::open(&db_path).unwrap();
-            let migrations_before_tx_type: Vec<_> = SqliteStorage::current_migrations()
-                .iter()
-                .take(22) // Migrations 0-21 (index 22 is the tx_type migration)
-                .map(|s| M::up(s))
-                .collect();
-            let migrations = Migrations::new(migrations_before_tx_type);
-            migrations.to_latest(&mut conn).unwrap();
-        }
-
-        // Step 2: Insert a token payment WITHOUT tx_type column
-        {
-            let conn = Connection::open(&db_path).unwrap();
-
-            // Insert into payments table
-            conn.execute(
-                "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    "token-migration-test",
-                    "send",
-                    "completed",
-                    "5000",
-                    "10",
-                    1_234_567_890_i64,
-                    "\"token\""
-                ],
-            )
-            .unwrap();
-
-            // Insert into payment_details_token WITHOUT tx_type (pre-migration)
-            let metadata = serde_json::json!({
-                "identifier": "test-token-id",
-                "issuer_public_key": format!("02{}", "a".repeat(64)),
-                "name": "Test Token",
-                "ticker": "TST",
-                "decimals": 8,
-                "max_supply": 1_000_000_u128,
-                "is_freezable": false
-            });
-
-            conn.execute(
-                "INSERT INTO payment_details_token (payment_id, metadata, tx_hash)
-                 VALUES (?, ?, ?)",
-                params![
-                    "token-migration-test",
-                    metadata.to_string(),
-                    "0xabcdef1234567890"
-                ],
-            )
-            .unwrap();
-        }
-
-        // Step 3: Open with SqliteStorage (triggers migration to latest)
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        // Step 4: Verify the migrated token payment
-        let migrated_payment = storage
-            .get_payment_by_id("token-migration-test".to_string())
-            .await
-            .unwrap();
-
-        assert_eq!(migrated_payment.id, "token-migration-test");
-        assert_eq!(migrated_payment.amount, 5000);
-        assert_eq!(migrated_payment.fees, 10);
-        assert_eq!(migrated_payment.status, PaymentStatus::Completed);
-        assert_eq!(migrated_payment.payment_type, PaymentType::Send);
-        assert_eq!(migrated_payment.method, PaymentMethod::Token);
-
-        // Verify token payment details have the default txType
-        match migrated_payment.details {
-            Some(PaymentDetails::Token {
-                metadata,
-                tx_hash,
-                tx_type,
-                ..
-            }) => {
-                assert_eq!(metadata.identifier, "test-token-id");
-                assert_eq!(metadata.name, "Test Token");
-                assert_eq!(metadata.ticker, "TST");
-                assert_eq!(metadata.decimals, 8);
-                assert_eq!(tx_hash, "0xabcdef1234567890");
-                // Key assertion: migration added default tx_type
-                assert_eq!(
-                    tx_type,
-                    TokenTransactionType::Transfer,
-                    "Migration should add default txType 'transfer' to token payments"
-                );
-            }
-            _ => panic!("Expected Token payment details"),
-        }
-
-        // Step 5: Insert a new token payment with explicit tx_type
-        let new_payment = Payment {
-            id: "new-token-payment".to_string(),
-            payment_type: PaymentType::Receive,
-            status: PaymentStatus::Completed,
-            amount: 8000,
-            fees: 20,
-            timestamp: 1_234_567_891,
-            method: PaymentMethod::Token,
-            details: Some(PaymentDetails::Token {
-                metadata: TokenMetadata {
-                    identifier: "another-token-id".to_string(),
-                    issuer_public_key: format!("02{}", "b".repeat(64)),
-                    name: "Another Token".to_string(),
-                    ticker: "ATK".to_string(),
-                    decimals: 6,
-                    max_supply: 2_000_000,
-                    is_freezable: true,
-                },
-                tx_hash: "0x1111222233334444".to_string(),
-                tx_type: TokenTransactionType::Mint,
-                invoice_details: None,
-                conversion_info: None,
-            }),
-            conversion_details: None,
-        };
-
-        storage.apply_payment_update(new_payment).await.unwrap();
-
-        // Step 6: List all payments
-        let request = StorageListPaymentsRequest {
-            type_filter: None,
-            status_filter: None,
-            asset_filter: None,
-            payment_details_filter: None,
-            from_timestamp: None,
-            to_timestamp: None,
-            offset: None,
-            limit: None,
-            sort_ascending: Some(true),
-        };
-
-        let payments = storage.list_payments(request).await.unwrap();
-        assert_eq!(payments.len(), 2, "Should have both payments");
-
-        // Verify migrated payment has Transfer type
-        let migrated = payments
-            .iter()
-            .find(|p| p.id == "token-migration-test")
-            .unwrap();
-        match &migrated.details {
-            Some(PaymentDetails::Token { tx_type, .. }) => {
-                assert_eq!(*tx_type, TokenTransactionType::Transfer);
-            }
-            _ => panic!("Expected Token payment details"),
-        }
-
-        // Verify new payment has Mint type
-        let new = payments
-            .iter()
-            .find(|p| p.id == "new-token-payment")
-            .unwrap();
-        match &new.details {
-            Some(PaymentDetails::Token { tx_type, .. }) => {
-                assert_eq!(*tx_type, TokenTransactionType::Mint);
-            }
-            _ => panic!("Expected Token payment details"),
-        }
-
-        // Step 7: Test filtering by token transaction type
-        let transfer_filter = StorageListPaymentsRequest {
-            type_filter: None,
-            status_filter: None,
-            asset_filter: None,
-            payment_details_filter: Some(vec![StoragePaymentDetailsFilter::Token {
-                conversion_filter: None,
-                tx_hash: None,
-                tx_type: Some(TokenTransactionType::Transfer),
-            }]),
-            from_timestamp: None,
-            to_timestamp: None,
-            offset: None,
-            limit: None,
-            sort_ascending: Some(true),
-        };
-
-        let transfer_payments = storage.list_payments(transfer_filter).await.unwrap();
-        assert_eq!(
-            transfer_payments.len(),
-            1,
-            "Should find only the Transfer payment"
-        );
-        assert_eq!(transfer_payments[0].id, "token-migration-test");
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn test_migration_htlc_details() {
-        use crate::{
-            PaymentDetails, SparkHtlcStatus, Storage,
-            persist::{StorageListPaymentsRequest, StoragePaymentDetailsFilter},
-        };
-        use rusqlite::{Connection, params};
-        use rusqlite_migration::{M, Migrations};
-
-        let temp_dir = create_temp_dir("sqlite_migration_htlc_details");
-        let db_path = temp_dir.join(super::DEFAULT_DB_FILENAME);
-
-        // Step 1: Create database at version 23 (before the htlc_status backfill migration)
-        // This includes the ALTER TABLE that adds htlc_status and htlc_expiry_time columns (migration 22)
-        // but not the backfill UPDATE (migration 23).
-        {
-            let mut conn = Connection::open(&db_path).unwrap();
-            let migrations_before_backfill: Vec<_> = SqliteStorage::current_migrations()
-                .iter()
-                .take(23) // Migrations 0-22
-                .map(|s| M::up(s))
-                .collect();
-            let migrations = Migrations::new(migrations_before_backfill);
-            migrations.to_latest(&mut conn).unwrap();
-        }
-
-        // Step 2: Insert Lightning payments with different statuses to test all branches
-        {
-            let conn = Connection::open(&db_path).unwrap();
-
-            // Insert a Completed Lightning payment
-            conn.execute(
-                "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    "ln-completed",
-                    "send",
-                    "completed",
-                    "1000",
-                    "10",
-                    1_700_000_001_i64,
-                    "\"lightning\""
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO payment_details_lightning (payment_id, invoice, payment_hash, destination_pubkey, preimage)
-                 VALUES (?, ?, ?, ?, ?)",
-                params![
-                    "ln-completed",
-                    "lnbc_completed",
-                    "hash_completed_0123456789abcdef0123456789abcdef0123456789abcdef01234567",
-                    "03pubkey1",
-                    "preimage_completed"
-                ],
-            )
-            .unwrap();
-
-            // Insert a Pending Lightning payment
-            conn.execute(
-                "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    "ln-pending",
-                    "receive",
-                    "pending",
-                    "2000",
-                    "0",
-                    1_700_000_002_i64,
-                    "\"lightning\""
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO payment_details_lightning (payment_id, invoice, payment_hash, destination_pubkey)
-                 VALUES (?, ?, ?, ?)",
-                params![
-                    "ln-pending",
-                    "lnbc_pending",
-                    "hash_pending_0123456789abcdef0123456789abcdef0123456789abcdef012345678",
-                    "03pubkey2"
-                ],
-            )
-            .unwrap();
-
-            // Insert a Failed Lightning payment
-            conn.execute(
-                "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    "ln-failed",
-                    "send",
-                    "failed",
-                    "3000",
-                    "5",
-                    1_700_000_003_i64,
-                    "\"lightning\""
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO payment_details_lightning (payment_id, invoice, payment_hash, destination_pubkey)
-                 VALUES (?, ?, ?, ?)",
-                params![
-                    "ln-failed",
-                    "lnbc_failed",
-                    "hash_failed_0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-                    "03pubkey3"
-                ],
-            )
-            .unwrap();
-        }
-
-        // Step 3: Open with SqliteStorage (triggers migration 23 - the backfill)
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        // Step 4: Verify Completed → PreimageShared
-        let completed = storage
-            .get_payment_by_id("ln-completed".to_string())
-            .await
-            .unwrap();
-        match &completed.details {
-            Some(PaymentDetails::Lightning { htlc_details, .. }) => {
-                assert_eq!(htlc_details.status, SparkHtlcStatus::PreimageShared);
-                assert_eq!(htlc_details.expiry_time, 0);
-                assert_eq!(
-                    htlc_details.payment_hash,
-                    "hash_completed_0123456789abcdef0123456789abcdef0123456789abcdef01234567"
-                );
-                assert_eq!(htlc_details.preimage.as_deref(), Some("preimage_completed"));
-            }
-            _ => panic!("Expected Lightning payment details for ln-completed"),
-        }
-
-        // Step 5: Verify Pending → WaitingForPreimage
-        let pending = storage
-            .get_payment_by_id("ln-pending".to_string())
-            .await
-            .unwrap();
-        match &pending.details {
-            Some(PaymentDetails::Lightning { htlc_details, .. }) => {
-                assert_eq!(htlc_details.status, SparkHtlcStatus::WaitingForPreimage);
-                assert_eq!(htlc_details.expiry_time, 0);
-                assert_eq!(
-                    htlc_details.payment_hash,
-                    "hash_pending_0123456789abcdef0123456789abcdef0123456789abcdef012345678"
-                );
-                assert!(htlc_details.preimage.is_none());
-            }
-            _ => panic!("Expected Lightning payment details for ln-pending"),
-        }
-
-        // Step 6: Verify Failed → Returned
-        let failed = storage
-            .get_payment_by_id("ln-failed".to_string())
-            .await
-            .unwrap();
-        match &failed.details {
-            Some(PaymentDetails::Lightning { htlc_details, .. }) => {
-                assert_eq!(htlc_details.status, SparkHtlcStatus::Returned);
-                assert_eq!(htlc_details.expiry_time, 0);
-            }
-            _ => panic!("Expected Lightning payment details for ln-failed"),
-        }
-
-        // Step 7: Verify filtering by htlc_status works on migrated data
-        let waiting_payments = storage
-            .list_payments(StorageListPaymentsRequest {
-                payment_details_filter: Some(vec![StoragePaymentDetailsFilter::Lightning {
-                    htlc_status: Some(vec![SparkHtlcStatus::WaitingForPreimage]),
-                    conversion_filter: None,
-                }]),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(waiting_payments.len(), 1);
-        assert_eq!(waiting_payments[0].id, "ln-pending");
-
-        let preimage_shared = storage
-            .list_payments(StorageListPaymentsRequest {
-                payment_details_filter: Some(vec![StoragePaymentDetailsFilter::Lightning {
-                    htlc_status: Some(vec![SparkHtlcStatus::PreimageShared]),
-                    conversion_filter: None,
-                }]),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(preimage_shared.len(), 1);
-        assert_eq!(preimage_shared[0].id, "ln-completed");
-
-        let returned = storage
-            .list_payments(StorageListPaymentsRequest {
-                payment_details_filter: Some(vec![StoragePaymentDetailsFilter::Lightning {
-                    htlc_status: Some(vec![SparkHtlcStatus::Returned]),
-                    conversion_filter: None,
-                }]),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(returned.len(), 1);
-        assert_eq!(returned[0].id, "ln-failed");
-    }
-
-    #[tokio::test]
-    async fn test_cross_chain_swaps_crud() {
-        let temp_dir = create_temp_dir("cross_chain_swaps_crud");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_cross_chain_swaps_crud(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_contacts_crud() {
-        let temp_dir = create_temp_dir("contacts_crud");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_contacts_crud(Box::new(storage)).await;
-    }
-
-    /// Migration backfill: an untyped (pre-migration) AMM `conversion_info`
-    /// row is upgraded to a tagged enum and reads back via the strict
-    /// `from_json_string_opt::<ConversionInfo>` path that `list_payments` /
-    /// `get_payment_by_id` use.
-    #[tokio::test]
-    async fn test_migration_conversion_info_type_discriminator() {
-        use crate::{ConversionInfo, ConversionStatus, PaymentDetails, Storage};
-        use rusqlite::{Connection, params};
-        use rusqlite_migration::{M, Migrations};
-
-        let temp_dir = create_temp_dir("sqlite_migration_conversion_info_discriminator");
-        let db_path = temp_dir.join(super::DEFAULT_DB_FILENAME);
-
-        // Step 1: bring the database up to the state before the discriminator
-        // backfill — the conversion_info column exists, but no `"type"` tag has
-        // been backfilled yet.
-        // Locate it by content so later appended migrations don't shift it off
-        // the end.
-        let backfill_index = SqliteStorage::current_migrations()
-            .iter()
-            .position(|s| s.contains("'$.type', 'amm'"))
-            .expect("conversion_info backfill migration present");
-        {
-            let mut conn = Connection::open(&db_path).unwrap();
-            let migrations_before_backfill: Vec<_> = SqliteStorage::current_migrations()
-                .iter()
-                .take(backfill_index)
-                .map(|s| M::up(s))
-                .collect();
-            let migrations = Migrations::new(migrations_before_backfill);
-            migrations.to_latest(&mut conn).unwrap();
-        }
-
-        // Step 2: insert a payment + a pre-migration conversion_info row
-        // (no `"type"` tag — the shape an older SDK would have written).
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute(
-                "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method, spark)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    "conv-migration-test",
-                    "send",
-                    "completed",
-                    "5000",
-                    "10",
-                    1_234_567_890_i64,
-                    "\"spark\"",
-                    1_i32
-                ],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO payment_details_spark (payment_id) VALUES (?)",
-                params!["conv-migration-test"],
-            )
-            .unwrap();
-
-            let untyped_conversion_info = serde_json::json!({
-                "pool_id": "pool-pre",
-                "conversion_id": "conv-pre",
-                "status": "Completed",
-                "fee": "42",
-                "purpose": null,
-            });
-            conn.execute(
-                "INSERT INTO payment_metadata (payment_id, conversion_info)
-                 VALUES (?, ?)",
-                params!["conv-migration-test", untyped_conversion_info.to_string()],
-            )
-            .unwrap();
-        }
-
-        // Step 3: open with `SqliteStorage` so the backfill migration runs.
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        // Step 4: read back via the strict tagged-enum path.
-        let payment = storage
-            .get_payment_by_id("conv-migration-test".to_string())
-            .await
-            .unwrap();
-        let Some(PaymentDetails::Spark {
-            conversion_info, ..
-        }) = payment.details
-        else {
-            panic!("Expected Spark payment details");
-        };
-        match conversion_info.expect("conversion_info should be set") {
-            ConversionInfo::Amm {
-                pool_id,
-                conversion_id,
-                status,
-                fee,
-                ..
-            } => {
-                assert_eq!(pool_id, "pool-pre");
-                assert_eq!(conversion_id, "conv-pre");
-                assert_eq!(status, ConversionStatus::Completed);
-                assert_eq!(fee, Some(42));
-            }
-            other => panic!("Expected ConversionInfo::Amm, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_conversion_status_persistence() {
-        let temp_dir = create_temp_dir("sqlite_conversion_status_persistence");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        crate::persist::tests::test_conversion_status_persistence(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_insert_boltz_conversion_info() {
-        let temp_dir = create_temp_dir("sqlite_insert_boltz_conversion_info");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-        crate::persist::tests::test_insert_boltz_conversion_info(Box::new(storage)).await;
-    }
-
-    #[tokio::test]
-    async fn test_update_boltz_status_to_completed() {
-        let temp_dir = create_temp_dir("sqlite_update_boltz_status_to_completed");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-        crate::persist::tests::test_update_boltz_status_to_completed(Box::new(storage)).await;
-    }
-
-    /// Simulates the post-migration state for a legacy deposit: a row exists in
-    /// `payments` with `method = 'deposit'` but no matching `payment_details_deposit`
-    /// row (the SSP `user_request` hasn't been re-fetched yet). `list_payments` must
-    /// return the payment with `details: None` and `method: Deposit` preserved,
-    /// rather than failing the whole call.
-    #[tokio::test]
-    async fn test_legacy_deposit_without_details_row_returns_none() {
-        use crate::PaymentMethod;
-        use crate::persist::{Storage, StorageListPaymentsRequest};
-        use rusqlite::params;
-
-        let temp_dir = create_temp_dir("sqlite_legacy_deposit");
-        let storage = SqliteStorage::new(&temp_dir).unwrap();
-
-        // Insert a deposit payments row directly, bypassing insert_payment_in_tx
-        // so no payment_details_deposit row is written.
-        let conn = storage.get_connection().unwrap();
-        conn.execute(
-            "INSERT INTO payments (id, payment_type, status, amount, fees, timestamp, method)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![
-                "legacy-deposit-1",
-                "receive",
-                "completed",
-                "1000",
-                "0",
-                1_000_i64,
-                PaymentMethod::Deposit,
-            ],
-        )
-        .unwrap();
-
-        let payments = storage
-            .list_payments(StorageListPaymentsRequest::default())
-            .await
-            .unwrap();
-
-        let p = payments
-            .iter()
-            .find(|p| p.id == "legacy-deposit-1")
-            .expect("legacy deposit must appear in list_payments");
-        assert!(
-            p.details.is_none(),
-            "legacy deposit must surface with details: None, got {:?}",
-            p.details
-        );
-        assert_eq!(p.method, PaymentMethod::Deposit);
-    }
-}
+mod tests;

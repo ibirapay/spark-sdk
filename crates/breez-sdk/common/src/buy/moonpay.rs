@@ -1,7 +1,13 @@
-use std::sync::Arc;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    str::FromStr,
+    sync::Arc,
+};
 
 use crate::{breez_server::BreezServer, grpc::SignUrlRequest};
 use anyhow::Result;
+use platform_utils::{HttpClient, time::Duration, tokio::time::timeout};
+use tracing::{debug, warn};
 use url::Url;
 
 #[derive(Clone)]
@@ -28,6 +34,10 @@ const CURRENCY_USDC_SOLANA: &str = "usdc_sol";
 
 /// Decimal places `MoonPay` quotes `usdc_sol` amounts in.
 pub const USDC_SOLANA_PRECISION: u32 = 2;
+
+const IPV4_LOOKUP_URL: &str = "https://wimi4.breez.technology";
+const IPV6_LOOKUP_URL: &str = "https://wimi6.breez.technology";
+const IP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn create_moonpay_url(
     currency_code: &str,
@@ -65,6 +75,31 @@ fn create_moonpay_url(
 
 pub struct MoonpayProvider {
     breez_server: Arc<BreezServer>,
+    http_client: Arc<dyn HttpClient>,
+    identity_pubkey: String,
+}
+
+async fn lookup_ip<T: FromStr>(http_client: &dyn HttpClient, url: &str) -> Option<T> {
+    let response = match timeout(IP_LOOKUP_TIMEOUT, http_client.get(url.to_string(), None)).await {
+        Ok(Ok(response)) if response.is_success() => response,
+        Ok(Ok(response)) => {
+            debug!("IP lookup at {url} returned status {}", response.status);
+            return None;
+        }
+        Ok(Err(e)) => {
+            debug!("IP lookup at {url} failed: {e}");
+            return None;
+        }
+        Err(_) => {
+            debug!("IP lookup at {url} timed out");
+            return None;
+        }
+    };
+    let ip = response.body.trim().parse().ok();
+    if ip.is_none() {
+        debug!("IP lookup at {url} returned an invalid address");
+    }
+    ip
 }
 
 /// Formats `amount` (base units at `decimals`) as a decimal string with
@@ -89,8 +124,16 @@ fn format_decimal_amount(amount: u128, decimals: u32, precision: u32) -> String 
 }
 
 impl MoonpayProvider {
-    pub fn new(breez_server: Arc<BreezServer>) -> Self {
-        Self { breez_server }
+    pub fn new(
+        breez_server: Arc<BreezServer>,
+        http_client: Arc<dyn HttpClient>,
+        identity_pubkey: String,
+    ) -> Self {
+        Self {
+            breez_server,
+            http_client,
+            identity_pubkey,
+        }
     }
 
     pub async fn buy_bitcoin(
@@ -136,11 +179,22 @@ impl MoonpayProvider {
 
     async fn sign(&self, url: &Url) -> Result<String> {
         let config = moonpay_config();
-        let mut signer = self.breez_server.get_signer_client().await;
+        let (ipv4, ipv6) = futures::future::join(
+            lookup_ip::<Ipv4Addr>(self.http_client.as_ref(), IPV4_LOOKUP_URL),
+            lookup_ip::<Ipv6Addr>(self.http_client.as_ref(), IPV6_LOOKUP_URL),
+        )
+        .await;
+        if ipv4.is_none() && ipv6.is_none() {
+            warn!("Signing MoonPay URL without a client IP address");
+        }
+        let mut signer = self.breez_server.get_signer_client().await?;
         let signed_url = signer
             .sign_url(SignUrlRequest {
                 base_url: config.base_url.clone(),
-                query_string: format!("?{}", url.query().unwrap()),
+                query_string: format!("?{}", url.query().unwrap_or_default()),
+                ipv4: ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
+                ipv6: ipv6.map(|ip| ip.to_string()).unwrap_or_default(),
+                pubkey: self.identity_pubkey.clone(),
             })
             .await?
             .into_inner()
@@ -150,104 +204,4 @@ impl MoonpayProvider {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use macros::async_test_all;
-    use std::collections::HashMap;
-
-    use crate::buy::moonpay::{
-        CURRENCY_BTC, CURRENCY_USDC_SOLANA, create_moonpay_url, format_decimal_amount,
-        moonpay_config,
-    };
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    #[async_test_all]
-    async fn test_sign_moonpay_url() -> Result<(), Box<dyn std::error::Error>> {
-        let wallet_address = "a wallet address".to_string();
-        let quote_amount = "a quote amount".to_string();
-        let config = moonpay_config();
-
-        let url = create_moonpay_url(CURRENCY_BTC, &wallet_address, Some(&quote_amount), None)?;
-
-        let query_pairs = url.query_pairs().into_owned().collect::<HashMap<_, _>>();
-        assert_eq!(url.host_str(), Some("buy.moonpay.io"));
-        assert_eq!(url.path(), "/");
-        assert_eq!(query_pairs.get("apiKey"), Some(&config.api_key));
-        assert_eq!(
-            query_pairs.get("currencyCode").map(String::as_str),
-            Some(CURRENCY_BTC)
-        );
-        assert_eq!(query_pairs.get("colorCode"), Some(&config.color_code));
-        assert_eq!(query_pairs.get("theme"), Some(&config.theme));
-        assert_eq!(query_pairs.get("redirectURL"), Some(&config.redirect_url));
-        assert!(!query_pairs.contains_key("lockAmount"));
-        assert_eq!(query_pairs.get("walletAddress"), Some(&wallet_address));
-        assert_eq!(query_pairs.get("quoteCurrencyAmount"), Some(&quote_amount),);
-        Ok(())
-    }
-
-    #[async_test_all]
-    async fn test_sign_moonpay_url_with_redirect() -> Result<(), Box<dyn std::error::Error>> {
-        let wallet_address = "a wallet address".to_string();
-        let quote_amount = "a quote amount".to_string();
-        let redirect_url = "https://test.moonpay.url/receipt".to_string();
-        let config = moonpay_config();
-
-        let url = create_moonpay_url(
-            CURRENCY_BTC,
-            &wallet_address,
-            Some(&quote_amount),
-            Some(&redirect_url),
-        )?;
-
-        let query_pairs = url.query_pairs().into_owned().collect::<HashMap<_, _>>();
-        assert_eq!(url.host_str(), Some("buy.moonpay.io"));
-        assert_eq!(url.path(), "/");
-        assert_eq!(query_pairs.get("apiKey"), Some(&config.api_key));
-        assert_eq!(
-            query_pairs.get("currencyCode").map(String::as_str),
-            Some(CURRENCY_BTC)
-        );
-        assert_eq!(query_pairs.get("colorCode"), Some(&config.color_code));
-        assert_eq!(query_pairs.get("theme"), Some(&config.theme));
-        assert_eq!(query_pairs.get("redirectURL"), Some(&redirect_url));
-        assert!(!query_pairs.contains_key("lockAmount"));
-        assert_eq!(query_pairs.get("walletAddress"), Some(&wallet_address));
-        assert_eq!(query_pairs.get("quoteCurrencyAmount"), Some(&quote_amount),);
-        Ok(())
-    }
-
-    #[async_test_all]
-    async fn test_sign_moonpay_url_usdc_solana() -> Result<(), Box<dyn std::error::Error>> {
-        let wallet_address = "a solana address".to_string();
-        let quote_amount = "12.34".to_string();
-
-        let url = create_moonpay_url(
-            CURRENCY_USDC_SOLANA,
-            &wallet_address,
-            Some(&quote_amount),
-            None,
-        )?;
-
-        let query_pairs = url.query_pairs().into_owned().collect::<HashMap<_, _>>();
-        assert_eq!(
-            query_pairs.get("currencyCode").map(String::as_str),
-            Some(CURRENCY_USDC_SOLANA)
-        );
-        assert_eq!(query_pairs.get("walletAddress"), Some(&wallet_address));
-        assert_eq!(query_pairs.get("quoteCurrencyAmount"), Some(&quote_amount));
-        Ok(())
-    }
-
-    #[async_test_all]
-    async fn test_format_decimal_amount() {
-        assert_eq!(format_decimal_amount(12_340_000, 6, 2), "12.34");
-        assert_eq!(format_decimal_amount(5_000_000, 6, 2), "5.00");
-        assert_eq!(format_decimal_amount(12_345_678, 6, 2), "12.34");
-        assert_eq!(format_decimal_amount(7, 6, 2), "0.00");
-        assert_eq!(format_decimal_amount(1_234, 2, 2), "12.34");
-        assert_eq!(format_decimal_amount(5, 0, 2), "5.00");
-        assert_eq!(format_decimal_amount(1_299, 2, 0), "12");
-    }
-}
+pub(crate) mod tests;

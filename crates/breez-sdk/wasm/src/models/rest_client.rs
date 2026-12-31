@@ -84,9 +84,9 @@ impl breez_sdk_spark::RestClient for WasmRestClient {
 
 #[wasm_bindgen(typescript_custom_section)]
 const EVENT_INTERFACE: &'static str = r#"export interface RestClient {
-    getRequest(url: string, headers?: Record<string, string>): Promise<RestResponse>;
-    postRequest(url: string, headers?: Record<string, string>, body?: string): Promise<RestResponse>;
-    deleteRequest(url: string, headers?: Record<string, string>, body?: string): Promise<RestResponse>;
+    getRequest(url: string, headers?: { [key: string]: string }): Promise<RestResponse>;
+    postRequest(url: string, headers?: { [key: string]: string }, body?: string): Promise<RestResponse>;
+    deleteRequest(url: string, headers?: { [key: string]: string }, body?: string): Promise<RestResponse>;
 }"#;
 
 #[wasm_bindgen]
@@ -124,7 +124,7 @@ fn headers_to_js_value(
     match headers {
         Some(map) => {
             let js_obj = js_sys::Object::new();
-            for (key, value) in map.iter() {
+            for (key, value) in &map {
                 js_sys::Reflect::set(&js_obj, &JsValue::from_str(key), &JsValue::from_str(value))
                     .map_err(js_error_to_service_connectivity_error)?;
             }

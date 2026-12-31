@@ -12,7 +12,22 @@ If you're building a mobile or desktop wallet, stay on the [default configuratio
 
 When the server must not be able to send payments on its own, this configuration pairs with [Client signing](client_signing.md): the user reviews and signs each payment on their side, and the build and publish steps are stateless, so they fit the per-request lifecycle.
 
+## Storage
+
+Use the [PostgreSQL](customizing.md#with-postgres-backend) or [MySQL](customizing.md#with-mysql-backend) backend in this configuration. Both keep every user's wallet in one database and separate them by the wallet's identity public key.
+
+Each SDK built with its own PostgreSQL or MySQL storage opens its own pool. To build per request, set the storage once on a [Shared SDK Context](customizing.md#with-shared-context) instead of on each builder.
+
+<div class="warning">
+<h4>Developer note</h4>
+
+Do not use the default file-based storage ({{#name with_default_storage}}) to hold more than one user's wallet. It is meant for apps with a single wallet, such as a mobile or desktop wallet.
+
+</div>
+
 ## Selecting the configuration
+
+**Note:** React Native and Flutter build apps rather than services, so the examples on this page do not cover them.
 
 Build the config with {{#name default_server_config}} instead of {{#name default_config}}:
 
@@ -32,7 +47,8 @@ None of the following per-instance background work is started when {{#name backg
 - **Unilateral exit data collector** does not run, so the data a [unilateral exit](recover_funds.md) needs is not collected in the background. {{#name sync_wallet}} collects it instead; see below.
 - **Lightning-address recovery**: the SDK does not refresh the registered lightning address on startup.
 - **Spark private-mode init**: the [{{#name private_enabled_default}}](./config.md#private-mode-enabled-by-default) preset is **not** applied automatically on first startup; you must opt in once via {{#name update_user_settings}} (see [User settings](user_settings.md)).
-- **Flashnet conversion refunder**: no periodic refund pass for failed token conversions.
+- **Flashnet conversion refunder**: no periodic pass that settles token conversions still in progress.
+- **Cash App purchases**: {{#name buy_bitcoin}} with {{#enum BuyBitcoinRequest::CashApp}} returns an error, because a background monitor tracks the order until its funds arrive.
 - **Stable Balance** is not supported in this configuration because its conversion worker is a background service. Do not rely on automatic Bitcoin-to-token conversion on receive, activation/deactivation conversion, or other Stable Balance background behavior in this configuration.
 
 Explicit operations such as {{#name sync_wallet}}, {{#name claim_deposit}}, {{#name list_unclaimed_deposits}}, {{#name refund_deposit}}, and {{#name refund_pending_conversions}} continue to work and are the intended entry points in this configuration.
@@ -56,6 +72,8 @@ The {{#enum SdkEvent::Synced}} event pattern documented in [Listening to events]
 
 {{#name sync_wallet}} is also what keeps [unilateral exit](recover_funds.md) possible here. The data that makes a leaf exitable without the Spark operators is normally collected by a background task, which does not exist in this configuration, so the sync collects it instead: any leaf still missing a chain is attempted before the sync returns. Every sync pays a scan of the stored leaves for this, plus a round trip to the operators on the syncs that find leaves needing one.
 
+If a process stops while {{#name optimize_leaves}} is running, the funds of the swap it was making cannot be spent. Call {{#name sync_wallet}} for that wallet once the process is running again: the first sync after a start finishes a swap that went through. If the funds are still blocked, call {{#name sync_wallet}} once more when 5 minutes have passed since the stop, which frees them.
+
 ### Claiming on-chain deposits
 
 SDKs in this configuration do not run the periodic deposit detection and claim sweep that the default configuration runs. When your webhook or chain watcher observes a relevant on-chain deposit, handle it explicitly:
@@ -75,7 +93,7 @@ If [{{#name stable_balance_config}}](./config.md#stable-balance-configuration) i
 
 **Only relevant if your deployment uses [token conversions](token_conversion.md).** If you don't issue or convert tokens, skip this section.
 
-The flashnet conversion refunder doesn't run in the background here. If you do use tokens, your host needs to drive {{#name refund_pending_conversions}} per affected wallet so failed conversions get refunded. A practical pattern is to track which wallets have pending conversions (e.g. by recording them when a conversion fails) and to run the refund pass for just those wallets on a cadence you control, not to spin up an SDK per wallet every minute regardless.
+The flashnet conversion refunder doesn't run in the background here. If you do use tokens, your host needs to drive {{#name refund_pending_conversions}} per affected wallet so conversions still in progress when a call returned get recorded as delivered or refunded. One whose order has not settled after a day is marked {{#enum ConversionStatus::RefundNeeded}}. A practical pattern is to track which wallets have pending conversions (e.g. by recording them when a conversion fails) and to run the refund pass for just those wallets on a cadence you control, not to spin up an SDK per wallet every minute regardless.
 
 ### One-time setup: Spark private mode
 
@@ -156,11 +174,9 @@ When a wallet is first registered, run a one-time setup pass to apply the settin
 
 This configuration normally pairs with shared resources across every per-request SDK. Each of the following is documented in [Customizing the SDK](customizing.md):
 
-- [PostgreSQL Backend](customizing.md#with-postgres-backend): shared DB pool for storage, tree, and token stores.
-- [MySQL Backend](customizing.md#with-mysql-backend): same for MySQL.
+- [PostgreSQL Backend](customizing.md#with-postgres-backend) or [MySQL Backend](customizing.md#with-mysql-backend): [required](#storage) here, and shares one DB pool for storage, tree, and token stores.
 - [Shared REST Chain Service](customizing.md#with-shared-rest-chain-service): one pooled HTTP client instead of one per SDK.
-- [SSP Connection Manager](customizing.md#with-ssp-connection-manager): share the SSP HTTP client across SDKs.
-- [Connection Manager](customizing.md#with-connection-manager): share gRPC channels to the Spark operators across SDKs.
+- [Shared SDK Context](customizing.md#with-shared-context): share the PostgreSQL or MySQL pool, the SSP HTTP client and the gRPC channels to the Spark operators across SDKs.
 
 Pair {{#name default_server_config}} with all of these shared resources: sharing the DB pool, chain service, SSP HTTP client, and gRPC channels across SDKs is the intended deployment shape.
 

@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use anyhow::Result;
 use bitcoin::{Address, Txid};
-use breez_sdk_itest::{Environment, env, wait_for_balance};
+use breez_sdk_itest::{Environment, POLL, env, wait_for_balance};
 use breez_sdk_spark::{
     GetInfoRequest, GetPaymentRequest, PaymentMethod, PaymentRequest, PaymentStatus, PaymentType,
     PrepareSendPaymentRequest, ReceivePaymentMethod, ReceivePaymentRequest, SendPaymentRequest,
@@ -13,7 +13,7 @@ use breez_sdk_spark::{
 };
 use rstest::rstest;
 use sspd_lib::coop_exit::coop_exit_fees;
-use sspd_lib::fees::MIN_FEE_RATE_SAT_PER_KW;
+use sspd_lib::fees::MIN_FEE_RATE;
 use sspd_lib::static_deposit::claim_fee_sats;
 use tokio::time::{Duration, Instant, sleep};
 use tracing::info;
@@ -21,7 +21,7 @@ use tracing::info;
 /// The SSP's coop-exit fee for one amount leaf, at the floor rate it quotes on
 /// regtest, where bitcoind has no fee history for `estimatesmartfee`.
 fn single_leaf_fee_sats() -> u64 {
-    let fees = coop_exit_fees(1, MIN_FEE_RATE_SAT_PER_KW);
+    let fees = coop_exit_fees(1, MIN_FEE_RATE);
     fees.l1_broadcast_fee_sats
         .saturating_add(fees.user_fee_sats)
 }
@@ -52,13 +52,11 @@ async fn test_coop_exit_withdraw_local(#[future] env: Result<Environment>) -> Re
     let env = env.await?;
     let local = env.local().create_wallet_with_side_channel().await?;
 
-    // Private mode hides the user's leaves from non-owners; the SSP reads their
-    // values over the operators' internal query, which ignores privacy, so the exit
-    // needs no read access from the wallet.
-    local
-        .spark_wallet
-        .update_wallet_settings(Some(true), None)
-        .await?;
+    // Private mode, on by default, hides the user's leaves from non-owners; the SSP
+    // reads their values over the operators' internal query, which ignores privacy,
+    // so the exit needs no read access from the wallet. The SDK turns it on at
+    // connect, and `send_payment` waits for that: setting it here as well races
+    // that first write, which the operators can reject as a duplicate.
 
     let faucet = env.faucet()?;
     let deposit_addr = local
@@ -71,10 +69,7 @@ async fn test_coop_exit_withdraw_local(#[future] env: Result<Environment>) -> Re
     // The claim fee comes off the deposit, so funding it on top credits exactly
     // `CREDIT_SATS` at the floor fee rate.
     faucet
-        .fund_address(
-            &deposit_addr,
-            CREDIT_SATS + claim_fee_sats(MIN_FEE_RATE_SAT_PER_KW),
-        )
+        .fund_address(&deposit_addr, CREDIT_SATS + claim_fee_sats(MIN_FEE_RATE))
         .await?;
     env.local().fixtures().bitcoind.generate_blocks(1).await?;
     let funded = wait_for_balance(&local.sdk, Some(1), None, 180).await?;
@@ -201,7 +196,7 @@ async fn test_coop_exit_withdraw_local(#[future] env: Result<Environment>) -> Re
         if Instant::now() >= deadline {
             anyhow::bail!("coop exit did not broadcast + claim within 300s");
         }
-        sleep(Duration::from_secs(3)).await;
+        sleep(POLL).await;
     };
     info!("coop exit complete: tx {coop_exit_txid}, SSP claimed the user's leaves");
 

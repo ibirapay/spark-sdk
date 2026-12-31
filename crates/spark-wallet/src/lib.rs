@@ -1,3 +1,12 @@
+#![warn(unreachable_pub)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        reason = "an overflow in a test is a failed assertion"
+    )
+)]
+
 mod config;
 mod deployment;
 mod error;
@@ -16,47 +25,47 @@ pub use model::*;
 pub use spark::operator::rpc::spark::PreimageRequestRole;
 pub use spark::operator::{OperatorConfig, OperatorError, OperatorPoolConfig};
 pub use spark::{
-    Identifier, Network,
+    GIT_VERSION, Identifier, Network,
     address::{SparkAddress, SparkAddressPaymentType},
     header_provider::*,
     operator::rpc::{BalancedConnectionManager, ConnectionManager, DefaultConnectionManager},
     services::{
-        ConfirmedExitNode, CoopExitFeeQuote, CoopExitSpeedFeeQuote, CpfpChild, CpfpInput,
-        ExitChainState, ExitNodeConfirmation, ExitRefund, ExitRefundState, ExitSpeed, Fee,
-        FreezeIssuerTokenResponse, InvoiceDescription, LeafSplitDraft, LeafSplitPlan,
-        LeafSplitService, LightningReceivePayment, LightningSendPayment, LightningSendStatus,
-        MIN_RELAY_FEE_SAT_PER_VBYTE, Preimage, PreimageRequestStatus, PreimageRequestWithTransfer,
-        ReceiverTokenOutput, ServiceError, SingleUseDepositAddress, SplitLeafResult,
-        StaticDepositAddress, SubmittedLeafSplit, TokenInputs, TokenMintInput, TokenOutputToSpend,
-        TokenTransaction, TokenTransactionStatus, TokenTransferInput, TransferId, TransferObserver,
-        TransferObserverError, TransferStatus, TransferTokenOutput, TransferType,
-        UnilateralExitPlan, UnilateralExitSelectedLeaf, UnilateralExitSkipReason,
-        UnilateralExitSkippedLeaf, Utxo, build_cpfp_child, compute_sweep_fee, csv_timelock,
-        p2tr_key_path_input_weight, p2wpkh_input_weight, walk_unilateral_exit_chain,
+        ConfirmedExitNode, CoopExitFeeQuote, CoopExitSpeedFeeQuote, CpfpChild, CpfpFundingStrategy,
+        CpfpInput, ExitChainState, ExitNodeConfirmation, ExitRefund, ExitRefundState, ExitSpeed,
+        Fee, FreezeIssuerTokenResponse, InvoiceDescription, InvoicePreimage,
+        LightningReceivePayment, LightningSendAmounts, LightningSendPayment, LightningSendStatus,
+        MIN_RELAY_FEE_SAT_PER_VBYTE, Preimage, PreimageRequestStatus, ReceiverTokenOutput,
+        ServiceError, SingleUseDepositAddress, StaticDepositAddress, TokenInputs, TokenMintInput,
+        TokenOutputToSpend, TokenTransaction, TokenTransactionStatus, TokenTransferInput,
+        TransferId, TransferObserver, TransferObserverError, TransferReceiver, TransferStatus,
+        TransferTokenOutput, TransferType, UnilateralExitPlan, UnilateralExitSelectedLeaf,
+        UnilateralExitSkipReason, UnilateralExitSkippedLeaf, Utxo, WithdrawalAddress,
+        build_cpfp_child, compute_sweep_fee, csv_timelock, p2tr_key_path_input_weight,
+        p2wpkh_input_weight, walk_unilateral_exit_chain,
     },
     session_store::*,
     signer::{
-        AggregateFrostRequest, BindLeafSplitKeysRequest, ClaimLeafInput, CommitAndSignFrostRequest,
-        CommittedFrostShare, DefaultSigner, DefaultSignerError, EncryptedSecret, FrostDerivation,
-        FrostJob, FrostShareResult, LeafKeyOverrideStore, LeafKeyOverrideStoreError,
-        LeafSigningKey, NewLeafKey, NonceStore, OperatorPackage, OperatorRecipient,
-        PrepareClaimRequest, PrepareLeafSplitKeysRequest, PrepareLightningReceiveRequest,
+        AggregateFrostRequest, ClaimLeafInput, CommitAndSignFrostRequest, CommittedFrostShare,
+        DefaultSigner, DefaultSignerError, EncryptedSecret, FrostAdaptor, FrostDerivation,
+        FrostJob, FrostShareResult, LeafSigningKey, NewLeafKey, NonceStore, OperatorPackage,
+        OperatorRecipient, PrepareClaimRequest, PrepareLightningReceiveRequest,
         PrepareStaticDepositClaimRequest, PrepareStaticDepositRequest,
-        PrepareTokenTransactionRequest, PrepareTransferRequest, PreparedClaim, PreparedFrostNonce,
-        PreparedLeafSplitKeys, PreparedLightningReceive, PreparedStaticDeposit,
-        PreparedStaticDepositClaim, PreparedTokenTransaction, PreparedTransfer, SecretShare,
-        SecretSource, SecretToSplit, SignFrostRequest, SignSparkInvoiceRequest,
-        SignStaticDepositRefundRequest, SignWatchtowerExitRecoveryRequest, SignedSparkInvoice,
-        Signer, SignerError, SparkInvoiceKind, SparkSigner, SparkSignerAdapter,
+        PrepareTokenTransactionRequest, PrepareTransferRequest, PreparedClaim,
+        PreparedLightningReceive, PreparedStaticDeposit, PreparedStaticDepositClaim,
+        PreparedTokenTransaction, PreparedTransfer, SecretShare, SecretSource, SignFrostRequest,
+        SignSparkInvoiceRequest, SignStaticDepositRefundRequest, SignWatchtowerExitRecoveryRequest,
+        SignedSparkInvoice, Signer, SignerError, SparkInvoiceKind, SparkSigner, SparkSignerAdapter,
         StartStaticDepositRefundRequest, StartWatchtowerExitRecoveryRequest,
         StartedStaticDepositRefund, StartedWatchtowerExitRecovery, TokenTransactionKind,
         TransferLeafInput, VerifiableSecretShare, account_master_key, default_account_number,
         identity_master_key, identity_public_key,
     },
+    silent_payment::{SilentPaymentAddress, SilentPaymentAddressError},
     ssp::*,
     token::{
-        BURN_PUBLIC_KEY, GetTokenOutputsFilter, InMemoryTokenOutputStore, MAX_TOKEN_TX_OUTPUTS,
-        NewTokenAllowance, PreparedTokenPackage, PreparedTokenPull, PreparedTokenReceiverOutput,
+        BURN_PUBLIC_KEY, GetTokenOutputsFilter, InMemoryTokenOutputStore,
+        MAX_TOKEN_EXTRA_METADATA_BYTES, MAX_TOKEN_TX_OUTPUTS, NewTokenAllowance,
+        PreparedTokenPackage, PreparedTokenPull, PreparedTokenReceiverOutput,
         PreparedTokenTransfer, PullReceiver, ReservationPurpose as TokenReservationPurpose,
         ReservationTarget, SelectionStrategy, TokenAllowance, TokenAllowanceFailure,
         TokenAllowanceQuery, TokenAllowanceRole, TokenAllowanceStatus, TokenMetadata,
@@ -77,6 +86,7 @@ pub use spark::{
     utils::frost::aggregate_frost,
     utils::{
         paging::{Order, PagingFilter, PagingResult},
+        store_clock::StoreInstant,
         transactions::is_ephemeral_anchor_output,
     },
 };
@@ -99,8 +109,6 @@ pub use spark::token::tests as token_store_tests;
 
 #[cfg(feature = "test-utils")]
 pub use spark::services::Transfer;
-pub use spark::ssp::{
-    InstantStaticDepositPlan, InstantStaticDepositQuote, InstantStaticDepositQuoteResult,
-    RequestHistoryFilter, RequestLightningReceiveInput, RequestLightningSendInput, RequestPage,
-    RequestRecord, ServiceProvider,
-};
+
+#[cfg(feature = "test-utils")]
+pub use spark::ssp::ServiceProviderError;

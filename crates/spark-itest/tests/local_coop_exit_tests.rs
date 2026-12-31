@@ -6,9 +6,8 @@ use spark::session_store::InMemorySessionStore;
 use spark::signer::{Signer, SparkSigner, SparkSignerAdapter};
 use spark::ssp::ServiceProvider;
 use spark_itest::fixtures::setup::{TestFixtures, create_test_signer_alice};
-use spark_wallet::{RetryConfig, ServiceProviderConfig};
 use sspd_lib::coop_exit::coop_exit_fees;
-use sspd_lib::fees::MIN_FEE_RATE_SAT_PER_KW;
+use sspd_lib::fees::MIN_FEE_RATE;
 use tracing::info;
 
 const WITHDRAWAL_ADDRESS: &str = "bcrt1qqxhsts0qkmhkgwvl5j03zw7gry4z56mm993s0z";
@@ -19,19 +18,13 @@ struct QuoteFixture {
 }
 
 async fn setup_quote_fixture() -> Result<QuoteFixture> {
-    let fixtures = TestFixtures::new().await?;
-    let sspd = fixtures.sspd().await?;
+    let fixtures = TestFixtures::builder().with_sspd().build().await?;
+    let sspd = fixtures.sspd();
     sspd.wait_for_pool(&fixtures.bitcoind, 1, Duration::from_secs(600))
         .await
         .context("waiting for the daemon to stock its pool")?;
 
-    let ssp_config = ServiceProviderConfig {
-        base_url: sspd.base_url.clone(),
-        schema_endpoint: Some("graphql/spark/rc".to_string()),
-        identity_public_key: sspd.identity_public_key,
-        user_agent: Some("spark-itest/0.1.0".to_string()),
-        retry_config: RetryConfig::default(),
-    };
+    let ssp_config = sspd.service_provider_config();
     let signer: Arc<dyn Signer> = Arc::new(create_test_signer_alice());
     let spark_signer: Arc<dyn SparkSigner> = Arc::new(SparkSignerAdapter::new(signer));
     let ssp = ServiceProvider::new(
@@ -67,7 +60,7 @@ async fn test_coop_exit_quote_matches_the_fee_model() -> Result<()> {
             .ssp
             .get_coop_exit_fee_quote(leaf_ids(leaves), WITHDRAWAL_ADDRESS)
             .await?;
-        let expected = coop_exit_fees(leaves as u64, MIN_FEE_RATE_SAT_PER_KW);
+        let expected = coop_exit_fees(leaves as u64, MIN_FEE_RATE);
         let expected_total = expected
             .l1_broadcast_fee_sats
             .saturating_add(expected.user_fee_sats);

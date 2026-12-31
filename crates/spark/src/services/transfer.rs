@@ -17,7 +17,8 @@ use crate::services::models::{
 };
 use crate::services::{TransferId, TransferObserver, TransferStatus};
 use crate::signer::EncryptedSecret;
-use crate::signer::LeafSigningKey;
+use crate::signer::{FrostAdaptor, LeafSigningKey};
+use crate::utils::backoff_delay_ms;
 use crate::utils::paging::{PagingFilter, PagingResult, pager};
 use crate::utils::refund::{SignRefundsParams, SignedRefundTransactions, sign_refunds};
 use crate::utils::tagged_hasher::TaggedHasher;
@@ -129,7 +130,7 @@ impl ClaimLocks {
                 lock: Arc::new(ClaimLock::new(None)),
                 holders: 0,
             });
-        entry.holders += 1;
+        entry.holders = entry.holders.saturating_add(1);
 
         ClaimLockGuard {
             claim_locks: self,
@@ -149,7 +150,7 @@ impl ClaimLocks {
         let Some(entry) = locks.get_mut(transfer_id) else {
             return;
         };
-        entry.holders -= 1;
+        entry.holders = entry.holders.saturating_sub(1);
         if entry.holders == 0 {
             locks.remove(transfer_id);
         }
@@ -243,6 +244,10 @@ impl TransferService {
 
         self.notify_before_send_transfer(transfer_id, receiver_id, leaves, None)
             .await?;
+        let cpfp_adaptor = FrostAdaptor {
+            public_key: *adaptor_public_key,
+            v2: self.spark_signer.supports_adaptor_v2(),
+        };
         let mut prepared = self
             .prepare_transfer_request(
                 transfer_id,
@@ -250,7 +255,7 @@ impl TransferService {
                 receiver_id,
                 None,
                 None,
-                Some(adaptor_public_key),
+                Some(cpfp_adaptor),
             )
             .await?;
         if let Some(package) = prepared.transfer_request.transfer_package.as_mut() {
@@ -268,6 +273,7 @@ impl TransferService {
                     adaptor_public_key: adaptor_public_key.serialize().to_vec(),
                     direct_adaptor_public_key: Vec::new(),
                     direct_from_cpfp_adaptor_public_key: Vec::new(),
+                    adaptor_v2: cpfp_adaptor.v2,
                 }),
                 primary_transfer_id: primary_transfer_id.to_string(),
             })
@@ -292,12 +298,11 @@ impl TransferService {
         self.notify_before_send_transfer(transfer_id, receiver_id, leaves, spark_invoice.as_ref())
             .await?;
 
-        let prepared = match prepared {
-            Some(prepared) => prepared,
-            None => {
-                let request = self.build_prepare_transfer_request(transfer_id, leaves, receiver_id);
-                self.spark_signer.prepare_transfer(request).await?
-            }
+        let prepared = if let Some(prepared) = prepared {
+            prepared
+        } else {
+            let request = self.build_prepare_transfer_request(transfer_id, leaves, receiver_id);
+            self.spark_signer.prepare_transfer(request).await?
         };
         let prepared_package = self
             .assemble_transfer_package(leaves, receiver_id, None, None, prepared)
@@ -492,7 +497,7 @@ impl TransferService {
         leaf_key_tweaks: &[LeafKeyTweak],
         receiver_public_key: &PublicKey,
         payment_hash: Option<&sha256::Hash>,
-        cpfp_adaptor_public_key: Option<&PublicKey>,
+        cpfp_adaptor: Option<FrostAdaptor>,
         prepared: PreparedTransfer,
     ) -> Result<PreparedTransferPackage, ServiceError> {
         if leaf_key_tweaks.is_empty() {
@@ -539,7 +544,7 @@ impl TransferService {
             receiver_pubkey: receiver_public_key,
             payment_hash,
             network: self.network,
-            cpfp_adaptor_public_key,
+            cpfp_adaptor,
         })
         .await?;
 
@@ -547,15 +552,15 @@ impl TransferService {
             delegation_intent: None,
             leaves_to_send: cpfp_signed_tx
                 .iter()
-                .map(|l| l.try_into())
+                .map(std::convert::TryInto::try_into)
                 .collect::<Result<Vec<_>, _>>()?,
             direct_leaves_to_send: direct_signed_tx
                 .iter()
-                .map(|l| l.try_into())
+                .map(std::convert::TryInto::try_into)
                 .collect::<Result<Vec<_>, _>>()?,
             direct_from_cpfp_leaves_to_send: direct_from_cpfp_signed_tx
                 .iter()
-                .map(|l| l.try_into())
+                .map(std::convert::TryInto::try_into)
                 .collect::<Result<Vec<_>, _>>()?,
             key_tweak_package: prepared
                 .operator_packages
@@ -601,7 +606,7 @@ impl TransferService {
         receiver_public_key: &PublicKey,
         payment_hash: Option<&sha256::Hash>,
         expiry_time: Option<SystemTime>,
-        cpfp_adaptor_public_key: Option<&PublicKey>,
+        cpfp_adaptor: Option<FrostAdaptor>,
     ) -> Result<PreparedTransferRequest, ServiceError> {
         let request = self.build_prepare_transfer_request(transfer_id, leaves, receiver_public_key);
         let prepared = self.spark_signer.prepare_transfer(request).await?;
@@ -611,7 +616,7 @@ impl TransferService {
             receiver_public_key,
             payment_hash,
             expiry_time,
-            cpfp_adaptor_public_key,
+            cpfp_adaptor,
             prepared,
         )
         .await
@@ -625,7 +630,7 @@ impl TransferService {
         receiver_public_key: &PublicKey,
         payment_hash: Option<&sha256::Hash>,
         expiry_time: Option<SystemTime>,
-        cpfp_adaptor_public_key: Option<&PublicKey>,
+        cpfp_adaptor: Option<FrostAdaptor>,
         prepared: PreparedTransfer,
     ) -> Result<PreparedTransferRequest, ServiceError> {
         let prepared_package = self
@@ -633,7 +638,7 @@ impl TransferService {
                 leaves,
                 receiver_public_key,
                 payment_hash,
-                cpfp_adaptor_public_key,
+                cpfp_adaptor,
                 prepared,
             )
             .await?;
@@ -690,15 +695,14 @@ impl TransferService {
         transfer: &Transfer,
         config: Option<ClaimTransferConfig>,
     ) -> Result<Vec<TreeNode>, ServiceError> {
-        let (mut permit, waited) = match claim_lock.lock.try_lock() {
-            Ok(permit) => (permit, false),
-            Err(_) => {
-                debug!(
-                    "Claim already in flight for transfer {}, waiting for it",
-                    transfer.id
-                );
-                (claim_lock.lock.lock().await, true)
-            }
+        let (mut permit, waited) = if let Ok(permit) = claim_lock.lock.try_lock() {
+            (permit, false)
+        } else {
+            debug!(
+                "Claim already in flight for transfer {}, waiting for it",
+                transfer.id
+            );
+            (claim_lock.lock.lock().await, true)
         };
 
         if let Some(leaves) = permit.as_ref() {
@@ -739,7 +743,7 @@ impl TransferService {
             // Introduce an exponential backoff delay before retrying.
             if retry_count > 0 {
                 let delay_ms =
-                    (config.base_delay_ms * 2u64.pow(retry_count - 1)).min(config.max_delay_ms);
+                    backoff_delay_ms(config.base_delay_ms, retry_count, config.max_delay_ms);
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
 
@@ -759,7 +763,7 @@ impl TransferService {
                     {
                         return Ok(leaves);
                     }
-                    retry_count += 1;
+                    retry_count = retry_count.saturating_add(1);
                 }
             }
         }
@@ -768,9 +772,7 @@ impl TransferService {
     /// Single claim attempt: verify, prepare leaves, and run the 3-step claim flow.
     async fn try_claim_transfer(&self, transfer: &Transfer) -> Result<Vec<TreeNode>, ServiceError> {
         let leaf_key_map = self.verify_pending_transfer(transfer).await?;
-        let leaves_to_claim = self
-            .prepare_leaves_for_claiming(transfer, &leaf_key_map)
-            .await?;
+        let leaves_to_claim = self.prepare_leaves_for_claiming(transfer, &leaf_key_map)?;
         self.claim_transfer_with_leaves(transfer, leaves_to_claim)
             .await
     }
@@ -818,7 +820,8 @@ impl TransferService {
     }
 
     /// Pairs each leaf of `transfer` with the key it arrives under.
-    async fn prepare_leaves_for_claiming(
+    #[expect(clippy::unused_self)]
+    fn prepare_leaves_for_claiming(
         &self,
         transfer: &Transfer,
         leaf_key_map: &HashMap<TreeNodeId, EncryptedSecret>,
@@ -995,6 +998,7 @@ impl TransferService {
 
     /// Signs claim refund transactions operator-commits-first. The operator
     /// aggregates server-side during `claim_transfer`.
+    #[expect(clippy::too_many_lines)]
     async fn sign_claim_refunds(
         &self,
         leaves: &[LeafToClaim],
@@ -1194,7 +1198,7 @@ impl TransferService {
         let value = prevout.value.to_sat();
         let mut rungs: Vec<Transaction> = fees
             .iter()
-            .map(|fee| refund_rung_tx(refund_tx, value - fee))
+            .map(|fee| refund_rung_tx(refund_tx, value.saturating_sub(*fee)))
             .collect();
         if rungs.is_empty() {
             debug!("Leaf {leaf_id} is too small for a refund fee ladder");
@@ -1202,7 +1206,7 @@ impl TransferService {
         }
         let sighashes = rungs
             .iter()
-            .map(|rung| sighash_from_tx(rung, 0, prevout).map(|h| h.to_byte_array()))
+            .map(|rung| sighash_from_tx(rung, 0, prevout).map(bitcoin::hashes::Hash::to_byte_array))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
         let mut signatures = Vec::with_capacity(sighashes.len());
@@ -1250,6 +1254,7 @@ impl TransferService {
         })
     }
 
+    #[expect(clippy::unused_async)]
     pub async fn verify_pending_transfer(
         &self,
         transfer: &Transfer,
@@ -1271,13 +1276,10 @@ impl TransferService {
             let digest = sha256::Hash::hash(&payload);
             let message = bitcoin::secp256k1::Message::from_digest(digest.to_byte_array());
 
-            let signature = match transfer_leaf.signature {
-                Some(signature) => signature,
-                None => {
-                    return Err(ServiceError::Generic(
-                        "Transfer leaf signature is missing".to_string(),
-                    ));
-                }
+            let Some(signature) = transfer_leaf.signature else {
+                return Err(ServiceError::Generic(
+                    "Transfer leaf signature is missing".to_string(),
+                ));
             };
             // Verify the signature (signature is already a Signature type in TransferLeaf)
             secp.verify_ecdsa(&message, &signature, &transfer.sender_identity_public_key)
@@ -1296,6 +1298,7 @@ impl TransferService {
     async fn query_transfers_inner(
         &self,
         transfer_ids: &[TransferId],
+        types: Vec<i32>,
         paging: PagingFilter,
     ) -> Result<PagingResult<Transfer>, ServiceError> {
         trace!(
@@ -1309,7 +1312,10 @@ impl TransferService {
             .client
             .query_all_transfers(TransferFilter {
                 order: order.into(),
-                transfer_ids: transfer_ids.iter().map(|id| id.to_string()).collect(),
+                transfer_ids: transfer_ids
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect(),
                 participant: Some(Participant::SenderOrReceiverIdentityPublicKey(
                     self.spark_signer
                         .get_identity_public_key()
@@ -1318,14 +1324,9 @@ impl TransferService {
                         .to_vec(),
                 )),
                 network: self.network.to_proto_network() as i32,
-                limit: paging.limit as i64,
-                offset: paging.offset as i64,
-                types: vec![
-                    operator_rpc::spark::TransferType::Transfer.into(),
-                    operator_rpc::spark::TransferType::PreimageSwap.into(),
-                    operator_rpc::spark::TransferType::CooperativeExit.into(),
-                    operator_rpc::spark::TransferType::UtxoSwap.into(),
-                ],
+                limit: paging.limit_i64(),
+                offset: paging.offset_i64(),
+                types,
                 ..Default::default()
             })
             .await?;
@@ -1342,11 +1343,20 @@ impl TransferService {
         transfer_ids: &[TransferId],
         paging: Option<PagingFilter>,
     ) -> Result<PagingResult<Transfer>, ServiceError> {
+        let types: Vec<i32> = vec![
+            operator_rpc::spark::TransferType::Transfer.into(),
+            operator_rpc::spark::TransferType::PreimageSwap.into(),
+            operator_rpc::spark::TransferType::CooperativeExit.into(),
+            operator_rpc::spark::TransferType::UtxoSwap.into(),
+        ];
         let transfers = match paging {
-            Some(paging) => self.query_transfers_inner(transfer_ids, paging).await?,
+            Some(paging) => {
+                self.query_transfers_inner(transfer_ids, types, paging)
+                    .await?
+            }
             None => {
                 pager(
-                    |f| self.query_transfers_inner(transfer_ids, f),
+                    |f| self.query_transfers_inner(transfer_ids, types.clone(), f),
                     PagingFilter::default(),
                 )
                 .await?
@@ -1375,8 +1385,8 @@ impl TransferService {
                         .serialize()
                         .to_vec(),
                 )),
-                offset: paging.offset as i64,
-                limit: paging.limit as i64,
+                offset: paging.offset_i64(),
+                limit: paging.limit_i64(),
                 network: self.network.to_proto_network() as i32,
                 ..Default::default()
             })
@@ -1427,8 +1437,8 @@ impl TransferService {
                         .serialize()
                         .to_vec(),
                 )),
-                offset: paging.offset as i64,
-                limit: paging.limit as i64,
+                offset: paging.offset_i64(),
+                limit: paging.limit_i64(),
                 ..Default::default()
             })
             .await?;
@@ -1491,6 +1501,24 @@ impl TransferService {
             None => Ok(None),
         }
     }
+
+    /// Queries the given transfers, whatever their type. One is absent from the
+    /// result when the operators do not know it or its record could not be read.
+    pub async fn query_transfers_by_id(
+        &self,
+        transfer_ids: &[TransferId],
+    ) -> Result<Vec<Transfer>, ServiceError> {
+        // A filter without ids matches every transfer of this identity.
+        if transfer_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transfers = pager(
+            |f| self.query_transfers_inner(transfer_ids, Vec::new(), f),
+            PagingFilter::default(),
+        )
+        .await?;
+        Ok(transfers.items)
+    }
 }
 
 fn first_output<'a>(
@@ -1518,353 +1546,4 @@ fn node_timelock(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use macros::async_test_all;
-
-    use super::{ClaimLocks, LeafToClaim, TransferId, TransferService, node_timelock};
-    use crate::Network;
-    use crate::operator::testing::unroutable_operator_pool;
-    use crate::services::LeafKeyTweak;
-    use crate::signer::testing::{RecordingSparkSigner, operator_commitments};
-    use crate::signer::{EncryptedSecret, FrostDerivation, LeafSigningKey, SparkSigner};
-    use crate::tree::TreeNodeId;
-    use crate::tree::tests::{create_test_leaf_held_under, create_test_tree_node};
-    use bitcoin::{
-        Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness,
-        absolute::LockTime, transaction::Version,
-    };
-
-    fn node_tx_with_sequence(sequence: Option<Sequence>) -> Transaction {
-        Transaction {
-            version: Version::non_standard(3),
-            lock_time: LockTime::ZERO,
-            input: sequence
-                .map(|sequence| TxIn {
-                    previous_output: OutPoint::null(),
-                    script_sig: ScriptBuf::new(),
-                    sequence,
-                    witness: Witness::new(),
-                })
-                .into_iter()
-                .collect(),
-            output: vec![TxOut {
-                value: Amount::from_sat(1000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        }
-    }
-
-    #[test]
-    fn reads_the_node_tx_timelock() {
-        let tx = node_tx_with_sequence(Some(Sequence::from_consensus(2000)));
-        assert_eq!(
-            node_timelock(&tx, &TreeNodeId::generate()).unwrap(),
-            Sequence::from_consensus(2000)
-        );
-    }
-
-    /// An out-of-range timelock is only warned about, so it must still be read
-    /// back rather than failing the leaf.
-    #[test]
-    fn reads_a_node_tx_timelock_above_the_protocol_max() {
-        let tx = node_tx_with_sequence(Some(Sequence::from_consensus(0xFFFF)));
-        assert_eq!(
-            node_timelock(&tx, &TreeNodeId::generate()).unwrap(),
-            Sequence::from_consensus(0xFFFF)
-        );
-    }
-
-    #[test]
-    fn rejects_a_node_tx_without_inputs() {
-        let tx = node_tx_with_sequence(None);
-        assert!(node_timelock(&tx, &TreeNodeId::generate()).is_err());
-    }
-
-    #[test]
-    fn claim_lock_serializes_claims_for_the_same_transfer() {
-        let claim_locks = ClaimLocks::default();
-        let transfer = TransferId::generate();
-
-        let claiming = claim_locks.acquire(&transfer);
-        let permit = claiming
-            .lock
-            .try_lock()
-            .expect("first claim should take the lock");
-
-        // A second trigger for the same transfer finds the claim in flight, so it
-        // waits for it rather than submitting a competing claim.
-        let contending = claim_locks.acquire(&transfer);
-        assert!(
-            contending.lock.try_lock().is_err(),
-            "a claim for a transfer already being claimed must not proceed"
-        );
-
-        // An unrelated transfer is unaffected.
-        let other = TransferId::generate();
-        assert!(
-            claim_locks.acquire(&other).lock.try_lock().is_ok(),
-            "an unrelated transfer should still be claimable"
-        );
-
-        // Once the in-flight claim finishes, the next trigger can claim again. This
-        // is what lets a failed claim be retried.
-        drop(permit);
-        assert!(
-            contending.lock.try_lock().is_ok(),
-            "the lock must be reusable once the in-flight claim finishes"
-        );
-    }
-
-    #[test]
-    fn claim_lock_is_released_only_once_no_claim_holds_it() {
-        let claim_locks = ClaimLocks::default();
-        let transfer = TransferId::generate();
-
-        let claiming = claim_locks.acquire(&transfer);
-        let waiter = claim_locks.acquire(&transfer);
-        assert_eq!(claim_locks.len(), 1);
-
-        // A claim finishing while another still holds the lock must leave it in place,
-        // otherwise the waiter would serialize against a lock nobody else can see and
-        // the coalescing would silently stop working.
-        drop(claiming);
-        assert_eq!(claim_locks.len(), 1, "lock dropped while still in use");
-
-        // The last claim to finish drops it, so the map does not grow without bound.
-        drop(waiter);
-        assert_eq!(claim_locks.len(), 0, "lock outlived the last claim");
-    }
-
-    #[test]
-    fn claim_lock_is_released_when_holders_finish_together() {
-        let claim_locks = ClaimLocks::default();
-        let transfer = TransferId::generate();
-
-        let first = claim_locks.acquire(&transfer);
-        let second = claim_locks.acquire(&transfer);
-        assert_eq!(claim_locks.len(), 1);
-
-        // Two claims finishing at once must still hand the lock back. Inferring the
-        // holder count from the Arc cannot see this: each guard releases its reference
-        // after it has already stopped looking at the map, so both can believe the other
-        // is still holding on and neither cleans up.
-        drop((first, second));
-
-        assert_eq!(
-            claim_locks.len(),
-            0,
-            "concurrent claims finishing together stranded their lock"
-        );
-    }
-
-    #[test]
-    fn waiters_see_the_outcome_published_by_the_winning_claim() {
-        let claim_locks = ClaimLocks::default();
-        let transfer = TransferId::generate();
-
-        let winner = claim_locks.acquire(&transfer);
-        let waiter = claim_locks.acquire(&transfer);
-
-        // A successful claim publishes its leaves before releasing the lock.
-        let mut permit = winner.lock.try_lock().expect("winner takes the lock");
-        *permit = Some(Vec::new());
-        drop(permit);
-
-        // The waiter reads them from the slot instead of asking the coordinator. An
-        // empty slot here would send it down the fallback path, re-fetching a result
-        // the process already holds.
-        let permit = waiter.lock.try_lock().expect("waiter takes the lock next");
-        assert!(
-            permit.is_some(),
-            "the winner's outcome must be visible to the claims that waited on it"
-        );
-    }
-
-    #[test]
-    fn cancelled_claim_releases_its_lock() {
-        let claim_locks = ClaimLocks::default();
-        let transfer = TransferId::generate();
-
-        // A claim's future can be dropped before it finishes. Releasing on drop is
-        // what keeps the map from growing for the lifetime of the service.
-        let cancelled = claim_locks.acquire(&transfer);
-        assert_eq!(claim_locks.len(), 1);
-        drop(cancelled);
-
-        assert_eq!(claim_locks.len(), 0, "a cancelled claim stranded its lock");
-    }
-
-    /// With the fee ladder on, a claim signs an anchorless cpfp refund and a
-    /// ladder of rungs spending it, each signed by the leaf key the refund pays.
-    #[async_test_all]
-    async fn a_claim_signs_a_refund_fee_ladder() {
-        use crate::utils::{fee_ladder::LADDER_RUNG_TABLE_VERSION, transactions::has_anchor};
-        use bitcoin::consensus::deserialize;
-        use bitcoin::hashes::Hash;
-        use bitcoin::secp256k1::{Message, Secp256k1, XOnlyPublicKey};
-
-        let signer: Arc<dyn SparkSigner> = Arc::new(RecordingSparkSigner::new());
-        let service = TransferService::new(
-            Arc::clone(&signer),
-            Network::Regtest,
-            2,
-            unroutable_operator_pool(&signer).await,
-            None,
-            true,
-        );
-        let incoming_key = signer
-            .get_public_key_for_leaf(&TreeNodeId::generate())
-            .await
-            .unwrap();
-        let leaf = LeafToClaim {
-            node: create_test_leaf_held_under("leaf", incoming_key),
-            incoming_key: EncryptedSecret::new(Vec::new()),
-        };
-
-        let (cpfp, direct, direct_from_cpfp) = service
-            .sign_claim_refunds(
-                std::slice::from_ref(&leaf),
-                &[operator_commitments(3).await],
-                &[operator_commitments(3).await],
-                &[operator_commitments(3).await],
-            )
-            .await
-            .unwrap();
-
-        let refund: bitcoin::Transaction = deserialize(&cpfp[0].raw_tx).unwrap();
-        assert!(!has_anchor(&refund));
-        let ladder = cpfp[0].refund_ladder.as_ref().expect("a ladder");
-        assert_eq!(ladder.rung_table_version, LADDER_RUNG_TABLE_VERSION);
-        assert!(!ladder.rungs.is_empty());
-        assert!(
-            direct
-                .iter()
-                .chain(&direct_from_cpfp)
-                .all(|job| job.refund_ladder.is_none()),
-            "only the cpfp refund carries a ladder"
-        );
-
-        let prevout = &refund.output[0];
-        let owner_key = XOnlyPublicKey::from_slice(&prevout.script_pubkey.as_bytes()[2..]).unwrap();
-        let secp = Secp256k1::verification_only();
-        let mut previous_fee = 0;
-        for rung in &ladder.rungs {
-            let rung: bitcoin::Transaction = deserialize(&rung.signed_tx).unwrap();
-            assert_eq!(rung.input[0].previous_output.txid, refund.compute_txid());
-            let fee = prevout.value.to_sat() - rung.output[0].value.to_sat();
-            assert!(fee * 100 >= previous_fee * 125);
-            previous_fee = fee;
-            let sighash = crate::bitcoin::sighash_from_tx(&rung, 0, prevout).unwrap();
-            let signature = bitcoin::secp256k1::schnorr::Signature::from_slice(
-                rung.input[0].witness.nth(0).unwrap(),
-            )
-            .unwrap();
-            secp.verify_schnorr(
-                &signature,
-                &Message::from_digest(sighash.to_byte_array()),
-                &owner_key,
-            )
-            .unwrap();
-        }
-    }
-
-    /// A claim signs its refunds with the key derived from the node id, the key
-    /// it moves the leaf to, and records them under that key, whatever key the
-    /// leaf arrived under.
-    #[async_test_all]
-    async fn a_claim_signs_its_refunds_with_the_node_id_key() {
-        let recorder = Arc::new(RecordingSparkSigner::new());
-        let signer: Arc<dyn SparkSigner> = recorder.clone();
-        let service = TransferService::new(
-            Arc::clone(&signer),
-            Network::Regtest,
-            2,
-            unroutable_operator_pool(&signer).await,
-            None,
-            false,
-        );
-        let node_id: TreeNodeId = "leaf".parse().unwrap();
-        let node_key = signer.get_public_key_for_leaf(&node_id).await.unwrap();
-        let incoming_key = signer
-            .get_public_key_for_leaf(&TreeNodeId::generate())
-            .await
-            .unwrap();
-        let leaf = LeafToClaim {
-            node: create_test_leaf_held_under("leaf", incoming_key),
-            incoming_key: EncryptedSecret::new(Vec::new()),
-        };
-
-        let (cpfp, direct, direct_from_cpfp) = service
-            .sign_claim_refunds(
-                std::slice::from_ref(&leaf),
-                &[operator_commitments(3).await],
-                &[operator_commitments(3).await],
-                &[operator_commitments(3).await],
-            )
-            .await
-            .unwrap();
-
-        let derivations = recorder.frost_derivations();
-        assert!(!derivations.is_empty());
-        assert!(
-            derivations.iter().all(|d| *d
-                == FrostDerivation::SigningLeaf {
-                    leaf_id: node_id.clone()
-                }),
-            "{derivations:?}"
-        );
-        let jobs: Vec<_> = cpfp
-            .iter()
-            .chain(&direct)
-            .chain(&direct_from_cpfp)
-            .collect();
-        assert_eq!(jobs.len(), derivations.len());
-        for job in jobs {
-            assert_eq!(job.leaf_id, node_id.to_string());
-            assert_eq!(job.signing_public_key, node_key.serialize().to_vec());
-        }
-    }
-
-    /// The request a send is approved and signed from names each leaf by its
-    /// node id, with the key it is held under and a fresh id for its new key.
-    #[async_test_all]
-    async fn a_send_request_names_the_key_each_leaf_is_held_under() {
-        let signer: Arc<dyn SparkSigner> = Arc::new(RecordingSparkSigner::new());
-        let service = TransferService::new(
-            Arc::clone(&signer),
-            Network::Regtest,
-            2,
-            unroutable_operator_pool(&signer).await,
-            None,
-            false,
-        );
-        let leaves = vec![
-            LeafKeyTweak {
-                node: create_test_tree_node("created", 1_000),
-                signing_key: LeafSigningKey {
-                    derived_from: TreeNodeId::generate(),
-                },
-            },
-            LeafKeyTweak {
-                node: create_test_tree_node("received", 2_000),
-                signing_key: LeafSigningKey {
-                    derived_from: "received".parse().unwrap(),
-                },
-            },
-        ];
-        let receiver = signer.get_identity_public_key().await.unwrap();
-
-        let request =
-            service.build_transfer_approval_request(&TransferId::generate(), &leaves, &receiver);
-
-        assert_eq!(request.leaves.len(), leaves.len());
-        for (input, leaf) in request.leaves.iter().zip(&leaves) {
-            assert_eq!(input.node.id, leaf.node.id);
-            assert_eq!(input.signing_key, leaf.signing_key);
-            assert_ne!(input.new_leaf_id, leaf.signing_key.derived_from);
-        }
-        assert_ne!(request.leaves[0].new_leaf_id, request.leaves[1].new_leaf_id);
-    }
-}
+mod tests;

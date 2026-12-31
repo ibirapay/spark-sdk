@@ -12,7 +12,7 @@ For sending payments via LNURL, see [LNURL-Pay](lnurl_pay.md).
 During the prepare step, the SDK ensures that the inputs are valid with respect to the payment request type,
 and also returns the fees related to the payment so they can be confirmed.
 
-The payment request field supports Lightning invoices, Bitcoin addresses, Spark addresses and Spark invoices.
+The payment request field supports Lightning invoices, Bitcoin addresses, silent payment addresses, Spark addresses and Spark invoices.
 
 <div class="warning">
 <h4>Developer note</h4>
@@ -29,6 +29,10 @@ If the invoice also contains a Spark address, the payment can be sent directly v
 
 {{#tabs send_payment:prepare-send-payment-lightning-bolt11}}
 
+#### Lightning address and Cash App
+
+Lightning addresses are paid with [LNURL-Pay](lnurl_pay.md) rather than {{#name prepare_send_payment}}. This is also how to pay a Cash App user: a Cash App username prefixed with `$` (e.g. `$alice`) [parses](parse.md) to the user's Lightning address, `alice@cash.app`. A wallet holding a [stable balance](./stable_balance.md) converts it to Bitcoin for the payment automatically.
+
 ### Bitcoin
 
 For Bitcoin addresses, the amount must be set in the request. The prepare response includes fee quotes for three payment speeds: Slow, Medium, and Fast.
@@ -38,6 +42,10 @@ The quote's {{#name is_estimate}} flag is set when your bitcoin balance is zero 
 Fee quotes are short lived. If one is close to expiry by the time you send, the SDK fetches a fresh quote for you. It will not spend more than the payment allows, so a fee that rises beyond that fails the send and asks you to prepare again.
 
 {{#tabs send_payment:prepare-send-payment-onchain}}
+
+#### Silent payment address
+
+You send to a silent payment address ([BIP352](https://github.com/bitcoin/bips/blob/master/bip-0352.mediawiki)) the same way as to a Bitcoin address: the prepare response's {{#name payment_method}} is {{#enum SendPaymentMethod::BitcoinAddress}}.
 
 ### Spark
 
@@ -70,6 +78,10 @@ After [parsing](./parse.md) the recipient address into {{#enum InputType::CrossC
 
 Build {{#enum PaymentRequest::CrossChain}} with the recipient address, the chosen route, and an optional {{#name max_slippage_bps}} (10 to 500 basis points). The amount on the prepare request is denominated in the source asset's base units: sats for a BTC source, USDB base units for a USDB source.
 
+When [stable balance](./stable_balance.md) is active and your sats balance can't cover a send requested in sats, the SDK pays it in USDB directly if the route accepts USDB. The prepare response's {{#name amount}} is then in USDB base units and its {{#name token_identifier}} names USDB, so read both before showing the amount.
+
+When the recipient's URI requests an amount, the route carries it in {{#name CrossChainRoutePair.requested_amount}}. List routes again for each URI, since a route's requested amount belongs to the URI it was listed for. Leave the amount on the prepare request unset to deliver it: the SDK converts it to the source asset, at the BTC/USD rate for sats and one to one for USDB, with fees on top. {{#enum FeePolicy::FeesIncluded}} is not compatible with a requested amount. Setting an amount sends that instead.
+
 The prepare response carries a quote {{#name expires_at}} timestamp. Re-prepare and pick a fresh route if it lapses before send.
 
 The provider's fee is in {{#name service_fee_amount}} and includes your [partner fee](./cross_chain_partner_fees.md) if you set one.
@@ -94,7 +106,7 @@ Once the payment has been prepared and the fees are accepted, the payment can be
 
 - **Prepare Response** - The response from the [Preparing the Payment](send_payment.md#preparing-payments) step.
 - **Options** - Any payment method specific options for the payment (see below).
-- **Idempotency Key** - An optional UUID that identifies the payment. If set, providing the same idempotency key for multiple requests will ensure that only one payment is made.
+- **Idempotency Key** - An optional UUID that identifies the payment. If set, providing the same idempotency key for multiple requests will ensure that only one payment is made. The payment's id is the idempotency key. Without an idempotency key, the SDK gives every payment a unique id, including a second payment of the same invoice.
 
 ### Lightning
 
@@ -104,6 +116,14 @@ In the optional send payment options for BOLT11 invoices, you can set:
 - **Completion Timeout** - By default, this function returns immediately. You can override this behavior by specifying a completion timeout in seconds. If the timeout is reached, a pending payment object is returned. If the payment completes within the timeout, the completed payment object is returned. If the request to the Spark service provider fails after the funds are locked for the payment, a pending payment object is returned without waiting for the timeout, and the SDK makes the request again on the next sync.
 
 {{#tabs send_payment:send-payment-lightning-bolt11}}
+
+#### Proof of payment
+
+When a Lightning payment completes, the recipient has released the payment preimage, and the SDK stores it in the payment's {{#name htlc_details}}. The SHA-256 hash of the preimage equals the invoice's payment hash, which proves the recipient was paid. To read it later, fetch the payment with {{#name get_payment}}:
+
+{{#tabs send_payment:get-payment-preimage}}
+
+A payment settled through a Spark transfer has no preimage. See [Prefer Spark over Lightning](config.md#prefer-spark-over-lightning).
 
 ### Bitcoin
 
@@ -131,11 +151,11 @@ Send USDC/USDT has no additional send payment options.
 
 ## Event Flows
 
-Once a send payment is initiated, you can follow and react to the different payment events using the guide below for each payment method. See [listening to events](/guide/events.html) for how to subscribe to events. 
+Once a send payment is initiated, you can follow and react to the different payment events using the guide below for each payment method. See [listening to events](/guide/events.html) for how to subscribe to events.
 
 The {{#enum SdkEvent::Synced}} event is also emitted as the SDK syncs in the background. See [fetching the balance](/guide/get_info.md) for the recommended pattern for refreshing the balance and payments list.
 
-#### Lightning
+### Lightning
 
 | Event                | Description                                                                       | UX Suggestion                                    |
 | -------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------ |
@@ -143,14 +163,14 @@ The {{#enum SdkEvent::Synced}} event is also emitted as the SDK syncs in the bac
 | **PaymentSucceeded** | The Lightning invoice has been paid either over Lightning or via a Spark transfer | Show the payment as complete and call {{#name get_info}} to read the updated balance. The SDK refreshes the cached balance before emitting this event. See [fetching the balance](/guide/get_info.md). |
 | **PaymentFailed**    | The attempt to pay the Lightning invoice failed.                                  |                                                  |
 
-#### Bitcoin
+### Bitcoin
 
 | Event                | Description                                                                   | UX Suggestion                                    |
 | -------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------ |
 | **PaymentPending**   | The Spark transfer has been started. Awaiting on-chain withdrawal completion. | Show payment as pending.                         |
 | **PaymentSucceeded** | The payment amount was successfully withdrawn on-chain.                       | Show the payment as complete and call {{#name get_info}} to read the updated balance. The SDK refreshes the cached balance before emitting this event. See [fetching the balance](/guide/get_info.md). |
 
-#### Spark
+### Spark
 
 | Event                | Description                     | UX Suggestion                                    |
 | -------------------- | ------------------------------- | ------------------------------------------------ |
@@ -164,3 +184,21 @@ The {{#enum SdkEvent::Synced}} event is also emitted as the SDK syncs in the bac
 | -------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
 | **PaymentPending**   | The deposit transfer has been submitted to the provider. The cross-chain leg is awaiting settlement.     | Show payment as pending; the bridge leg may take several minutes depending on the provider and destination chain. |
 | **PaymentSucceeded** | The provider reports the cross-chain order terminal. The amount actually delivered to the recipient is carried on the conversion info. | Show the payment as complete and call {{#name get_info}} to read the updated balance. The SDK refreshes the cached balance before emitting this event. See [fetching the balance](/guide/get_info.md). |
+
+## Checking a Lightning payment
+
+The payment list syncs in the background, so after a wallet is restored it may not yet show payments sent before the restore or from another device. To check whether this wallet has already paid a BOLT11 invoice without waiting for the sync, call {{#name fetch_lightning_send_status}}. It asks the Spark operators instead of reading the payment list.
+
+The response's {{#name status}} is:
+
+- {{#enum PaymentStatus::Completed}} when a payment of the invoice completed. {{#name preimage}} then holds the preimage that proves it.
+- {{#enum PaymentStatus::Pending}} when a payment is still in flight.
+- {{#enum PaymentStatus::Failed}} when every payment of the invoice failed.
+- Unset when this wallet has not sent a Lightning payment for the invoice.
+
+{{#tabs send_payment:fetch-lightning-send-status}}
+
+<div class="warning">
+<h4>Developer note</h4>
+Only Lightning payments are found. An invoice paid by a direct Spark transfer to its Spark address (see <a href="send_payment.md#lightning-1">Prefer Spark</a>) is not, so an unset status does not mean the invoice is unpaid.
+</div>

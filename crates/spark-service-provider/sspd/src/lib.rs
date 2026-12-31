@@ -2,16 +2,10 @@
 // integrators ship.
 #![allow(clippy::disallowed_methods)]
 #![cfg_attr(
-    not(test),
-    warn(
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic,
-        clippy::string_slice,
-        clippy::todo,
+    test,
+    allow(
         clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_used
+        reason = "test doubles leave the methods no test calls unimplemented"
     )
 )]
 
@@ -23,6 +17,8 @@ pub mod fees;
 pub mod frost;
 pub mod graphql;
 pub mod handover;
+pub mod in_flight;
+pub mod incoming_leaves;
 pub mod internal_server;
 pub mod leaves;
 pub mod lightning;

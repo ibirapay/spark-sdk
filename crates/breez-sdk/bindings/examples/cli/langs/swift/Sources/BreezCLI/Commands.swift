@@ -74,6 +74,7 @@ struct CommandEntry {
 let commandNames: [String] = [
     "get-info",
     "get-payment",
+    "fetch-lightning-send-status",
     "sync",
     "list-payments",
     "receive",
@@ -83,14 +84,13 @@ let commandNames: [String] = [
     "lnurl-withdraw",
     "lnurl-auth",
     "claim-htlc-payment",
+    "fetch-htlc-payments",
     "claim-deposit",
     "fetch-claim-deposit-quote",
     "parse",
     "refund-deposit",
     "list-unclaimed-deposits",
     "buy-bitcoin",
-    "bridge-from-cash-app",
-    "bridge-to-cash-app",
     "check-lightning-address-available",
     "get-lightning-address",
     "register-lightning-address",
@@ -105,6 +105,7 @@ let commandNames: [String] = [
     "get-user-settings",
     "set-user-settings",
     "get-spark-status",
+    "pull-payment",
 ]
 
 // MARK: - Registry
@@ -113,6 +114,7 @@ func buildCommandRegistry() -> [String: CommandEntry] {
     [
         "get-info":                          CommandEntry(name: "get-info", description: "Get balance information", run: handleGetInfo),
         "get-payment":                       CommandEntry(name: "get-payment", description: "Get the payment with the given ID", run: handleGetPayment),
+        "fetch-lightning-send-status":       CommandEntry(name: "fetch-lightning-send-status", description: "Fetch the status of a Lightning payment of a Bolt11 invoice", run: handleFetchLightningSendStatus),
         "sync":                              CommandEntry(name: "sync", description: "Sync wallet state", run: handleSync),
         "list-payments":                     CommandEntry(name: "list-payments", description: "List payments", run: handleListPayments),
         "receive":                           CommandEntry(name: "receive", description: "Receive a payment", run: handleReceive),
@@ -122,14 +124,13 @@ func buildCommandRegistry() -> [String: CommandEntry] {
         "lnurl-withdraw":                    CommandEntry(name: "lnurl-withdraw", description: "Withdraw using LNURL", run: handleLnurlWithdraw),
         "lnurl-auth":                        CommandEntry(name: "lnurl-auth", description: "Authenticate using LNURL", run: handleLnurlAuth),
         "claim-htlc-payment":                CommandEntry(name: "claim-htlc-payment", description: "Claim an HTLC payment", run: handleClaimHtlcPayment),
+        "fetch-htlc-payments":               CommandEntry(name: "fetch-htlc-payments", description: "Fetch the HTLC payments locked to a payment hash", run: handleFetchHtlcPayments),
         "claim-deposit":                     CommandEntry(name: "claim-deposit", description: "Claim an on-chain deposit", run: handleClaimDeposit),
         "fetch-claim-deposit-quote":         CommandEntry(name: "fetch-claim-deposit-quote", description: "Quote both ways of claiming a deposit", run: handleFetchClaimDepositQuote),
         "parse":                             CommandEntry(name: "parse", description: "Parse an input (invoice, address, LNURL)", run: handleParse),
         "refund-deposit":                    CommandEntry(name: "refund-deposit", description: "Refund an on-chain deposit", run: handleRefundDeposit),
         "list-unclaimed-deposits":           CommandEntry(name: "list-unclaimed-deposits", description: "List unclaimed on-chain deposits", run: handleListUnclaimedDeposits),
-        "buy-bitcoin":                       CommandEntry(name: "buy-bitcoin", description: "Buy Bitcoin via MoonPay", run: handleBuyBitcoin),
-        "bridge-from-cash-app":              CommandEntry(name: "bridge-from-cash-app", description: "Bridge from Cash App to USDC/USDT on an external chain", run: handleBridgeFromCashApp),
-        "bridge-to-cash-app":                CommandEntry(name: "bridge-to-cash-app", description: "Bridge USDC/USDT from an external chain to a Cash App user", run: handleBridgeToCashApp),
+        "buy-bitcoin":                       CommandEntry(name: "buy-bitcoin", description: "Buy Bitcoin using an external provider", run: handleBuyBitcoin),
         "check-lightning-address-available": CommandEntry(name: "check-lightning-address-available", description: "Check if a lightning address username is available", run: handleCheckLightningAddress),
         "get-lightning-address":             CommandEntry(name: "get-lightning-address", description: "Get registered lightning address", run: handleGetLightningAddress),
         "register-lightning-address":        CommandEntry(name: "register-lightning-address", description: "Register a lightning address", run: handleRegisterLightningAddress),
@@ -144,6 +145,7 @@ func buildCommandRegistry() -> [String: CommandEntry] {
         "get-user-settings":                 CommandEntry(name: "get-user-settings", description: "Get user settings", run: handleGetUserSettings),
         "set-user-settings":                 CommandEntry(name: "set-user-settings", description: "Update user settings", run: handleSetUserSettings),
         "get-spark-status":                  CommandEntry(name: "get-spark-status", description: "Get Spark network service status", run: handleGetSparkStatus),
+        "pull-payment":                      CommandEntry(name: "pull-payment", description: "Pull a payment from a wallet that granted an allowance", run: handlePullPayment),
     ]
 }
 
@@ -157,9 +159,11 @@ func printHelp(_ registry: [String: CommandEntry]) {
         print("  \(name.padding(toLength: 40, withPad: " ", startingAt: 0))\(cmd.description)")
     }
     print("\n  \("advanced <subcommand>".padding(toLength: 40, withPad: " ", startingAt: 0))Expert-only commands (use 'advanced help' for details)")
+    print("  \("bridging <subcommand>".padding(toLength: 40, withPad: " ", startingAt: 0))Bridging commands (use 'bridging help' for details)")
     print("  \("issuer <subcommand>".padding(toLength: 40, withPad: " ", startingAt: 0))Token issuer commands (use 'issuer help' for details)")
     print("  \("contacts <subcommand>".padding(toLength: 40, withPad: " ", startingAt: 0))Contacts commands (use 'contacts help' for details)")
     print("  \("webhooks <subcommand>".padding(toLength: 40, withPad: " ", startingAt: 0))Webhook commands (use 'webhooks help' for details)")
+    print("  \("token-allowances <subcommand>".padding(toLength: 40, withPad: " ", startingAt: 0))Token allowance commands (use 'token-allowances help' for details)")
     print("  \("stable-balance <subcommand>".padding(toLength: 40, withPad: " ", startingAt: 0))Stable balance commands (use 'stable-balance help' for details)")
     print("  \("exit / quit".padding(toLength: 40, withPad: " ", startingAt: 0))Exit the CLI")
     print("  \("help".padding(toLength: 40, withPad: " ", startingAt: 0))Show this help message")
@@ -267,6 +271,19 @@ func handleGetPayment(_ sdk: BreezSdk, _ args: [String]) async throws {
         return
     }
     let result = try await sdk.getPayment(request: GetPaymentRequest(paymentId: args[0]))
+    printValue(result)
+}
+
+// --- fetch-lightning-send-status ---
+
+func handleFetchLightningSendStatus(_ sdk: BreezSdk, _ args: [String]) async throws {
+    guard !args.isEmpty else {
+        print("Usage: fetch-lightning-send-status <invoice>")
+        return
+    }
+    let result = try await sdk.fetchLightningSendStatus(request: FetchLightningSendStatusRequest(
+        invoice: args[0]
+    ))
     printValue(result)
 }
 
@@ -381,11 +398,14 @@ func handleReceive(_ sdk: BreezSdk, _ args: [String]) async throws {
     let expirySecs = fp.get("e", "expiry-secs").flatMap { UInt32($0) }
     let senderPublicKey = fp.get("s", "sender-public-key")
     let hodl = fp.has("hodl")
+    let callerPreimage = fp.get("preimage")
+    let descriptionHash = fp.get("description-hash")
     let newAddress = fp.has("new-address")
     let crossChainMaxSlippageBps = fp.get("cross-chain-max-slippage-bps").flatMap { UInt32($0) }
     let crossChainFeesIncluded = fp.has("cross-chain-fees-included")
     let crossChainTargetOverpayBps = fp.get("cross-chain-target-overpay-bps").flatMap { UInt32($0) }
     let crossChainToBitcoin = fp.has("cross-chain-to-bitcoin")
+    let crossChainRefundAddress = fp.get("cross-chain-refund-address")
 
     let paymentMethod: ReceivePaymentMethod
 
@@ -410,6 +430,14 @@ func handleReceive(_ sdk: BreezSdk, _ args: [String]) async throws {
         paymentMethod = .bitcoinAddress(newAddress: newAddress)
 
     case "bolt11":
+        if hodl && callerPreimage != nil {
+            print("--hodl and --preimage are mutually exclusive")
+            return
+        }
+        if description != nil && descriptionHash != nil {
+            print("--description and --description-hash are mutually exclusive")
+            return
+        }
         var paymentHash: String? = nil
         if hodl {
             let (preimage, hash) = generatePreimageAndHash()
@@ -419,12 +447,15 @@ func handleReceive(_ sdk: BreezSdk, _ args: [String]) async throws {
             paymentHash = hash
         }
         let amountSats: UInt64? = amountStr.flatMap { UInt64($0) }
+        let invoiceDescription: Bolt11InvoiceDescription = descriptionHash.map { .hash(hash: $0) }
+            ?? .memo(memo: description ?? "")
         paymentMethod = .bolt11Invoice(
-            description: description ?? "",
+            description: invoiceDescription,
             amountSats: amountSats,
             expirySecs: expirySecs,
             paymentHash: paymentHash,
-            receiverIdentityPublicKey: nil
+            receiverIdentityPublicKey: nil,
+            preimage: callerPreimage
         )
 
     case "crosschain":
@@ -450,7 +481,8 @@ func handleReceive(_ sdk: BreezSdk, _ args: [String]) async throws {
             destination: destination,
             feeMode: feeMode,
             maxSlippageBps: crossChainMaxSlippageBps,
-            targetOverpayBps: crossChainTargetOverpayBps
+            targetOverpayBps: crossChainTargetOverpayBps,
+            refundAddress: crossChainRefundAddress
         )
 
     default:
@@ -552,7 +584,7 @@ func handlePay(_ sdk: BreezSdk, _ args: [String]) async throws {
             asset: serviceFeeAsset,
             decimals: serviceFeeAssetDecimals
         )
-        let denomination = tokenIdentifier != nil ? "token base units" : "sats"
+        let denomination = tokenIdentifier != nil || prepareResponse.tokenIdentifier != nil ? "token base units" : "sats"
         print("Cross-chain send: \(amountIn) \(denomination) (~\(assetAmountIn) \(route.asset)) -> ~\(estimatedOut) \(route.asset) on \(route.chain) to \(recipientAddress)")
         print("Fee (total, in \(route.asset)): \(feeAmount)")
         print("Service fee: \(serviceFeeAmount) \(serviceFeeDenom)")
@@ -801,15 +833,39 @@ func handleLnurlAuth(_ sdk: BreezSdk, _ args: [String]) async throws {
 // --- claim-htlc-payment ---
 
 func handleClaimHtlcPayment(_ sdk: BreezSdk, _ args: [String]) async throws {
-    guard !args.isEmpty else {
-        print("Usage: claim-htlc-payment <preimage>")
+    let fp = FlagParser(args)
+    guard let preimage = fp.positional.first else {
+        print("Usage: claim-htlc-payment <preimage> [--transfer-id <id>] [--min-amount-sats <sats>]")
+        return
+    }
+
+    let transferId = fp.get("transfer-id")
+    let minAmountSats = fp.get("min-amount-sats").flatMap { UInt64($0) }
+    if minAmountSats == nil, args.contains(where: { $0.hasPrefix("--min-amount-sats") }) {
+        print("Invalid minimum amount")
         return
     }
 
     let result = try await sdk.claimHtlcPayment(request: ClaimHtlcPaymentRequest(
-        preimage: args[0]
+        preimage: preimage,
+        transferId: transferId,
+        minAmountSats: minAmountSats
     ))
     printValue(result.payment)
+}
+
+// --- fetch-htlc-payments ---
+
+func handleFetchHtlcPayments(_ sdk: BreezSdk, _ args: [String]) async throws {
+    guard !args.isEmpty else {
+        print("Usage: fetch-htlc-payments <payment_hash>")
+        return
+    }
+
+    let result = try await sdk.fetchHtlcPayments(request: FetchHtlcPaymentsRequest(
+        paymentHash: args[0]
+    ))
+    printValue(result)
 }
 
 // --- claim-deposit ---
@@ -818,7 +874,7 @@ func handleClaimDeposit(_ sdk: BreezSdk, _ args: [String]) async throws {
     let fp = FlagParser(args)
     guard fp.positional.count >= 2,
           let vout = UInt32(fp.positional[1]) else {
-        print("Usage: claim-deposit <txid> <vout> [--fee-sat N | --sat-per-vbyte N | --recommended-fee-leeway N] [--proportional-ppm N]")
+        print("Usage: claim-deposit <txid> <vout> [--fee-sat N] [--sat-per-vbyte N | --recommended-fee-leeway N] [--proportional-ppm N]")
         return
     }
 
@@ -828,26 +884,21 @@ func handleClaimDeposit(_ sdk: BreezSdk, _ args: [String]) async throws {
     let recommendedFeeLeeway = fp.get("recommended-fee-leeway").flatMap { UInt64($0) }
     let proportionalPpm = fp.get("proportional-ppm").flatMap { UInt32($0) }
 
-    if proportionalPpm != nil && satPerVbyte == nil && recommendedFeeLeeway == nil {
-        print("Error: proportional_ppm requires sat_per_vbyte or recommended_fee_leeway")
-        return
-    }
-
     let maxFee: MaxFee?
-    if let leeway = recommendedFeeLeeway {
-        if feeSat != nil || satPerVbyte != nil {
-            print("Cannot specify fee-sat or sat-per-vbyte when using recommended fee")
+    if satPerVbyte != nil && recommendedFeeLeeway != nil {
+        print("Error: Cannot specify both sat_per_vbyte and recommended_fee_leeway")
+        return
+    } else if let spv = satPerVbyte {
+        maxFee = MaxFee(onchain: .rate(satPerVbyte: spv), proportionalPpm: proportionalPpm, fixedSats: feeSat)
+    } else if let leeway = recommendedFeeLeeway {
+        maxFee = MaxFee(onchain: .networkRecommended(leewaySatPerVbyte: leeway), proportionalPpm: proportionalPpm, fixedSats: feeSat)
+    } else if let amount = feeSat {
+        maxFee = MaxFee(onchain: .fixed(amount: amount), proportionalPpm: proportionalPpm)
+    } else {
+        if proportionalPpm != nil {
+            print("Error: proportional_ppm requires fee_sat, sat_per_vbyte or recommended_fee_leeway")
             return
         }
-        maxFee = .networkRecommended(leewaySatPerVbyte: leeway, proportionalPpm: proportionalPpm)
-    } else if let feeSat, satPerVbyte != nil {
-        print("Cannot specify both fee-sat and sat-per-vbyte")
-        return
-    } else if let feeSat {
-        maxFee = .fixed(amount: feeSat)
-    } else if let satPerVbyte {
-        maxFee = .rate(satPerVbyte: satPerVbyte, proportionalPpm: proportionalPpm)
-    } else {
         maxFee = nil
     }
 
@@ -941,6 +992,8 @@ func handleBuyBitcoin(_ sdk: BreezSdk, _ args: [String]) async throws {
     let amountSat = fp.get("amount-sat").flatMap { UInt64($0) }
     let amount: BInt? = fp.get("amount").flatMap { BInt($0) }
     let feesIncluded = fp.has("fees-included")
+    let sourceAmount = fp.get("source-amount").flatMap { UInt64($0) }
+    let sourceCurrency = fp.get("source-currency")
     let redirectUrl = fp.get("redirect-url")
 
     let request: BuyBitcoinRequest
@@ -951,6 +1004,17 @@ func handleBuyBitcoin(_ sdk: BreezSdk, _ args: [String]) async throws {
             return
         }
         request = .cashApp(amountSats: amountSats)
+    case "mtpelerin", "mt_pelerin", "mt-pelerin":
+        let mtPelerinAmount: MtPelerinAmount
+        if let amountSats = amountSat {
+            mtPelerinAmount = .destination(amountSats: amountSats)
+        } else if let sourceAmount, let sourceCurrency {
+            mtPelerinAmount = .source(amount: sourceAmount, currency: sourceCurrency)
+        } else {
+            print("--amount-sat or --source-amount is required when --provider is mtpelerin")
+            return
+        }
+        request = .mtPelerin(amount: mtPelerinAmount)
     default:
         let delivery: MoonpayDelivery?
         if let amount {
@@ -968,101 +1032,9 @@ func handleBuyBitcoin(_ sdk: BreezSdk, _ args: [String]) async throws {
     print("Open this URL in a browser to complete the purchase:")
     print(result.url)
     if let info = result.crossChainInfo {
-        print("Delivered as USDC on Solana. Quote:")
+        print("Conversion quote:")
         printValue(info)
     }
-}
-
-// --- bridge-from-cash-app ---
-
-func handleBridgeFromCashApp(_ sdk: BreezSdk, _ args: [String]) async throws {
-    let fp = FlagParser(args)
-    guard let recipient = fp.positional.first,
-          let amountStr = fp.get("amount"),
-          let amount = BInt(amountStr) else {
-        print("Usage: bridge-from-cash-app <recipient> --amount <amount> [--fees-included] [--max-slippage-bps <bps>]")
-        return
-    }
-
-    let feesIncluded = fp.has("fees-included")
-    let maxSlippageBps = fp.get("max-slippage-bps").flatMap { UInt32($0) }
-
-    let parsed = try await sdk.parse(input: recipient)
-    guard case let .crossChainAddress(v1) = parsed else {
-        print("Error: Recipient must be a cross-chain (EVM/Solana/Tron) address")
-        return
-    }
-
-    let address = v1.address
-    let route = try await selectCrossChainRoute(
-        sdk: sdk,
-        filter: .send(addressDetails: v1, deliveryMethod: .lightning)
-    )
-
-    let feePolicy: FeePolicy? = feesIncluded ? .feesIncluded : nil
-
-    let response = try await sdk.bridgeFromCashApp(
-        request: BridgeFromCashAppRequest(
-            address: address,
-            route: route,
-            amount: amount,
-            feePolicy: feePolicy,
-            maxSlippageBps: maxSlippageBps
-        ))
-
-    print("Open this URL in a browser to complete the purchase:")
-    print(response.url)
-    let serviceFeeDenom = serviceFeeDenomination(
-        asset: response.serviceFeeAsset,
-        decimals: response.serviceFeeAssetDecimals
-    )
-    print("Deposit ~\(response.amountSats) sats; recipient receives ~\(response.estimatedOut) \(response.asset), service fee \(response.serviceFeeAmount) \(serviceFeeDenom), expires \(response.expiresAt)")
-}
-
-// --- bridge-to-cash-app ---
-
-func handleBridgeToCashApp(_ sdk: BreezSdk, _ args: [String]) async throws {
-    let fp = FlagParser(args)
-    guard let recipient = fp.positional.first,
-          let amountStr = fp.get("amount"),
-          let amount = BInt(amountStr) else {
-        print("Usage: bridge-to-cash-app <recipient> --amount <amount> --refund-address <address> [--fees-included] [--max-slippage-bps <bps>]")
-        return
-    }
-
-    guard let refundAddress = fp.get("refund-address") else {
-        print("--refund-address is required")
-        return
-    }
-
-    let feesIncluded = fp.has("fees-included")
-    let maxSlippageBps = fp.get("max-slippage-bps").flatMap { UInt32($0) }
-
-    let route = try await selectCrossChainRoute(
-        sdk: sdk,
-        filter: .receive(contractAddress: nil, deliveryMethod: .lightning)
-    )
-
-    let feePolicy: FeePolicy? = feesIncluded ? .feesIncluded : nil
-
-    let response = try await sdk.bridgeToCashApp(
-        request: BridgeToCashAppRequest(
-            recipient: recipient,
-            route: route,
-            amount: amount,
-            feePolicy: feePolicy,
-            refundAddress: refundAddress,
-            maxSlippageBps: maxSlippageBps
-        ))
-
-    let info = response.info
-    print("Ask the payer to pay:")
-    print(response.paymentRequest)
-    let serviceFeeDenom = serviceFeeDenomination(
-        asset: info.serviceFeeAsset,
-        decimals: info.serviceFeeAssetDecimals
-    )
-    print("Deposit \(info.depositAmount) \(route.asset) on \(route.chain) to \(info.depositAddress). Recipient receives ~\(info.expectedReceivedAmount) sats, service fee \(info.serviceFeeAmount) \(serviceFeeDenom), expires at \(info.expiresAt)")
 }
 
 // --- check-lightning-address-available ---
@@ -1073,7 +1045,7 @@ func handleCheckLightningAddress(_ sdk: BreezSdk, _ args: [String]) async throws
         return
     }
 
-    let available = try await sdk.checkLightningAddressAvailable(req: CheckLightningAddressRequest(
+    let available = try await sdk.checkLightningAddressAvailable(request: CheckLightningAddressRequest(
         username: args[0]
     ))
     if available {
@@ -1275,6 +1247,60 @@ func handleSetUserSettings(_ sdk: BreezSdk, _ args: [String]) async throws {
     print("User settings updated")
 }
 
+// --- pull-payment ---
+
+func handlePullPayment(_ sdk: BreezSdk, _ args: [String]) async throws {
+    let fp = FlagParser(args)
+    let receiverStrs = fp.getAll("r", "receiver")
+    guard fp.positional.count >= 2, !receiverStrs.isEmpty else {
+        print("Usage: pull-payment <payer_address> <token_identifier> -r <receiver> [-r <receiver> ...]")
+        print("Receiver format: amount or address:amount")
+        return
+    }
+
+    let payerAddress = fp.positional[0]
+    let tokenIdentifier = fp.positional[1]
+
+    var receivers: [PullReceiver] = []
+    for raw in receiverStrs {
+        let parts = raw.split(separator: ":", maxSplits: 1).map(String.init)
+        if parts.count == 2 {
+            guard let amount = BInt(parts[1]) else {
+                print("Error: Invalid amount in receiver '\(raw)'")
+                return
+            }
+            receivers.append(PullReceiver(amount: amount, receiverAddress: parts[0]))
+        } else {
+            guard let amount = BInt(raw) else {
+                print("Error: Invalid amount in receiver '\(raw)'")
+                return
+            }
+            receivers.append(PullReceiver(amount: amount, receiverAddress: nil))
+        }
+    }
+
+    let prepareResponse = try await sdk.preparePullPayment(
+        request: PreparePullPaymentRequest(
+            payerAddress: payerAddress,
+            tokenIdentifier: tokenIdentifier,
+            receivers: receivers
+        ))
+
+    print("Pulling \(prepareResponse.amount) base units of \(prepareResponse.tokenIdentifier) from \(prepareResponse.payerAddress)")
+    for receiver in prepareResponse.receivers {
+        print("  \(receiver.amount) to \(receiver.receiverAddress ?? "")")
+    }
+
+    let line = readlineWithDefault("Do you want to continue (y/n): ", defaultValue: "y")
+    if line.trimmingCharacters(in: .whitespaces).lowercased() != "y" {
+        print("Pull cancelled")
+        return
+    }
+
+    let response = try await pullUntilSettled(sdk: sdk, prepareResponse: prepareResponse)
+    printValue(response)
+}
+
 // --- get-spark-status ---
 
 func handleGetSparkStatus(_ sdk: BreezSdk, _ args: [String]) async throws {
@@ -1297,14 +1323,14 @@ func selectCrossChainRoute(
 
     if routes.count == 1 {
         let route = routes[0]
-        print("Auto-selected route: \(route.asset) on \(route.chain)\(maybeTruncateAddress(route.contractAddress)) [\(route.provider)]")
+        print("Auto-selected route: \(route.asset) on \(route.chain)\(maybeTruncateAddress(route.contractAddress)) [\(route.provider)]\(requestedAmountLabel(route))")
         return route
     }
 
     print("Available cross-chain routes:")
     for (i, route) in routes.enumerated() {
         let idx = i + 1
-        print("  \(idx). \(route.asset) on \(route.chain)\(maybeTruncateAddress(route.contractAddress)) [\(route.provider)]")
+        print("  \(idx). \(route.asset) on \(route.chain)\(maybeTruncateAddress(route.contractAddress)) [\(route.provider)]\(requestedAmountLabel(route))")
     }
 
     guard let line = readlinePrompt("Select route: "),
@@ -1318,7 +1344,14 @@ func selectCrossChainRoute(
     return routes[choice - 1]
 }
 
-private func maybeTruncateAddress(_ addr: String?) -> String {
+func requestedAmountLabel(_ route: CrossChainRoutePair) -> String {
+    if let amount = route.requestedAmount {
+        return ", requests \(amount) base units"
+    }
+    return ""
+}
+
+func maybeTruncateAddress(_ addr: String?) -> String {
     guard let c = addr else { return "" }
     if c.count > 12 {
         let prefix = c.prefix(6)

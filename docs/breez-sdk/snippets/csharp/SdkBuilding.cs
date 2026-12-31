@@ -95,13 +95,13 @@ namespace BreezSdkSnippets
             public async Task<Session> GetSession(string serviceIdentityKey)
             {
                 var session = await inner.GetSession(serviceIdentityKey);
-                // Decrypt session.token here before returning it.
+                // Decrypt session.token and session.refreshToken here before returning it.
                 return session;
             }
 
             public async Task SetSession(string serviceIdentityKey, Session session)
             {
-                // Encrypt session.token here before persisting it.
+                // Encrypt session.token and session.refreshToken here before persisting it.
                 await inner.SetSession(serviceIdentityKey, session);
             }
         }
@@ -224,12 +224,26 @@ namespace BreezSdkSnippets
                 apiKey = "<breez api key>"
             };
 
-            // Typically server-mode SDKs are built per request and share
-            // infrastructure (DB pool, REST chain service, SSP/Connection
-            // Manager) across instances. Pass the shared resources via the
-            // builder.
+            // At startup, create one shared SDK context. It holds the
+            // PostgreSQL (or MySQL) pool that every wallet's SDK uses, the SSP
+            // HTTP client and the gRPC channels to the Spark operators. See the
+            // "Customizing the SDK" page for the other shared resources, such
+            // as a REST chain service.
+            var postgresConfig = BreezSdkSparkMethods.DefaultPostgresStorageConfig(
+                connectionString: "host=localhost user=postgres dbname=spark"
+            );
+            var sdkContext = await BreezSdkSparkMethods.NewSharedSdkContext(
+                config: new SdkContextConfig(
+                    network: config.network,
+                    apiKey: config.apiKey,
+                    storage: BreezSdkSparkMethods.PostgresStorage(postgresConfig)
+                )
+            );
+
+            // Per request, build the SDK from the shared context. The storage
+            // comes from the context, so do not set one on the builder.
             var builder = new SdkBuilder(config: config, seed: seed);
-            await builder.WithDefaultStorage(storageDir: "./.data");
+            await builder.WithSharedContext(context: sdkContext);
             var sdk = await builder.Build();
             // ANCHOR_END: init-sdk-server
         }
@@ -277,11 +291,12 @@ namespace BreezSdkSnippets
             // webhook handlers or reconciliation jobs that need to observe
             // an external state change.
             var paymentMethod = new ReceivePaymentMethod.Bolt11Invoice(
-                description: "<invoice description>",
+                description: new Bolt11InvoiceDescription.Memo(memo: "<invoice description>"),
                 amountSats: 5_000UL,
                 expirySecs: 3600U,
                 paymentHash: null,
-                receiverIdentityPublicKey: null
+                receiverIdentityPublicKey: null,
+                preimage: null
             );
             var response = await sdk.ReceivePayment(
                 request: new ReceivePaymentRequest(paymentMethod: paymentMethod)

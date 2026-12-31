@@ -6,11 +6,11 @@ Bitcoin sent to the wallet's on-chain address arrives as a deposit, which has to
 
 A deposit can be claimed at three speeds. Every claim is made through the Spark Service Provider, whose fee covers the on-chain cost of the claim and may include a share of the deposit amount. For the two faster ones the provider also fronts the funds, and charges more for doing so.
 
-| Claim | When funds arrive | Cost |
-|---|---|---|
-| Instant | At 0 confirmations. Offered for some deposits only. | Instant claim fee |
-| Expedited | At 1 or 2 confirmations | Instant claim fee |
-| Standard | At 3 confirmations on mainnet (1 on regtest) | Standard claim fee, the lowest |
+| Claim | Availability | When funds arrive | Cost |
+|---|---|---|---|
+| Instant | Provider decides per deposit | At 0 confirmations, while the deposit is still in the mempool | Instant claim fee |
+| Expedited | Usually offered | At 1 or 2 confirmations | Instant claim fee |
+| Standard | Always | At 3 confirmations on mainnet (1 on regtest) | Standard claim fee, the lowest |
 
 The SDK takes the fastest claim whose fee fits the max claim fee. Whether a deposit is offered an instant or expedited claim, and at which depth, is decided by the provider for each deposit. The SDK retries the early claim as confirmations arrive, so a deposit the provider will not front in the mempool is often claimed a block or two later.
 
@@ -18,7 +18,7 @@ The SDK takes the fastest claim whose fee fits the max claim fee. Whether a depo
 
 The [max claim fee](config.md#max-deposit-claim-fee) is the most the SDK pays to claim a deposit on its own. It caps both the standard claim fee and the instant claim fee, so it also decides whether deposits are claimed early at all.
 
-It is set as an absolute amount in sats, a rate in sats/vbyte, or the fastest recommended fee plus a leeway. The rate and the recommended fee can also allow a share of the deposit amount, {{#name proportional_ppm}}, because the provider's fees grow with the deposit. Without it, a large deposit can exceed the max claim fee even when on-chain fees are low. The share counts toward every claim, so it also raises what an instant or expedited claim may cost.
+Its on-chain part is set as an absolute amount in sats, a rate in sats/vbyte, or the fastest recommended fee plus a leeway. On top of it, {{#name proportional_ppm}} can allow a share of the deposit amount, because the provider's fees grow with the deposit. Without it, a large deposit can exceed the max claim fee even when on-chain fees are low. The share counts toward every claim, so it also raises what an instant or expedited claim may cost. {{#name fixed_sats}} adds a fixed number of sats on top of the on-chain part, to allow for a flat provider fee, for example a ceiling of 1 sat/vbyte plus 500 sats. Like the share, it counts toward every claim.
 
 The default, 1 sat/vbyte plus 0.1% of the deposit amount, is sized for the standard claim, so deposits are usually credited at 3 confirmations. Raise it to have deposits credited early. To make automatic claims more likely, follow the fastest recommended fee:
 

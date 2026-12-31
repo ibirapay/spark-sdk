@@ -71,11 +71,12 @@ class Htlcs {
             val response = sdk.receivePayment(
                 ReceivePaymentRequest(
                     paymentMethod = ReceivePaymentMethod.Bolt11Invoice(
-                        description = "HODL invoice",
+                        description = Bolt11InvoiceDescription.Memo("HODL invoice"),
                         amountSats = 50_000u,
                         expirySecs = null,
                         paymentHash = paymentHash,
-                        receiverIdentityPublicKey = null
+                        receiverIdentityPublicKey = null,
+                        preimage = null
                     )
                 )
             )
@@ -132,11 +133,37 @@ class Htlcs {
         // ANCHOR_END: list-claimable-htlc-payments
     }
 
+    suspend fun fetchHtlcPayments(sdk: BreezSdk) {
+        // ANCHOR: fetch-htlc-payments
+        try {
+            val paymentHash = "<payment hash hex>"
+            val request = FetchHtlcPaymentsRequest(paymentHash = paymentHash)
+            val response = sdk.fetchHtlcPayments(request)
+            val payments = response.payments
+
+            for (payment in payments) {
+                // Log.v("Breez", "HTLC payment ID: ${payment.id}")
+            }
+        } catch (e: Exception) {
+            // handle error
+            throw e
+        }
+        // ANCHOR_END: fetch-htlc-payments
+    }
+
     suspend fun claimHtlcPayment(sdk: BreezSdk) {
         // ANCHOR: claim-htlc-payment
         try {
             val preimage = "<preimage hex>"
-            val request = ClaimHtlcPaymentRequest(preimage = preimage)
+            // Optionally, set the ID of the payment to claim
+            val optionalTransferId: String? = "<payment id>"
+            // Optionally, set the least you expect to receive
+            val optionalMinAmountSats: ULong? = 50_000u
+            val request = ClaimHtlcPaymentRequest(
+                preimage = preimage,
+                transferId = optionalTransferId,
+                minAmountSats = optionalMinAmountSats
+            )
             val response = sdk.claimHtlcPayment(request)
             val payment = response.payment
         } catch (e: Exception) {

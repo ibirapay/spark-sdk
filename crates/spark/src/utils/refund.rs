@@ -13,7 +13,7 @@ use crate::services::{
     LeafRefundJobs, RefundJob, SignedTx, build_refund_signing_job, into_signed_tx_groups,
     sign_leaf_refunds,
 };
-use crate::signer::{SignerError, SparkSigner};
+use crate::signer::{FrostAdaptor, SignerError, SparkSigner};
 use crate::utils::frost::derive_leaf_signing_public_key;
 use crate::utils::htlc_transactions::{
     CreateLightningHtlcRefundTxsParams, create_lightning_htlc_refund_txs,
@@ -23,7 +23,7 @@ use crate::utils::transactions::{
 };
 use crate::{Network, bitcoin::sighash_from_tx, core::next_sequence, services::LeafKeyTweak};
 
-pub struct SignRefundsParams<'a> {
+pub(crate) struct SignRefundsParams<'a> {
     pub spark_signer: &'a Arc<dyn SparkSigner>,
     pub leaves: &'a [LeafKeyTweak],
     pub cpfp_signing_commitments: Vec<BTreeMap<Identifier, SigningCommitments>>,
@@ -32,17 +32,18 @@ pub struct SignRefundsParams<'a> {
     pub receiver_pubkey: &'a PublicKey,
     pub payment_hash: Option<&'a sha256::Hash>,
     pub network: Network,
-    /// Optional adaptor public key for creating adaptor signatures (used in swap v3)
-    pub cpfp_adaptor_public_key: Option<&'a PublicKey>,
+    /// Set to make the CPFP refund signatures adaptor signatures (swap v3).
+    pub cpfp_adaptor: Option<FrostAdaptor>,
 }
 
-pub struct SignedRefundTransactions {
+pub(crate) struct SignedRefundTransactions {
     pub cpfp_signed_tx: Vec<SignedTx>,
     pub direct_signed_tx: Vec<SignedTx>,
     pub direct_from_cpfp_signed_tx: Vec<SignedTx>,
 }
 
-pub async fn sign_refunds(
+#[expect(clippy::too_many_lines)]
+pub(crate) async fn sign_refunds(
     params: SignRefundsParams<'_>,
 ) -> Result<SignedRefundTransactions, SignerError> {
     let SignRefundsParams {
@@ -54,7 +55,7 @@ pub async fn sign_refunds(
         receiver_pubkey,
         payment_hash,
         network,
-        cpfp_adaptor_public_key,
+        cpfp_adaptor,
     } = params;
     let identity_pubkey = spark_signer.get_identity_public_key().await?;
 
@@ -81,37 +82,34 @@ pub async fn sign_refunds(
             cpfp_tx: cpfp_refund_tx,
             direct_tx: direct_refund_tx,
             direct_from_cpfp_tx: direct_from_cpfp_refund_tx,
-        } = match payment_hash {
-            Some(payment_hash) => {
-                let (cpfp_sequence, direct_sequence) = next_lightning_htlc_sequence(old_sequence)
-                    .ok_or(SignerError::Generic(
+        } = if let Some(payment_hash) = payment_hash {
+            let (cpfp_sequence, direct_sequence) = next_lightning_htlc_sequence(old_sequence)
+                .ok_or(SignerError::Generic(
                     "Failed to get next lightning HTLC sequences".to_string(),
                 ))?;
-                create_lightning_htlc_refund_txs(CreateLightningHtlcRefundTxsParams {
-                    node_tx,
-                    direct_tx,
-                    cpfp_sequence,
-                    direct_sequence,
-                    hash: payment_hash,
-                    hash_lock_pubkey: receiver_pubkey,
-                    sequence_lock_pubkey: &identity_pubkey,
-                    network,
-                })?
-            }
-            None => {
-                let (cpfp_sequence, direct_sequence) = next_sequence(old_sequence).ok_or(
-                    SignerError::Generic("Failed to get next sequence".to_string()),
-                )?;
-                create_refund_txs(
-                    node_tx,
-                    direct_tx,
-                    cpfp_sequence,
-                    direct_sequence,
-                    receiver_pubkey,
-                    network,
-                )
-                .map_err(|e| SignerError::Generic(e.to_string()))?
-            }
+            create_lightning_htlc_refund_txs(CreateLightningHtlcRefundTxsParams {
+                node_tx,
+                direct_tx,
+                cpfp_sequence,
+                direct_sequence,
+                hash: payment_hash,
+                hash_lock_pubkey: receiver_pubkey,
+                sequence_lock_pubkey: &identity_pubkey,
+                network,
+            })?
+        } else {
+            let (cpfp_sequence, direct_sequence) = next_sequence(old_sequence).ok_or(
+                SignerError::Generic("Failed to get next sequence".to_string()),
+            )?;
+            create_refund_txs(
+                node_tx,
+                direct_tx,
+                cpfp_sequence,
+                direct_sequence,
+                receiver_pubkey,
+                network,
+            )
+            .map_err(|e| SignerError::Generic(e.to_string()))?
         };
 
         info!(
@@ -129,7 +127,7 @@ pub async fn sign_refunds(
             signing_public_key,
             commitments_at(&cpfp_signing_commitments, i)?,
             network,
-            cpfp_adaptor_public_key,
+            cpfp_adaptor,
         )?;
 
         let direct = if let Some(direct_tx) = direct_tx {
@@ -213,7 +211,7 @@ fn build_refund_job(
     signing_public_key: PublicKey,
     spark_commitments: BTreeMap<Identifier, SigningCommitments>,
     network: Network,
-    adaptor_public_key: Option<&PublicKey>,
+    adaptor: Option<FrostAdaptor>,
 ) -> Result<RefundJob, SignerError> {
     let parent_output = first_output(tx).map_err(|e| SignerError::Generic(e.to_string()))?;
     let sighash = sighash_from_tx(&refund_tx, 0, parent_output)
@@ -226,85 +224,10 @@ fn build_refund_job(
         refund_tx,
         sighash.to_raw_hash().to_byte_array(),
         spark_commitments,
-        adaptor_public_key,
+        adaptor,
         network,
     ))
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use bitcoin::secp256k1::PublicKey;
-    use macros::async_test_all;
-
-    use super::{SignRefundsParams, sign_refunds};
-    use crate::Network;
-    use crate::services::LeafKeyTweak;
-    use crate::signer::testing::{RecordingSparkSigner, operator_commitments};
-    use crate::signer::{FrostDerivation, LeafSigningKey, SparkSigner};
-    use crate::tree::TreeNodeId;
-    use crate::tree::tests::create_test_leaf_held_under;
-
-    /// Signs the refunds that send one leaf held under the key derived from
-    /// `held_under`. Returns the key each FROST job asked for, the public key
-    /// each signed refund is recorded under, and the held key's public key.
-    async fn sign_sending_refunds(
-        held_under: &TreeNodeId,
-    ) -> (Vec<FrostDerivation>, Vec<PublicKey>, PublicKey) {
-        let recorder = Arc::new(RecordingSparkSigner::new());
-        let signer: Arc<dyn SparkSigner> = recorder.clone();
-        let held_key = signer.get_public_key_for_leaf(held_under).await.unwrap();
-        let leaf = LeafKeyTweak {
-            node: create_test_leaf_held_under("leaf", held_key),
-            signing_key: LeafSigningKey {
-                derived_from: held_under.clone(),
-            },
-        };
-        let receiver = signer.get_identity_public_key().await.unwrap();
-
-        let signed = sign_refunds(SignRefundsParams {
-            spark_signer: &signer,
-            leaves: std::slice::from_ref(&leaf),
-            cpfp_signing_commitments: vec![operator_commitments(3).await],
-            direct_signing_commitments: vec![operator_commitments(3).await],
-            direct_from_cpfp_signing_commitments: vec![operator_commitments(3).await],
-            receiver_pubkey: &receiver,
-            payment_hash: None,
-            network: Network::Regtest,
-            cpfp_adaptor_public_key: None,
-        })
-        .await
-        .unwrap();
-
-        let signed_under = signed
-            .cpfp_signed_tx
-            .iter()
-            .chain(&signed.direct_signed_tx)
-            .chain(&signed.direct_from_cpfp_signed_tx)
-            .map(|tx| tx.signing_public_key)
-            .collect();
-        (recorder.frost_derivations(), signed_under, held_key)
-    }
-
-    /// Every refund that sends a leaf away is signed with the key the leaf is
-    /// held under, and recorded under that key's public key, whatever id the
-    /// key derives from.
-    #[async_test_all]
-    async fn sending_signs_every_refund_with_the_key_the_leaf_is_held_under() {
-        for held_under in [TreeNodeId::generate(), "leaf".parse().unwrap()] {
-            let (derivations, signed_under, held_key) = sign_sending_refunds(&held_under).await;
-
-            assert!(!derivations.is_empty());
-            assert!(
-                derivations.iter().all(|d| *d
-                    == FrostDerivation::SigningLeaf {
-                        leaf_id: held_under.clone()
-                    }),
-                "{derivations:?}"
-            );
-            assert_eq!(signed_under.len(), derivations.len());
-            assert!(signed_under.iter().all(|key| *key == held_key));
-        }
-    }
-}
+mod tests;

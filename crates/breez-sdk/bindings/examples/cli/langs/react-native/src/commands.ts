@@ -2,19 +2,21 @@
  * Command registry and all command handlers for the Breez SDK React Native CLI.
  *
  * Mirrors ALL commands from the Rust CLI:
- *   get-info, get-payment, sync, list-payments, receive, pay, pay-batch, lnurl-pay,
- *   lnurl-withdraw, lnurl-auth, claim-htlc-payment, claim-deposit,
- *   fetch-claim-deposit-quote, parse, refund-deposit, list-unclaimed-deposits,
- *   buy-bitcoin, bridge-from-cash-app, bridge-to-cash-app,
+ *   get-info, get-payment, fetch-lightning-send-status, sync, list-payments,
+ *   receive, pay, pay-batch, lnurl-pay, lnurl-withdraw, lnurl-auth,
+ *   claim-htlc-payment, fetch-htlc-payments, claim-deposit, fetch-claim-deposit-quote, parse,
+ *   refund-deposit, list-unclaimed-deposits, buy-bitcoin,
  *   check-lightning-address-available, get-lightning-address,
  *   register-lightning-address, delete-lightning-address, list-fiat-currencies,
  *   list-fiat-rates, recommended-fees, get-tokens-metadata,
  *   fetch-conversion-limits, get-user-settings, set-user-settings,
- *   get-spark-status, advanced (subcommand), issuer (subcommand),
- *   contacts (subcommand), webhooks (subcommand)
+ *   get-spark-status, advanced (subcommand), bridging (subcommand),
+ *   issuer (subcommand), contacts (subcommand), token-allowances (subcommand),
+ *   pull-payment, webhooks (subcommand)
  */
 
 import {
+  Bolt11InvoiceDescription,
   InputType_Tags,
   ReceivePaymentMethod,
   SendPaymentMethod_Tags,
@@ -22,19 +24,20 @@ import {
   OnchainConfirmationSpeed,
   ConversionType,
   ConversionOptions,
-  DeliveryMethod,
   FeePolicy,
   PaymentType,
   PaymentStatus,
   AssetFilter,
   PaymentDetailsFilter,
   MaxFee,
+  MaxOnchainFee,
   Fee,
   SparkHtlcStatus,
   SparkMasterIdentityPublicKey,
   TokenTransactionType,
   BuyBitcoinRequest,
   MoonpayDelivery,
+  MtPelerinAmount,
   getSparkStatus,
   PaymentRequest,
   CrossChainRouteFilter,
@@ -48,12 +51,15 @@ import type {
   TokenIssuerInterface,
   CrossChainRoutePair,
   CrossChainAddressDetails,
+  PullReceiver,
 } from '@breeztech/breez-sdk-spark-react-native'
 import { generateRandomBytes, sha256Hash, bytesToHex } from './crypto_utils'
 import { formatValue } from './serialization'
 import { dispatchAdvancedCommand } from './advanced'
+import { dispatchBridgingCommand } from './bridging'
 import { dispatchIssuerCommand } from './issuer'
 import { dispatchContactsCommand } from './contacts'
+import { dispatchTokenAllowancesCommand } from './token_allowances'
 import { dispatchWebhooksCommand } from './webhooks'
 import { dispatchStableBalanceCommand } from './stable_balance'
 
@@ -175,6 +181,7 @@ export function splitArgs(line: string): string[] {
 export const COMMAND_NAMES = [
   'get-info',
   'get-payment',
+  'fetch-lightning-send-status',
   'sync',
   'list-payments',
   'receive',
@@ -184,14 +191,14 @@ export const COMMAND_NAMES = [
   'lnurl-withdraw',
   'lnurl-auth',
   'claim-htlc-payment',
+  'fetch-htlc-payments',
   'claim-deposit',
   'fetch-claim-deposit-quote',
   'parse',
   'refund-deposit',
   'list-unclaimed-deposits',
   'buy-bitcoin',
-  'bridge-from-cash-app',
-  'bridge-to-cash-app',
+  'bridging',
   'check-lightning-address-available',
   'get-lightning-address',
   'register-lightning-address',
@@ -209,6 +216,8 @@ export const COMMAND_NAMES = [
   'advanced',
   'issuer',
   'contacts',
+  'token-allowances',
+  'pull-payment',
   'webhooks',
   'stable-balance',
 ]
@@ -223,6 +232,7 @@ export function buildCommandRegistry(): Map<string, CommandDef> {
   const commands: CommandDef[] = [
     { name: 'get-info', description: 'Get balance information', run: handleGetInfo },
     { name: 'get-payment', description: 'Get the payment with the given ID', run: handleGetPayment },
+    { name: 'fetch-lightning-send-status', description: 'Fetch the status of a Lightning payment of a Bolt11 invoice from the operators', run: handleFetchLightningSendStatus },
     { name: 'sync', description: 'Sync wallet state', run: handleSync },
     { name: 'list-payments', description: 'List payments', run: handleListPayments },
     { name: 'receive', description: 'Receive a payment', run: handleReceive },
@@ -232,14 +242,14 @@ export function buildCommandRegistry(): Map<string, CommandDef> {
     { name: 'lnurl-withdraw', description: 'Withdraw using LNURL', run: handleLnurlWithdraw },
     { name: 'lnurl-auth', description: 'Authenticate using LNURL', run: handleLnurlAuth },
     { name: 'claim-htlc-payment', description: 'Claim an HTLC payment', run: handleClaimHtlcPayment },
+    { name: 'fetch-htlc-payments', description: 'Fetch the HTLC payments locked to a payment hash from the operators', run: handleFetchHtlcPayments },
     { name: 'claim-deposit', description: 'Claim an on-chain deposit', run: handleClaimDeposit },
     { name: 'fetch-claim-deposit-quote', description: 'Quote both ways of claiming a deposit', run: handleFetchClaimDepositQuote },
     { name: 'parse', description: 'Parse an input (invoice, address, LNURL)', run: handleParse },
     { name: 'refund-deposit', description: 'Refund an on-chain deposit', run: handleRefundDeposit },
     { name: 'list-unclaimed-deposits', description: 'List unclaimed on-chain deposits', run: handleListUnclaimedDeposits },
     { name: 'buy-bitcoin', description: 'Buy Bitcoin via external provider', run: handleBuyBitcoin },
-    { name: 'bridge-from-cash-app', description: 'Bridge from Cash App to USDC/USDT on an external chain', run: handleBridgeFromCashApp },
-    { name: 'bridge-to-cash-app', description: 'Bridge USDC/USDT from an external chain to a Cash App user', run: handleBridgeToCashApp },
+    { name: 'bridging', description: 'Bridging commands (use "bridging help" for details)', run: handleBridging },
     { name: 'check-lightning-address-available', description: 'Check if a lightning address username is available', run: handleCheckLightningAddress },
     { name: 'get-lightning-address', description: 'Get registered lightning address', run: handleGetLightningAddress },
     { name: 'register-lightning-address', description: 'Register a lightning address', run: handleRegisterLightningAddress },
@@ -257,6 +267,8 @@ export function buildCommandRegistry(): Map<string, CommandDef> {
     { name: 'advanced', description: 'Expert-only commands (use "advanced help" for details)', run: handleAdvanced },
     { name: 'issuer', description: 'Token issuer commands (use "issuer help" for details)', run: handleIssuer },
     { name: 'contacts', description: 'Contacts commands (use "contacts help" for details)', run: handleContacts },
+    { name: 'token-allowances', description: 'Token allowance commands (use "token-allowances help" for details)', run: handleTokenAllowances },
+    { name: 'pull-payment', description: 'Pull a payment from a wallet that granted this wallet an allowance', run: handlePullPayment },
     { name: 'webhooks', description: 'Webhook commands (use "webhooks help" for details)', run: handleWebhooks },
     { name: 'stable-balance', description: 'Stable balance commands (use "stable-balance help" for details)', run: handleStableBalance },
   ]
@@ -366,6 +378,17 @@ async function handleGetPayment(sdk: BreezSdkInterface, _tokenIssuer: TokenIssue
   }
 
   const result = await sdk.getPayment({ paymentId: args[0] })
+  return formatValue(result)
+}
+
+// --- fetch-lightning-send-status ---
+
+async function handleFetchLightningSendStatus(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
+  if (args.length < 1) {
+    return 'Usage: fetch-lightning-send-status <invoice>'
+  }
+
+  const result = await sdk.fetchLightningSendStatus({ invoice: args[0] })
   return formatValue(result)
 }
 
@@ -483,7 +506,7 @@ async function handleListPayments(sdk: BreezSdkInterface, _tokenIssuer: TokenIss
 async function handleReceive(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
   const method = parseFlag(args, '--method', '-m')
   if (!method) {
-    return 'Usage: receive -m <method> [options]\nMethods: sparkaddress, sparkinvoice, bitcoin, bolt11, crosschain\n\nOptions:\n  -d, --description <desc>       Optional description\n  -a, --amount <amount>          Amount in sats or token base units\n  -t, --token-identifier <id>    Token identifier (sparkinvoice/crosschain)\n  -e, --expiry-secs <secs>       Expiry time in seconds from now\n  -s, --sender-public-key <key>  Sender public key (sparkinvoice only)\n  --hodl                         Create a HODL invoice (bolt11 only)\n  --cross-chain-max-slippage-bps   Max slippage bps (crosschain)\n  --cross-chain-fees-included      Deduct fees from amount (crosschain)\n  --cross-chain-target-overpay-bps Overpay buffer bps (crosschain)\n  --cross-chain-to-bitcoin         Deliver as Bitcoin instead of stable token'
+    return 'Usage: receive -m <method> [options]\nMethods: sparkaddress, sparkinvoice, bitcoin, bolt11, crosschain\n\nOptions:\n  -d, --description <desc>       Optional description\n  -a, --amount <amount>          Amount in sats or token base units\n  -t, --token-identifier <id>    Token identifier (sparkinvoice/crosschain)\n  -e, --expiry-secs <secs>       Expiry time in seconds from now\n  -s, --sender-public-key <key>  Sender public key (sparkinvoice only)\n  --hodl                         Create a HODL invoice (bolt11 only)\n  --preimage <hex>               Preimage (hex) for bolt11 invoice (conflicts with --hodl)\n  --description-hash <hex>       Description hash (hex SHA-256) for bolt11 invoice (conflicts with -d)\n  --cross-chain-max-slippage-bps   Max slippage bps (crosschain)\n  --cross-chain-fees-included      Deduct fees from amount (crosschain)\n  --cross-chain-target-overpay-bps Overpay buffer bps (crosschain)\n  --cross-chain-to-bitcoin         Deliver as Bitcoin instead of stable token\n  --cross-chain-refund-address <addr> Payer refund address (crosschain)'
   }
 
   const description = parseFlag(args, '--description', '-d')
@@ -492,11 +515,14 @@ async function handleReceive(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerIn
   const expirySecsStr = parseFlag(args, '--expiry-secs', '-e')
   const senderPublicKey = parseFlag(args, '--sender-public-key', '-s')
   const hodl = hasFlag(args, '--hodl')
+  const callerPreimage = parseFlag(args, '--preimage')
+  const descriptionHash = parseFlag(args, '--description-hash')
   const newAddress = hasFlag(args, '--new-address')
   const crossChainMaxSlippageBps = parseNumericFlag(args, '--cross-chain-max-slippage-bps')
   const crossChainFeesIncluded = hasFlag(args, '--cross-chain-fees-included')
   const crossChainTargetOverpayBps = parseNumericFlag(args, '--cross-chain-target-overpay-bps')
   const crossChainToBitcoin = hasFlag(args, '--cross-chain-to-bitcoin')
+  const crossChainRefundAddress = parseFlag(args, '--cross-chain-refund-address')
   const routeIndex = parseNumericFlag(args, '--route')
 
   const amount = amountStr !== undefined ? BigInt(amountStr) : undefined
@@ -538,6 +564,13 @@ async function handleReceive(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerIn
       break
 
     case 'bolt11': {
+      if (hodl && callerPreimage) {
+        return 'Error: --hodl and --preimage are mutually exclusive'
+      }
+      if (description && descriptionHash) {
+        return 'Error: --description and --description-hash are mutually exclusive'
+      }
+
       let paymentHash: string | undefined
 
       if (hodl) {
@@ -554,11 +587,14 @@ async function handleReceive(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerIn
 
       const amountSats = amount !== undefined ? amount : undefined
       paymentMethod = new ReceivePaymentMethod.Bolt11Invoice({
-        description: description ?? '',
+        description: descriptionHash
+          ? new Bolt11InvoiceDescription.Hash({ hash: descriptionHash })
+          : new Bolt11InvoiceDescription.Memo({ memo: description ?? '' }),
         amountSats,
         expirySecs,
         paymentHash,
         receiverIdentityPublicKey: undefined,
+        preimage: callerPreimage,
       })
       break
     }
@@ -590,6 +626,7 @@ async function handleReceive(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerIn
         feeMode,
         maxSlippageBps: crossChainMaxSlippageBps,
         targetOverpayBps: crossChainTargetOverpayBps,
+        refundAddress: crossChainRefundAddress,
       })
       break
     }
@@ -692,7 +729,7 @@ async function handlePay(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterf
   if (prepareResponse.paymentMethod?.tag === SendPaymentMethod_Tags.CrossChainAddress) {
     const pm = prepareResponse.paymentMethod.inner
     const serviceFeeAsset = serviceFeeDenomination(pm.serviceFeeAsset, pm.serviceFeeAssetDecimals)
-    const denomination = tokenIdentifier ? 'token base units' : 'sats'
+    const denomination = tokenIdentifier || prepareResponse.tokenIdentifier ? 'token base units' : 'sats'
     lines.push(
       `Cross-chain send: ${pm.amountIn} ${denomination} (~${pm.assetAmountIn} ${pm.route.asset})` +
       ` -> ~${pm.estimatedOut} ${pm.route.asset} on ${pm.route.chain} to ${pm.recipientAddress}`
@@ -982,11 +1019,29 @@ async function handleLnurlAuth(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuer
 // --- claim-htlc-payment ---
 
 async function handleClaimHtlcPayment(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
-  if (args.length < 1) {
-    return 'Usage: claim-htlc-payment <preimage>'
+  const positional = positionalArgs(args)
+  if (positional.length < 1) {
+    return 'Usage: claim-htlc-payment <preimage> [--transfer-id <id>] [--min-amount-sats <sats>]'
   }
 
-  const result = await sdk.claimHtlcPayment({ preimage: args[0] })
+  const transferId = parseFlag(args, '--transfer-id')
+  const minAmountStr = parseFlag(args, '--min-amount-sats')
+  const minAmountSats = minAmountStr && /^\d+$/.test(minAmountStr) ? BigInt(minAmountStr) : undefined
+  if (minAmountSats === undefined && args.some((arg) => arg.startsWith('--min-amount-sats'))) {
+    return 'Invalid minimum amount'
+  }
+  const result = await sdk.claimHtlcPayment({ preimage: positional[0], transferId, minAmountSats })
+  return formatValue(result)
+}
+
+// --- fetch-htlc-payments ---
+
+async function handleFetchHtlcPayments(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
+  if (args.length < 1) {
+    return 'Usage: fetch-htlc-payments <payment_hash>'
+  }
+
+  const result = await sdk.fetchHtlcPayments({ paymentHash: args[0] })
   return formatValue(result)
 }
 
@@ -995,7 +1050,7 @@ async function handleClaimHtlcPayment(sdk: BreezSdkInterface, _tokenIssuer: Toke
 async function handleClaimDeposit(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
   const positional = positionalArgs(args)
   if (positional.length < 2) {
-    return 'Usage: claim-deposit <txid> <vout> [--fee-sat N | --sat-per-vbyte N | --recommended-fee-leeway N] [--proportional-ppm N]'
+    return 'Usage: claim-deposit <txid> <vout> [--fee-sat N] [--sat-per-vbyte N | --recommended-fee-leeway N] [--proportional-ppm N]'
   }
 
   const txid = positional[0]
@@ -1010,32 +1065,20 @@ async function handleClaimDeposit(sdk: BreezSdkInterface, _tokenIssuer: TokenIss
   const proportionalPpmStr = parseFlag(args, '--proportional-ppm')
   const proportionalPpm = proportionalPpmStr !== undefined ? Number(proportionalPpmStr) : undefined
 
-  if (proportionalPpm !== undefined && satPerVbyteStr === undefined && recommendedFeeLeewayStr === undefined) {
-    return 'Error: proportional_ppm requires sat_per_vbyte or recommended_fee_leeway'
-  }
-
-  let maxFee: MaxFee | undefined
-
-  if (recommendedFeeLeewayStr !== undefined) {
-    if (feeSatStr !== undefined || satPerVbyteStr !== undefined) {
-      return 'Cannot specify fee_sat or sat_per_vbyte when using recommended fee'
-    }
-    maxFee = new MaxFee.NetworkRecommended({
-      leewaySatPerVbyte: BigInt(recommendedFeeLeewayStr),
-      proportionalPpm
-    })
-  } else if (feeSatStr !== undefined && satPerVbyteStr !== undefined) {
-    return 'Cannot specify both --fee-sat and --sat-per-vbyte'
-  } else if (feeSatStr !== undefined) {
-    maxFee = new MaxFee.Fixed({ amount: BigInt(feeSatStr) })
-  } else if (satPerVbyteStr !== undefined) {
-    maxFee = new MaxFee.Rate({ satPerVbyte: BigInt(satPerVbyteStr), proportionalPpm })
+  const maxFeeResult = claimMaxFee(
+    feeSatStr !== undefined ? BigInt(feeSatStr) : undefined,
+    satPerVbyteStr !== undefined ? BigInt(satPerVbyteStr) : undefined,
+    recommendedFeeLeewayStr !== undefined ? BigInt(recommendedFeeLeewayStr) : undefined,
+    proportionalPpm,
+  )
+  if (typeof maxFeeResult === 'string') {
+    return maxFeeResult
   }
 
   const result = await sdk.claimDeposit({
     txid,
     vout,
-    maxFee,
+    maxFee: maxFeeResult,
   })
   return formatValue(result)
 }
@@ -1123,6 +1166,8 @@ async function handleBuyBitcoin(sdk: BreezSdkInterface, _tokenIssuer: TokenIssue
   const amountSat = parseBigIntFlag(args, '--amount-sat')
   const amount = parseBigIntFlag(args, '--amount')
   const feesIncluded = hasFlag(args, '--fees-included')
+  const sourceAmount = parseBigIntFlag(args, '--source-amount')
+  const sourceCurrency = parseFlag(args, '--source-currency')
   const redirectUrl = parseFlag(args, '--redirect-url')
 
   if (amount !== undefined && amountSat !== undefined) {
@@ -1131,8 +1176,19 @@ async function handleBuyBitcoin(sdk: BreezSdkInterface, _tokenIssuer: TokenIssue
   if (feesIncluded && amount === undefined) {
     return 'Error: --fees-included requires --amount'
   }
+  if (sourceAmount !== undefined && sourceCurrency === undefined) {
+    return 'Error: --source-amount requires --source-currency'
+  }
+  if (sourceCurrency !== undefined && sourceAmount === undefined) {
+    return 'Error: --source-currency requires --source-amount'
+  }
+  if (sourceAmount !== undefined && (amountSat !== undefined || amount !== undefined)) {
+    return 'Error: --source-amount conflicts with --amount-sat and --amount'
+  }
 
-  let request: InstanceType<typeof BuyBitcoinRequest.Moonpay> | InstanceType<typeof BuyBitcoinRequest.CashApp>
+  let request: InstanceType<typeof BuyBitcoinRequest.Moonpay>
+    | InstanceType<typeof BuyBitcoinRequest.CashApp>
+    | InstanceType<typeof BuyBitcoinRequest.MtPelerin>
 
   switch (provider.toLowerCase()) {
     case 'cashapp':
@@ -1145,6 +1201,23 @@ async function handleBuyBitcoin(sdk: BreezSdkInterface, _tokenIssuer: TokenIssue
         amountSats: amountSat,
       })
       break
+    case 'mtpelerin':
+    case 'mt_pelerin':
+    case 'mt-pelerin': {
+      let mtPelerinAmount: InstanceType<typeof MtPelerinAmount.Destination>
+        | InstanceType<typeof MtPelerinAmount.Source>
+      if (amountSat !== undefined) {
+        mtPelerinAmount = new MtPelerinAmount.Destination({ amountSats: amountSat })
+      } else if (sourceAmount !== undefined && sourceCurrency !== undefined) {
+        mtPelerinAmount = new MtPelerinAmount.Source({ amount: sourceAmount, currency: sourceCurrency })
+      } else {
+        return 'Error: --amount-sat or --source-amount is required when --provider is mtpelerin'
+      }
+      request = new BuyBitcoinRequest.MtPelerin({
+        amount: mtPelerinAmount,
+      })
+      break
+    }
     default: {
       let delivery: InstanceType<typeof MoonpayDelivery.CrossChain>
         | InstanceType<typeof MoonpayDelivery.Bitcoin>
@@ -1172,114 +1245,16 @@ async function handleBuyBitcoin(sdk: BreezSdkInterface, _tokenIssuer: TokenIssue
     result.url,
   ]
   if (result.crossChainInfo) {
-    lines.push('Delivered as USDC on Solana. Quote:')
+    lines.push('Conversion quote:')
     lines.push(formatValue(result.crossChainInfo))
   }
   return lines.join('\n')
 }
 
-// --- bridge-from-cash-app ---
+// --- bridging (delegation) ---
 
-async function handleBridgeFromCashApp(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
-  const positional = args.filter(a => !a.startsWith('-'))
-  if (positional.length < 1) {
-    return 'Usage: bridge-from-cash-app <recipient> --amount <amount> [--fees-included] [--max-slippage-bps <bps>] [--route <n>]'
-  }
-
-  const recipient = positional[0]
-  const amountStr = parseFlag(args, '--amount')
-  if (!amountStr) {
-    return 'Error: --amount is required'
-  }
-  const amount = BigInt(amountStr)
-  const feesIncluded = hasFlag(args, '--fees-included')
-  const maxSlippageBps = parseNumericFlag(args, '--max-slippage-bps')
-  const routeIndex = parseNumericFlag(args, '--route')
-
-  const parsed = await sdk.parse(recipient)
-  if (parsed.tag !== InputType_Tags.CrossChainAddress) {
-    return 'Error: Recipient must be a cross-chain (EVM/Solana/Tron) address'
-  }
-  const addressDetails = parsed.inner[0]
-
-  const routeResult = await selectCrossChainRoute(
-    sdk,
-    new CrossChainRouteFilter.Send({ addressDetails, deliveryMethod: DeliveryMethod.Lightning }),
-    routeIndex,
-  )
-
-  const feePolicy = feesIncluded ? FeePolicy.FeesIncluded : undefined
-
-  const response = await sdk.bridgeFromCashApp({
-    address: addressDetails.address,
-    route: routeResult.route,
-    amount,
-    feePolicy,
-    maxSlippageBps,
-  })
-
-  const lines = [routeResult.message]
-  lines.push('Open this URL in a browser to complete the purchase:')
-  lines.push(response.url)
-  const serviceFeeAsset = serviceFeeDenomination(response.serviceFeeAsset, response.serviceFeeAssetDecimals)
-  lines.push(
-    `Deposit ~${response.amountSats} sats; recipient receives ~${response.estimatedOut} ${response.asset}, ` +
-    `service fee ${response.serviceFeeAmount} ${serviceFeeAsset}, expires ${response.expiresAt}`
-  )
-  return lines.join('\n')
-}
-
-// --- bridge-to-cash-app ---
-
-async function handleBridgeToCashApp(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
-  const positional = args.filter(a => !a.startsWith('-'))
-  if (positional.length < 1) {
-    return 'Usage: bridge-to-cash-app <recipient> --amount <amount> --refund-address <address> [--fees-included] [--max-slippage-bps <bps>] [--route <n>]'
-  }
-
-  const recipient = positional[0]
-  const amountStr = parseFlag(args, '--amount')
-  if (!amountStr) {
-    return 'Error: --amount is required'
-  }
-  const amount = BigInt(amountStr)
-  const refundAddress = parseFlag(args, '--refund-address')
-  if (!refundAddress) {
-    return 'Error: --refund-address is required'
-  }
-  const feesIncluded = hasFlag(args, '--fees-included')
-  const maxSlippageBps = parseNumericFlag(args, '--max-slippage-bps')
-  const routeIndex = parseNumericFlag(args, '--route')
-
-  const routeResult = await selectCrossChainRoute(
-    sdk,
-    new CrossChainRouteFilter.Receive({ contractAddress: undefined, deliveryMethod: DeliveryMethod.Lightning }),
-    routeIndex,
-  )
-
-  const feePolicy = feesIncluded ? FeePolicy.FeesIncluded : undefined
-
-  const response = await sdk.bridgeToCashApp({
-    recipient,
-    route: routeResult.route,
-    amount,
-    feePolicy,
-    refundAddress,
-    maxSlippageBps,
-  })
-
-  const info = response.info
-  const route = routeResult.route
-  const serviceFeeAsset = serviceFeeDenomination(info.serviceFeeAsset, info.serviceFeeAssetDecimals)
-  const lines = [routeResult.message]
-  lines.push('Ask the payer to pay:')
-  lines.push(response.paymentRequest)
-  lines.push(
-    `Deposit ${info.depositAmount} ${route.asset} on ${route.chain} to ${info.depositAddress}. ` +
-    `Recipient receives ~${info.expectedReceivedAmount} sats, service fee ${info.serviceFeeAmount} ${serviceFeeAsset}, ` +
-    `expires at ${info.expiresAt}`
-  )
-  return lines.join('\n')
+async function handleBridging(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
+  return dispatchBridgingCommand(args, sdk)
 }
 
 // --- check-lightning-address-available ---
@@ -1500,6 +1475,101 @@ async function handleContacts(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerI
   return dispatchContactsCommand(args, sdk)
 }
 
+// --- token-allowances (delegation) ---
+
+async function handleTokenAllowances(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
+  return dispatchTokenAllowancesCommand(args, sdk)
+}
+
+// --- pull-payment ---
+
+function parsePullReceiver(s: string): PullReceiver {
+  const colonIdx = s.indexOf(':')
+  if (colonIdx === -1) {
+    return { amount: BigInt(s), receiverAddress: undefined }
+  }
+  const address = s.substring(0, colonIdx)
+  const amountStr = s.substring(colonIdx + 1)
+  return { amount: BigInt(amountStr), receiverAddress: address || undefined }
+}
+
+async function handlePullPayment(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
+  const positional = positionalArgs(args)
+  if (positional.length < 2) {
+    return 'Usage: pull-payment <payer_address> <token_identifier> -r <[address:]amount> [-r ...]'
+  }
+
+  const payerAddress = positional[0]
+  const tokenIdentifier = positional[1]
+  const receiverArgs = parseRepeatedFlag(args, '-r', '--receiver')
+
+  if (receiverArgs.length === 0) {
+    return 'Error: at least one -r/--receiver is required'
+  }
+
+  const receivers: PullReceiver[] = receiverArgs.map(parsePullReceiver)
+
+  const prepareResponse = await sdk.preparePullPayment({
+    payerAddress,
+    tokenIdentifier,
+    receivers,
+  })
+
+  const lines: string[] = []
+  lines.push(
+    `Pulling ${prepareResponse.amount} base units of ${prepareResponse.tokenIdentifier} from ${prepareResponse.payerAddress}`
+  )
+  for (const receiver of prepareResponse.receivers) {
+    lines.push(`  ${receiver.amount} to ${receiver.receiverAddress ?? ''}`)
+  }
+
+  const PULL_RETRY_INTERVAL_MS = 5000
+  const PULL_RETRY_WINDOW_MS = 10 * 60 * 1000
+  const deadline = Number(prepareResponse.expiryTime) * 1000 + PULL_RETRY_WINDOW_MS
+
+  let lastResult: any
+  let lastError: any
+
+  while (true) {
+    try {
+      lastResult = await sdk.pullPayment({ prepareResponse })
+      lastError = undefined
+    } catch (e: unknown) {
+      lastError = e
+      lastResult = undefined
+    }
+
+    const now = Date.now()
+
+    if (lastResult && lastResult.status !== PaymentStatus.Pending) {
+      break
+    }
+    if (lastError) {
+      const msg = lastError instanceof Error ? lastError.message : String(lastError)
+      const isRetryable = msg.includes('NetworkError') || msg.includes('SparkError')
+      if (!isRetryable) break
+    }
+    if (now >= deadline) break
+
+    if (lastResult) {
+      lines.push(`The pull ${lastResult.txHash} is pending, checking again in ${PULL_RETRY_INTERVAL_MS / 1000}s`)
+    } else if (lastError) {
+      const msg = lastError instanceof Error ? lastError.message : String(lastError)
+      lines.push(`Sending the pull failed (${msg}), trying again in ${PULL_RETRY_INTERVAL_MS / 1000}s`)
+    }
+
+    await new Promise<void>(resolve => setTimeout(() => resolve(), PULL_RETRY_INTERVAL_MS))
+  }
+
+  if (lastError) {
+    const msg = lastError instanceof Error ? lastError.message : String(lastError)
+    return lines.join('\n') + '\n' + `Error: ${msg}`
+  }
+
+  lines.push(formatValue(lastResult))
+  return lines.join('\n')
+}
+
 // --- webhooks (delegation) ---
 
 async function handleWebhooks(sdk: BreezSdkInterface, _tokenIssuer: TokenIssuerInterface, args: string[]): Promise<string> {
@@ -1513,6 +1583,47 @@ async function handleStableBalance(sdk: BreezSdkInterface, _tokenIssuer: TokenIs
 }
 
 // ---------------------------------------------------------------------------
+// Claim fee helpers
+// ---------------------------------------------------------------------------
+
+function claimMaxFee(
+  feeSat: bigint | undefined,
+  satPerVbyte: bigint | undefined,
+  recommendedFeeLeeway: bigint | undefined,
+  proportionalPpm: number | undefined,
+): MaxFee | string | undefined {
+  if (satPerVbyte !== undefined && recommendedFeeLeeway !== undefined) {
+    return 'Error: Cannot specify both sat_per_vbyte and recommended_fee_leeway'
+  }
+  if (satPerVbyte !== undefined) {
+    return MaxFee.create({
+      onchain: new MaxOnchainFee.Rate({ satPerVbyte }),
+      proportionalPpm,
+      fixedSats: feeSat,
+    })
+  }
+  if (recommendedFeeLeeway !== undefined) {
+    return MaxFee.create({
+      onchain: new MaxOnchainFee.NetworkRecommended({
+        leewaySatPerVbyte: recommendedFeeLeeway,
+      }),
+      proportionalPpm,
+      fixedSats: feeSat,
+    })
+  }
+  if (feeSat !== undefined) {
+    return MaxFee.create({
+      onchain: new MaxOnchainFee.Fixed({ amount: feeSat }),
+      proportionalPpm,
+    })
+  }
+  if (proportionalPpm !== undefined) {
+    return 'Error: proportional_ppm requires fee_sat, sat_per_vbyte or recommended_fee_leeway'
+  }
+  return undefined
+}
+
+// ---------------------------------------------------------------------------
 // Cross-chain helpers
 // ---------------------------------------------------------------------------
 
@@ -1520,6 +1631,13 @@ function serviceFeeDenomination(asset: string | undefined | null, decimals: numb
   if (!asset) return 'sats'
   if (decimals != null) return `${asset} (${decimals} decimals)`
   return asset
+}
+
+function requestedAmountLabel(route: CrossChainRoutePair): string {
+  if (route.requestedAmount != null) {
+    return `, requests ${route.requestedAmount} base units`
+  }
+  return ''
 }
 
 function maybeTruncateAddress(addr: string | undefined | null): string {
@@ -1544,7 +1662,8 @@ async function selectCrossChainRoute(
   if (routes.length === 1) {
     const route = routes[0]
     const message = `Auto-selected route: ${route.asset} on ${route.chain}` +
-      `${maybeTruncateAddress(route.contractAddress)} [${CrossChainProvider[route.provider] ?? route.provider}]`
+      `${maybeTruncateAddress(route.contractAddress)} [${CrossChainProvider[route.provider] ?? route.provider}]` +
+      requestedAmountLabel(route)
     return { route, message }
   }
 
@@ -1553,7 +1672,8 @@ async function selectCrossChainRoute(
     const r = routes[i]
     routeLines.push(
       `  ${i + 1}. ${r.asset} on ${r.chain}` +
-      `${maybeTruncateAddress(r.contractAddress)} [${CrossChainProvider[r.provider] ?? r.provider}]`
+      `${maybeTruncateAddress(r.contractAddress)} [${CrossChainProvider[r.provider] ?? r.provider}]` +
+      requestedAmountLabel(r)
     )
   }
 

@@ -4,13 +4,13 @@ The SDK supports various configuration options to customize its behavior. During
 
 ## Max deposit claim fee
 
-Receiving Bitcoin payments through on-chain deposits may involve fees. This option controls automatic claiming of incoming funds: the SDK claims a deposit when the required fees fit the configured threshold. The available options are:
+Receiving Bitcoin payments through on-chain deposits may involve fees. This option controls automatic claiming of incoming funds: the SDK claims a deposit when the required fees fit the configured threshold. Its on-chain part, {{#name onchain}}, is one of:
 
 - Absolute fee amount in sats
 - Feerate in sats/vbyte
 - Fastest network recommended fee at the time of claim, with a leeway in sats/vbyte
 
-The feerate and the network recommended fee can also allow a share of the deposit amount on top, set as {{#name proportional_ppm}} in parts per million (1000 ppm is 0.1%). This covers a provider fee that grows with the deposit, which a feerate alone cannot: without it, a large deposit can exceed the ceiling even when on-chain fees are low. The absolute amount is a cap on the total and takes no share.
+On top of it, {{#name proportional_ppm}} can allow a share of the deposit amount, in parts per million (1000 ppm is 0.1%). This covers a provider fee that grows with the deposit, which the on-chain part alone cannot: without it, a large deposit can exceed the ceiling even when on-chain fees are low. {{#name fixed_sats}} adds a fixed number of sats on top of the on-chain part, to allow for a flat provider fee, for example a ceiling of 1 sat/vbyte plus 500 sats. It counts toward every claim, early ones included.
 
 You can also disable automatic claiming entirely. Deposits that are not automatically claimed require manual intervention.
 
@@ -187,5 +187,7 @@ Constraints:
 {{#tabs config:cross-chain-config}}
 
 The {{#name default_slippage_bps}} field sets the per-instance slippage default applied when the per-request {{#name max_slippage_bps}} is unset. It must be in the 10 to 500 basis-point range; when {{#name default_slippage_bps}} itself is unset, the SDK falls back to a built-in default of 100 bps (1%).
+
+The {{#name default_target_overpay_bps}} field sets the overpay added to a payment when fees are excluded, so a price move doesn't leave the recipient short. The recipient receives it. It must be in the 0 to 500 bps range, and 0 turns it off. When it is unset, the SDK falls back to 15 bps. A request's own {{#name target_overpay_bps}} takes precedence where the request has one.
 
 See [USDC/USDT](./cross_chain.md) for the provider lineup, status lifecycle, retry-safety semantics, and limitations.

@@ -57,11 +57,14 @@ async fn receive_hodl_invoice_payment(sdk: &BreezSdk) -> Result<()> {
     let response = sdk
         .receive_payment(ReceivePaymentRequest {
             payment_method: ReceivePaymentMethod::Bolt11Invoice {
-                description: "HODL invoice".to_string(),
+                description: Bolt11InvoiceDescription::Memo {
+                    memo: "HODL invoice".to_string(),
+                },
                 amount_sats: Some(50_000),
                 expiry_secs: None,
                 payment_hash: Some(payment_hash),
                 receiver_identity_public_key: None,
+                preimage: None,
             },
         })
         .await?;
@@ -112,11 +115,34 @@ async fn list_claimable_htlc_payments(sdk: &BreezSdk) -> Result<Vec<Payment>> {
     Ok(payments)
 }
 
+async fn fetch_htlc_payments(sdk: &BreezSdk) -> Result<Vec<HtlcPayment>> {
+    // ANCHOR: fetch-htlc-payments
+    let payment_hash = "<payment hash hex>".to_string();
+    let response = sdk
+        .fetch_htlc_payments(FetchHtlcPaymentsRequest { payment_hash })
+        .await?;
+    let payments = response.payments;
+
+    for payment in &payments {
+        info!("HTLC payment ID: {}", payment.id);
+    }
+    // ANCHOR_END: fetch-htlc-payments
+    Ok(payments)
+}
+
 async fn claim_htlc_payment(sdk: &BreezSdk) -> Result<Payment> {
     // ANCHOR: claim-htlc-payment
     let preimage = "<preimage hex>".to_string();
+    // Optionally, set the ID of the payment to claim
+    let optional_transfer_id = Some("<payment id>".to_string());
+    // Optionally, set the least you expect to receive
+    let optional_min_amount_sats = Some(50_000);
     let response = sdk
-        .claim_htlc_payment(ClaimHtlcPaymentRequest { preimage })
+        .claim_htlc_payment(ClaimHtlcPaymentRequest {
+            preimage,
+            transfer_id: optional_transfer_id,
+            min_amount_sats: optional_min_amount_sats,
+        })
         .await?;
     let payment = response.payment;
     // ANCHOR_END: claim-htlc-payment

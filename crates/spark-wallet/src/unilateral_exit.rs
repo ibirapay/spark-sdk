@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use bitcoin::{Address, Amount, FeeRate, OutPoint, Transaction, Txid};
 use spark::{
     services::{
-        ConfirmedExitNode, CpfpInput, ExitChainState, ExitNodeConfirmation, ExitRefund,
-        ExitRefundState, UnilateralExitPlan, build_anchorless_refund_child, build_cpfp_child,
-        csv_timelock, p2tr_key_path_input_weight, walk_unilateral_exit_chain,
+        ConfirmedExitNode, CpfpChild, CpfpFunding, CpfpInput, ExitChainState, ExitNodeConfirmation,
+        ExitRefund, ExitRefundState, UnilateralExitPlan, build_anchorless_refund_child,
+        build_cpfp_child, csv_timelock, p2tr_key_path_input_weight, walk_unilateral_exit_chain,
     },
     signer::LeafSigningKey,
     tree::{LeafPedigree, TreeNode, TreeNodeId, TreeNodeStatus},
@@ -116,7 +116,7 @@ pub struct ExitTx {
     pub node_id: Option<TreeNodeId>,
     pub txid: bitcoin::Txid,
     /// Broadcast unless `status` marks it already-on-chain. The pre-signed exit tx
-    /// for Node/Refund, the unsigned fan-out for FanOut.
+    /// for Node/Refund, the unsigned fan-out for `FanOut`.
     pub base_tx: Transaction,
     /// The unsigned PSBT the caller signs; `None` when nothing needs signing (an
     /// adopted fan-out, an already-confirmed step, or a self-fee `direct` tx).
@@ -165,13 +165,13 @@ pub struct ExitBranch {
 /// via [`SparkWallet::create_refund_sweep_transaction`](crate::SparkWallet::create_refund_sweep_transaction).
 #[derive(Clone, Debug)]
 pub struct UnilateralExitBuild {
-    /// Present only when the funding needed splitting across branches.
+    /// Present only when the funding needed splitting across the chains.
     pub fan_out: Option<ExitTx>,
     pub branches: Vec<ExitBranch>,
     /// Every leaf's refund output to sweep (adopted on-chain or freshly driven).
     pub refund_outputs: Vec<RefundOutput>,
-    /// Terminal CPFP-change outputs to fold into the sweep (only branches whose
-    /// refund child was built fresh).
+    /// The change of the CPFP child of each chain's last parent, where the build
+    /// built one, to fold into the sweep.
     pub cpfp_change_inputs: Vec<CpfpChangeInput>,
     pub recoverable_value_sat: u64,
     /// CPFP-package fees of the txs built fresh, paid by the funding UTXOs.
@@ -455,7 +455,46 @@ pub struct ExitCheck {
     /// either not asked about or its lookup failed, and neither of those says
     /// anything about where the transaction is.
     pub not_confirmed: HashSet<Txid>,
+    /// Transactions in the caller's list that still have to confirm, where the
+    /// chain service failed a query for an outpoint that the transaction or its
+    /// CPFP child spends.
+    pub unverified: HashSet<Txid>,
     pub pending: Vec<ChainQuery>,
+}
+
+/// A transaction in the caller's list, or the CPFP child of one.
+struct ExitTransaction<'a> {
+    txid: Txid,
+    tx: &'a Transaction,
+    /// Set for a CPFP child: its parent in the caller's list.
+    cpfp_parent: Option<Txid>,
+    /// Whether the caller last recorded it in a block. The caller records no
+    /// CPFP child.
+    confirmed: bool,
+}
+
+/// The transactions in the caller's list, in its order, each followed by its
+/// CPFP child.
+fn exit_transactions(txs: &[ExitCheckInput]) -> Vec<ExitTransaction<'_>> {
+    let mut transactions = Vec::with_capacity(txs.len().saturating_mul(2));
+    for input in txs {
+        let txid = input.tx.compute_txid();
+        transactions.push(ExitTransaction {
+            txid,
+            tx: &input.tx,
+            cpfp_parent: None,
+            confirmed: input.confirmed,
+        });
+        if let Some(cpfp) = &input.cpfp {
+            transactions.push(ExitTransaction {
+                txid: cpfp.compute_txid(),
+                tx: cpfp,
+                cpfp_parent: Some(txid),
+                confirmed: false,
+            });
+        }
+    }
+    transactions
 }
 
 /// Reads back an exit a caller kept, saying which of its transactions are in a
@@ -463,32 +502,42 @@ pub struct ExitCheck {
 /// perform `pending`, feed the results back, and repeat until nothing is
 /// pending.
 ///
-/// It asks as little as it can. Transactions are checked deepest first, and one
-/// in a block settles everything it depends on, so a finished exit costs a
-/// lookup or two rather than one per transaction. Only where the answer is no,
-/// and only at the frontier, does it ask what took the outpoint instead: below an
-/// unconfirmed transaction there is no outpoint yet for anything to take.
+/// A CPFP child is a transaction of the exit like the ones in the caller's
+/// list. For each transaction that still has to confirm, the check reads the
+/// spend of every outpoint its inputs refer to.
 #[must_use]
 pub fn check_exit_chain(txs: &[ExitCheckInput], observed: &[Observation]) -> ExitCheck {
     let index = ObservedIndex::new(observed);
     let mut pending: Vec<ChainQuery> = Vec::new();
     let mut confirmed: HashMap<Txid, Option<u32>> = HashMap::new();
-    let mut settled: HashSet<Txid> = HashSet::new();
     let mut not_confirmed: HashSet<Txid> = HashSet::new();
+    let mut unverified: HashSet<Txid> = HashSet::new();
     let mut diverged = false;
 
-    let by_txid: HashMap<Txid, &ExitCheckInput> =
-        txs.iter().map(|t| (t.tx.compute_txid(), t)).collect();
+    let transactions = exit_transactions(txs);
+    let by_txid: HashMap<Txid, &ExitTransaction> = transactions
+        .iter()
+        .map(|transaction| (transaction.txid, transaction))
+        .collect();
+    let spenders = spenders(&transactions, &by_txid);
+    let mut expected = expected_in_block(&transactions, &by_txid, &spenders);
 
-    // Deepest first, so a transaction in a block spares every lookup above it.
-    for input in txs.iter().rev() {
-        let txid = input.tx.compute_txid();
-        if settled.contains(&txid) {
+    // Deepest first. The check queries a transaction it expects in a block
+    // only when no other one it expects in a block has an output of it as an
+    // input: when that one is in a block, so is this one. It also queries the
+    // parent of a CPFP child, for the parent's block height.
+    for transaction in transactions.iter().rev() {
+        let txid = transaction.txid;
+        if !expected.contains(&txid) || confirmed.contains_key(&txid) {
             continue;
         }
-        // Only what the caller saw in a block is worth asking about: the rest was
-        // never there, and the frontier pass below covers it.
-        if !input.confirmed {
+        let spender_expected = spenders.get(&txid).into_iter().flatten().any(|spender| {
+            expected.contains(spender)
+                && by_txid
+                    .get(spender)
+                    .is_some_and(|spender| spender.cpfp_parent != Some(txid))
+        });
+        if spender_expected {
             continue;
         }
         let query = ChainQuery::TxConfirmed(txid);
@@ -496,22 +545,20 @@ pub fn check_exit_chain(txs: &[ExitCheckInput], observed: &[Observation]) -> Exi
             Some(ChainResult::Confirmed {
                 confirmed: true,
                 block_height,
-            }) => {
-                confirmed.insert(txid, *block_height);
-                mark_settled(&by_txid, txid, &mut confirmed, &mut settled);
-            }
-            // Not in a block: whether a reorg undid it or it never landed, the
-            // frontier pass below asks what is there instead.
+            }) => mark_in_block(&by_txid, &index, txid, *block_height, &mut confirmed),
             Some(ChainResult::Confirmed {
                 confirmed: false, ..
             }) => {
+                expected.remove(&txid);
                 not_confirmed.insert(txid);
-                settled.insert(txid);
             }
-            // Unreadable: nothing is known, and asking again next time is all
-            // that can be done.
+            // After a failed lookup, the check still expects a transaction the
+            // caller recorded in a block there. The caller records no CPFP
+            // child, so the check reads the inputs of a CPFP child instead.
             Some(_) => {
-                settled.insert(txid);
+                if !transaction.confirmed {
+                    expected.remove(&txid);
+                }
             }
             None => pending.push(query),
         }
@@ -520,46 +567,42 @@ pub fn check_exit_chain(txs: &[ExitCheckInput], observed: &[Observation]) -> Exi
     if pending.is_empty() {
         // Forward, so a transaction found in a block here opens the one below it
         // in the same pass: the list is in the order the exit was built.
-        for input in txs {
-            let txid = input.tx.compute_txid();
-            if confirmed.contains_key(&txid) {
+        for transaction in &transactions {
+            let in_block = |txid: &Txid| confirmed.contains_key(txid) || expected.contains(txid);
+            if !has_to_confirm(transaction, &by_txid, &spenders, &in_block) {
                 continue;
             }
-            // Not reachable: an input of its own is not in a block, so the
-            // outpoint it would spend does not exist and nothing can have taken
-            // it.
-            if !spend_parents(input, &by_txid).all(|parent| confirmed.contains_key(&parent)) {
-                continue;
-            }
-            // One input answers for a transaction with several (the sweep): they
-            // are all spent by it or none of them are.
-            let Some(spent_outpoint) = input.tx.input.first().map(|i| i.previous_output) else {
-                continue;
-            };
-            let mut outpoints = vec![spent_outpoint];
-            // The anchor its own child would bump, where it has one.
-            if let Some(cpfp) = &input.cpfp {
-                outpoints.extend(
-                    cpfp.input
-                        .iter()
-                        .map(|i| i.previous_output)
-                        .filter(|o| o.txid == txid),
-                );
-            }
-
-            for outpoint in outpoints {
-                let query = ChainQuery::Outspend(outpoint);
-                match index.get(&query) {
-                    Some(ChainResult::Spend(Some(info))) if info.confirmed => {
-                        if info.spender_txid == txid {
-                            confirmed.insert(txid, info.block_height);
-                        } else if !ours(input, info.spender_txid) {
-                            warn!(%outpoint, spender = %info.spender_txid, "check: outpoint taken");
-                            diverged = true;
-                        }
+            // The check skips an output of a transaction of the exit that it has
+            // not found in a block: until that transaction is in a block, the
+            // output does not exist, so it cannot have been spent.
+            let outpoints: Vec<OutPoint> = transaction
+                .tx
+                .input
+                .iter()
+                .map(|input| input.previous_output)
+                .filter(|outpoint| {
+                    !by_txid.contains_key(&outpoint.txid) || in_block(&outpoint.txid)
+                })
+                .collect();
+            match outpoint_spends(transaction.txid, &outpoints, &index) {
+                OutpointSpends::InBlock { block_height } => {
+                    mark_in_block(
+                        &by_txid,
+                        &index,
+                        transaction.txid,
+                        block_height,
+                        &mut confirmed,
+                    );
+                }
+                OutpointSpends::Taken => diverged = true,
+                OutpointSpends::NotSpentInBlock {
+                    without_result,
+                    unreadable,
+                } => {
+                    pending.extend(without_result);
+                    if unreadable {
+                        unverified.insert(transaction.cpfp_parent.unwrap_or(transaction.txid));
                     }
-                    None => pending.push(query),
-                    _ => {}
                 }
             }
         }
@@ -569,26 +612,156 @@ pub fn check_exit_chain(txs: &[ExitCheckInput], observed: &[Observation]) -> Exi
     pending.retain(|query| seen.insert(query.clone()));
 
     not_confirmed.retain(|txid| !confirmed.contains_key(txid));
+    unverified.retain(|txid| !confirmed.contains_key(txid) && !expected.contains(txid));
 
     ExitCheck {
         confirmed,
         diverged,
         not_confirmed,
+        unverified,
         pending,
     }
 }
 
-/// The transactions of this exit whose outputs `input` spends.
-///
-/// The check works from these rather than from the broadcast order the caller
-/// holds, which also lists the fan-out: `input`'s CPFP child spends that, not
-/// `input`. A confirmation says nothing about a transaction it does not spend
-/// from.
+/// Whether `transaction` still has to confirm before the exit is finished. A
+/// transaction in the caller's list has to until it is in a block. A CPFP child
+/// has to while its parent is in no block, or while a transaction that still
+/// has to confirm has an output of the child as an input.
+fn has_to_confirm(
+    transaction: &ExitTransaction,
+    by_txid: &HashMap<Txid, &ExitTransaction>,
+    spenders: &HashMap<Txid, Vec<Txid>>,
+    in_block: &dyn Fn(&Txid) -> bool,
+) -> bool {
+    if in_block(&transaction.txid) {
+        return false;
+    }
+    let Some(parent) = transaction.cpfp_parent else {
+        return true;
+    };
+    !in_block(&parent)
+        || spenders
+            .get(&transaction.txid)
+            .into_iter()
+            .flatten()
+            .filter_map(|spender| by_txid.get(spender))
+            .any(|spender| has_to_confirm(spender, by_txid, spenders, in_block))
+}
+
+/// What the check read about the outpoints of a transaction's inputs. Once one
+/// of them is spent in a block, the check needs no other: spent by the
+/// transaction itself, the transaction is in a block, and spent by another
+/// transaction, the transaction can no longer confirm.
+enum OutpointSpends {
+    InBlock {
+        block_height: Option<u32>,
+    },
+    Taken,
+    NotSpentInBlock {
+        without_result: Vec<ChainQuery>,
+        /// Whether the chain service failed the query for one of them.
+        unreadable: bool,
+    },
+}
+
+fn outpoint_spends(
+    txid: Txid,
+    outpoints: &[OutPoint],
+    index: &ObservedIndex<'_>,
+) -> OutpointSpends {
+    let mut without_result = Vec::new();
+    let mut unreadable = false;
+    for outpoint in outpoints {
+        let query = ChainQuery::Outspend(*outpoint);
+        let info = match index.get(&query) {
+            Some(ChainResult::Spend(Some(info))) if info.confirmed => info,
+            Some(ChainResult::Spend(_)) => continue,
+            Some(_) => {
+                unreadable = true;
+                continue;
+            }
+            None => {
+                without_result.push(query);
+                continue;
+            }
+        };
+        if info.spender_txid == txid {
+            return OutpointSpends::InBlock {
+                block_height: info.block_height,
+            };
+        }
+        warn!(%outpoint, spender = %info.spender_txid, "check: outpoint taken");
+        return OutpointSpends::Taken;
+    }
+    OutpointSpends::NotSpentInBlock {
+        without_result,
+        unreadable,
+    }
+}
+
+/// For each transaction of the exit, the transactions of the exit with one of
+/// its outputs as an input.
+fn spenders(
+    transactions: &[ExitTransaction],
+    by_txid: &HashMap<Txid, &ExitTransaction>,
+) -> HashMap<Txid, Vec<Txid>> {
+    let mut spenders: HashMap<Txid, Vec<Txid>> = HashMap::new();
+    for transaction in transactions {
+        for parent in spend_parents(transaction, by_txid) {
+            spenders.entry(parent).or_default().push(transaction.txid);
+        }
+    }
+    spenders
+}
+
+/// The transactions the check expects in a block: the ones the caller recorded
+/// there, every transaction of the exit with an output among their inputs,
+/// directly or through others, and the CPFP child of a recorded transaction
+/// that, by that record, still has to confirm. The caller records no CPFP
+/// child.
+fn expected_in_block(
+    transactions: &[ExitTransaction],
+    by_txid: &HashMap<Txid, &ExitTransaction>,
+    spenders: &HashMap<Txid, Vec<Txid>>,
+) -> HashSet<Txid> {
+    let recorded: HashSet<Txid> = transactions
+        .iter()
+        .filter(|transaction| transaction.confirmed)
+        .map(|transaction| transaction.txid)
+        .collect();
+    let in_record = |txid: &Txid| recorded.contains(txid);
+    let children: Vec<Txid> = transactions
+        .iter()
+        .filter(|transaction| {
+            transaction
+                .cpfp_parent
+                .is_some_and(|parent| recorded.contains(&parent))
+                && has_to_confirm(transaction, by_txid, spenders, &in_record)
+        })
+        .map(|transaction| transaction.txid)
+        .collect();
+    let mut expected = recorded.clone();
+    let mut stack: Vec<Txid> = recorded.into_iter().collect();
+    while let Some(txid) = stack.pop() {
+        let Some(transaction) = by_txid.get(&txid) else {
+            continue;
+        };
+        for parent in spend_parents(transaction, by_txid) {
+            if expected.insert(parent) {
+                stack.push(parent);
+            }
+        }
+    }
+    expected.extend(children);
+    expected
+}
+
+/// The transactions of this exit with an output among the inputs of `transaction`.
 fn spend_parents<'a>(
-    input: &'a ExitCheckInput,
-    by_txid: &'a HashMap<Txid, &ExitCheckInput>,
+    transaction: &'a ExitTransaction,
+    by_txid: &'a HashMap<Txid, &ExitTransaction>,
 ) -> impl Iterator<Item = Txid> + 'a {
-    input
+    transaction
         .tx
         .input
         .iter()
@@ -596,32 +769,36 @@ fn spend_parents<'a>(
         .filter(|txid| by_txid.contains_key(txid))
 }
 
-/// Whether `spender` is this exit's own transaction for that outpoint.
-fn ours(input: &ExitCheckInput, spender: Txid) -> bool {
-    spender == input.tx.compute_txid()
-        || input
-            .cpfp
-            .as_ref()
-            .is_some_and(|cpfp| cpfp.compute_txid() == spender)
-}
-
-/// Marks `txid` and everything it depends on, transitively, as answered: a
-/// transaction in a block puts every one it spends from in a block too.
-fn mark_settled(
-    by_txid: &HashMap<Txid, &ExitCheckInput>,
+/// Records `txid` in a block at `block_height`, and with it every transaction
+/// of the exit with an output among its inputs, directly or through others.
+/// Each of those gets the height of its own query's result, where the check
+/// has one.
+fn mark_in_block(
+    by_txid: &HashMap<Txid, &ExitTransaction>,
+    index: &ObservedIndex<'_>,
     txid: Txid,
+    block_height: Option<u32>,
     confirmed: &mut HashMap<Txid, Option<u32>>,
-    settled: &mut HashSet<Txid>,
 ) {
-    let mut stack = vec![txid];
+    confirmed.insert(txid, block_height);
+    let mut stack: Vec<Txid> = by_txid
+        .get(&txid)
+        .map(|transaction| spend_parents(transaction, by_txid).collect())
+        .unwrap_or_default();
     while let Some(txid) = stack.pop() {
-        if !settled.insert(txid) {
+        if confirmed.contains_key(&txid) {
             continue;
         }
-        // In a block by the same spend chain, but which one was never asked.
-        confirmed.entry(txid).or_insert(None);
-        if let Some(input) = by_txid.get(&txid) {
-            stack.extend(spend_parents(input, by_txid));
+        let reported = match index.get(&ChainQuery::TxConfirmed(txid)) {
+            Some(ChainResult::Confirmed {
+                confirmed: true,
+                block_height,
+            }) => *block_height,
+            _ => None,
+        };
+        confirmed.insert(txid, reported);
+        if let Some(transaction) = by_txid.get(&txid) {
+            stack.extend(spend_parents(transaction, by_txid));
         }
     }
 }
@@ -704,6 +881,7 @@ fn restore_exit_chain_walk(state: &ExitChainState, leaf_ids: &[TreeNodeId]) -> E
 /// address is read off the tree rather than derived from the signer.
 ///
 /// A leaf with no `refund_tx` is unexitable and is left out.
+#[expect(clippy::implicit_hasher)]
 pub fn leaf_refund_addresses(
     tree_nodes: &HashMap<TreeNodeId, TreeNode>,
     leaf_ids: &[TreeNodeId],
@@ -736,6 +914,7 @@ pub fn refund_sweep_input_fee(fee_rate: FeeRate) -> Option<Amount> {
 /// A step the lookups could not resolve is left out of the state rather than
 /// guessed, so an unreadable chain reports less progress than there is, never
 /// more.
+#[expect(clippy::implicit_hasher)]
 pub fn scan_exit_chain(
     tree_nodes: &HashMap<TreeNodeId, TreeNode>,
     leaf_ids: &[TreeNodeId],
@@ -820,6 +999,7 @@ pub fn scan_exit_chain(
 /// Looks up whether a sweep of each leaf's refund is in a block, from the
 /// leaf's refund address alone. Run it again with the results of `pending`
 /// until none is left.
+#[expect(clippy::implicit_hasher)]
 pub fn scan_refund_sweeps(
     refund_addresses: &HashMap<TreeNodeId, Address>,
     observed: &[Observation],
@@ -890,9 +1070,9 @@ fn interpret_chain(plan: &UnilateralExitPlan, state: &ExitChainState) -> ChainIn
     let node_map = &plan.tree_nodes;
 
     let leaf_ids: Vec<TreeNodeId> = plan
-        .per_branch_funding
+        .selected_leaves
         .iter()
-        .map(|(leaf_id, _)| leaf_id.clone())
+        .map(|leaf| leaf.id.clone())
         .collect();
     let ExitChainWalk {
         nodes,
@@ -944,8 +1124,8 @@ fn flag_unverifiable_confirmation_branches(
     unverifiable_confirmed: &HashSet<TreeNodeId>,
     unverified: &mut HashSet<TreeNodeId>,
 ) {
-    for (leaf_id, _) in &plan.per_branch_funding {
-        let Some(leaf) = node_map.get(leaf_id) else {
+    for selected in &plan.selected_leaves {
+        let Some(leaf) = node_map.get(&selected.id) else {
             continue;
         };
         let Ok(chain) = walk_unilateral_exit_chain(node_map, leaf) else {
@@ -1029,6 +1209,7 @@ enum ResumePoint {
 /// Follows the confirmed spender from the deposit down one branch, classifying
 /// each node into `nodes`/`refunds`. Stops (emitting the next lookup into
 /// `pending`) at the first output whose spender is not yet observed.
+#[expect(clippy::too_many_lines)]
 fn walk_branch(
     node_map: &HashMap<TreeNodeId, TreeNode>,
     leaf_id: &TreeNodeId,
@@ -1065,7 +1246,7 @@ fn walk_branch(
             index,
             block_height,
         } => {
-            for (i, node) in chain_nodes[..=index].iter().enumerate() {
+            for (i, node) in chain_nodes.iter().take(index.saturating_add(1)).enumerate() {
                 nodes.insert(
                     node.id.clone(),
                     NodeState::ConfirmedCpfp {
@@ -1076,19 +1257,19 @@ fn walk_branch(
             }
             // The leaf itself was the confirmed one, so its refund is all that is
             // left, and that is read separately.
-            if index + 1 >= chain_nodes.len() {
+            if index.saturating_add(1) >= chain_nodes.len() {
                 return;
             }
-            index + 1
+            index.saturating_add(1)
         }
     };
 
     // Confirmed parent's node_tx txid; `None` at the root (spends the deposit).
-    let mut prev_confirmed_txid: Option<Txid> = match start {
-        0 => None,
-        i => Some(chain_nodes[i - 1].node_tx.compute_txid()),
-    };
-    for node in &chain_nodes[start..] {
+    let mut prev_confirmed_txid: Option<Txid> = start
+        .checked_sub(1)
+        .and_then(|i| chain_nodes.get(i))
+        .map(|node| node.node_tx.compute_txid());
+    for node in chain_nodes.iter().skip(start) {
         let is_leaf = &node.id == leaf_id;
         let live_outpoint = match prev_confirmed_txid {
             Some(txid) => OutPoint {
@@ -1247,11 +1428,11 @@ fn follow_refund(
     let Some(mut txo) = txos.iter().filter(|t| t.confirmed).max_by_key(|t| t.value) else {
         return RefundTrail::NotOnChain;
     };
-    let mut steps = 0;
+    let mut steps: usize = 0;
     loop {
         // Each step moves to another listed output, so more steps than outputs
         // means the listing contradicts itself.
-        steps += 1;
+        steps = steps.saturating_add(1);
         if steps > txos.len() {
             return RefundTrail::Unreadable;
         }
@@ -1385,6 +1566,7 @@ fn flag_unverified_txs(build: &mut UnilateralExitBuild, interpretation: &ChainIn
 
 /// Assembles the unsigned transactions from a `plan` and a `resolved` on-chain
 /// state, chain-independently. See [`build_unilateral_exit`].
+#[expect(clippy::too_many_lines)]
 pub(crate) fn build_exit(
     plan: &UnilateralExitPlan,
     resolved: &ResolvedExitState,
@@ -1407,16 +1589,27 @@ pub(crate) fn build_exit(
         status: ExitTxStatus::Unconfirmed,
     });
     let fan_out_txid = fan_out.as_ref().map(|f| f.txid);
-    let per_branch_funding = plan.per_branch_funding.clone();
+    // A CPFP child with a fan-out output as an input depends on the fan-out.
+    let fan_out_dependency = |child: &CpfpChild| {
+        fan_out_txid.filter(|fan_out| {
+            child
+                .psbt
+                .unsigned_tx
+                .input
+                .iter()
+                .any(|input| input.previous_output.txid == *fan_out)
+        })
+    };
+    let mut children = CpfpChildren::new(&plan.funding, fee_rate_sat_per_kw);
 
     // A shared ancestor is bumped once, by the first branch that reaches it.
     let mut emitted: HashSet<Txid> = HashSet::new();
-    let mut branches = Vec::with_capacity(per_branch_funding.len());
+    let mut branches = Vec::with_capacity(plan.selected_leaves.len());
     let mut refund_outputs: Vec<RefundOutput> = Vec::new();
-    let mut cpfp_change_inputs: Vec<CpfpChangeInput> = Vec::new();
     let mut cpfp_fee_sat: u64 = 0;
 
-    for (leaf_id, branch_funding) in &per_branch_funding {
+    for selected in &plan.selected_leaves {
+        let leaf_id = &selected.id;
         let leaf = node_map.get(leaf_id).ok_or_else(|| {
             SparkWalletError::Generic(format!("Leaf {leaf_id} missing from exit plan"))
         })?;
@@ -1438,9 +1631,7 @@ pub(crate) fn build_exit(
                  were spent to, or reclaimed by, another owner)."
             );
         }
-        let mut funding = branch_funding.clone();
         let mut txs: Vec<ExitTx> = Vec::new();
-        let mut fan_out_dep = fan_out_txid;
         // Tracked so dependencies survive skipped shared ancestors.
         let mut prev_txid: Option<Txid> = None;
 
@@ -1467,28 +1658,22 @@ pub(crate) fn build_exit(
                 }
 
                 if emitted.insert(node_txid) {
-                    let to_sign = match node_state {
+                    let child = match node_state {
                         // Confirmed: its child already paid, and what that child
                         // left over came back as funding like any other input, so
-                        // the branch keeps what it was assigned.
+                        // the chain keeps what it was assigned.
                         Some(_) => None,
-                        None => {
-                            let child =
-                                build_cpfp_child(&node.node_tx, &funding, fee_rate_sat_per_kw)?;
-                            cpfp_fee_sat = cpfp_fee_sat.saturating_add(child.fee_sat);
-                            funding = vec![child.change_input];
-                            Some(child.psbt)
-                        }
+                        None => Some(children.child_for(&node.node_tx)?),
                     };
                     let mut depends_on = Vec::new();
                     if let Some(p) = parent_txid {
                         depends_on.push(p);
                     }
-                    if to_sign.is_some()
-                        && let Some(fo) = fan_out_dep.take()
-                    {
-                        depends_on.push(fo);
+                    if let Some(child) = &child {
+                        cpfp_fee_sat = cpfp_fee_sat.saturating_add(child.fee_sat);
+                        depends_on.extend(fan_out_dependency(child));
                     }
+                    let to_sign = child.map(|child| child.psbt);
                     let status = match node_state {
                         Some(
                             NodeState::ConfirmedCpfp { block_height }
@@ -1571,7 +1756,6 @@ pub(crate) fn build_exit(
                     status: ExitTxStatus::Unconfirmed,
                 });
             }
-            Some(RefundState::Swept) => {}
             // Drive the cpfp refund with a fresh child; skipped on a stopped branch.
             None if !stopped => {
                 let refund_tx = leaf.refund_tx.clone().ok_or_else(|| {
@@ -1582,39 +1766,8 @@ pub(crate) fn build_exit(
                 let refund_txid = refund_tx.compute_txid();
                 let refund_value = refund_output_value(&refund_tx, leaf_id)?;
                 let refund_csv = csv_timelock(&refund_tx);
-                if !has_anchor(&refund_tx) {
-                    let child = build_anchorless_refund_child(&refund_tx, fee_rate_sat_per_kw)?;
-                    refund_outputs.push(RefundOutput {
-                        outpoint: OutPoint {
-                            txid: child.tx.compute_txid(),
-                            vout: 0,
-                        },
-                        leaf_id: leaf_id.clone(),
-                        value: refund_value.saturating_sub(child.fee_sat),
-                        signing_key: LeafSigningKey {
-                            derived_from: leaf_id.clone(),
-                        },
-                    });
-                    // Nothing spent what is left of the branch's funding, so the
-                    // sweep takes it back.
-                    cpfp_change_inputs.extend(funding.drain(..).map(|input| CpfpChangeInput {
-                        outpoint: input.outpoint,
-                        witness_utxo: input.witness_utxo,
-                        signed_input_weight: input.signed_input_weight,
-                    }));
-                    txs.push(ExitTx {
-                        kind: ExitTxKind::Refund,
-                        node_id: Some(leaf_id.clone()),
-                        txid: refund_txid,
-                        base_tx: refund_tx,
-                        to_sign: None,
-                        cpfp_tx: Some(child.tx),
-                        csv_timelock_blocks: refund_csv,
-                        depends_on: leaf_node_txid.into_iter().collect(),
-                        status: ExitTxStatus::Unconfirmed,
-                    });
-                } else {
-                    let child = build_cpfp_child(&refund_tx, &funding, fee_rate_sat_per_kw)?;
+                if has_anchor(&refund_tx) {
+                    let child = children.child_for(&refund_tx)?;
                     cpfp_fee_sat = cpfp_fee_sat.saturating_add(child.fee_sat);
                     refund_outputs.push(RefundOutput {
                         outpoint: OutPoint {
@@ -1627,16 +1780,8 @@ pub(crate) fn build_exit(
                             derived_from: leaf_id.clone(),
                         },
                     });
-                    // The refund child's change is the branch's terminal sweep input.
-                    cpfp_change_inputs.push(CpfpChangeInput {
-                        outpoint: child.change_input.outpoint,
-                        witness_utxo: child.change_input.witness_utxo.clone(),
-                        signed_input_weight: child.change_input.signed_input_weight,
-                    });
                     let mut depends_on: Vec<Txid> = leaf_node_txid.into_iter().collect();
-                    if let Some(fo) = fan_out_dep.take() {
-                        depends_on.push(fo);
-                    }
+                    depends_on.extend(fan_out_dependency(&child));
                     txs.push(ExitTx {
                         kind: ExitTxKind::Refund,
                         node_id: Some(leaf_id.clone()),
@@ -1648,9 +1793,33 @@ pub(crate) fn build_exit(
                         depends_on,
                         status: ExitTxStatus::Unconfirmed,
                     });
+                } else {
+                    let child = build_anchorless_refund_child(&refund_tx, fee_rate_sat_per_kw)?;
+                    refund_outputs.push(RefundOutput {
+                        outpoint: OutPoint {
+                            txid: child.tx.compute_txid(),
+                            vout: 0,
+                        },
+                        leaf_id: leaf_id.clone(),
+                        value: refund_value.saturating_sub(child.fee_sat),
+                        signing_key: LeafSigningKey {
+                            derived_from: leaf_id.clone(),
+                        },
+                    });
+                    txs.push(ExitTx {
+                        kind: ExitTxKind::Refund,
+                        node_id: Some(leaf_id.clone()),
+                        txid: refund_txid,
+                        base_tx: refund_tx,
+                        to_sign: None,
+                        cpfp_tx: Some(child.tx),
+                        csv_timelock_blocks: refund_csv,
+                        depends_on: leaf_node_txid.into_iter().collect(),
+                        status: ExitTxStatus::Unconfirmed,
+                    });
                 }
             }
-            None => {}
+            Some(RefundState::Swept) | None => {}
         }
 
         branches.push(ExitBranch {
@@ -1659,6 +1828,15 @@ pub(crate) fn build_exit(
         });
     }
 
+    let cpfp_change_inputs: Vec<CpfpChangeInput> = children
+        .swept_changes()
+        .into_iter()
+        .map(|change| CpfpChangeInput {
+            outpoint: change.outpoint,
+            witness_utxo: change.witness_utxo,
+            signed_input_weight: change.signed_input_weight,
+        })
+        .collect();
     let recoverable_value_sat = plan
         .selected_leaves
         .iter()
@@ -1694,6 +1872,77 @@ pub(crate) fn build_exit(
         fanout_fee_sat,
         refund_fee_sat,
     })
+}
+
+/// Builds each CPFP child from the inputs its chain has left: the chain's
+/// funding for the first child, and the change output of the previous child for
+/// each later one.
+struct CpfpChildren {
+    /// The index of each CPFP parent's chain, by the parent's txid, and whether
+    /// the sweep spends the change of its CPFP child: the child of the last
+    /// parent of a chain with `sweep_change`.
+    chain_of: HashMap<Txid, (usize, bool)>,
+    /// Per chain, the inputs of its next CPFP child.
+    next: Vec<Vec<CpfpInput>>,
+    /// Per chain, whether `child_for` built the child whose change the sweep
+    /// spends, in which case `next` holds that change.
+    swept: Vec<bool>,
+    fee_rate_sat_per_kw: u64,
+}
+
+impl CpfpChildren {
+    fn new(funding: &[CpfpFunding], fee_rate_sat_per_kw: u64) -> Self {
+        let chain_of = funding
+            .iter()
+            .enumerate()
+            .flat_map(|(index, f)| {
+                let last = f.chain.parents.len().saturating_sub(1);
+                let sweep_change = f.chain.sweep_change;
+                f.chain
+                    .parents
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, p)| (p.txid, (index, sweep_change && i == last)))
+            })
+            .collect();
+        Self {
+            chain_of,
+            next: funding.iter().map(|f| f.inputs.clone()).collect(),
+            swept: vec![false; funding.len()],
+            fee_rate_sat_per_kw,
+        }
+    }
+
+    /// Builds the CPFP child of `parent`. The parents of one chain have to come
+    /// in the chain's order, root to leaf: each child has the change of the
+    /// child before it as its input.
+    fn child_for(&mut self, parent: &Transaction) -> Result<CpfpChild, SparkWalletError> {
+        let txid = parent.compute_txid();
+        let (index, swept) = *self.chain_of.get(&txid).ok_or_else(|| {
+            SparkWalletError::Generic(format!("The exit plan has no funding for {txid}"))
+        })?;
+        let (Some(next), Some(chain_swept)) = (self.next.get_mut(index), self.swept.get_mut(index))
+        else {
+            return Err(SparkWalletError::Generic(format!(
+                "The exit plan has no chain {index}"
+            )));
+        };
+        let child = build_cpfp_child(parent, next, self.fee_rate_sat_per_kw)?;
+        *next = vec![child.change_input.clone()];
+        *chain_swept |= swept;
+        Ok(child)
+    }
+
+    /// The changes the sweep spends: that of the last parent's CPFP child, for
+    /// every chain with `sweep_change` whose last parent got one.
+    fn swept_changes(self) -> Vec<CpfpInput> {
+        self.next
+            .into_iter()
+            .zip(self.swept)
+            .filter(|(_, swept)| *swept)
+            .flat_map(|(change, _)| change)
+            .collect()
+    }
 }
 
 /// The fee a freshly-broadcast fan-out pays (its inputs minus its outputs). Zero
@@ -1742,2983 +1991,10 @@ fn to_node_map(nodes: Vec<TreeNode>) -> HashMap<TreeNodeId, TreeNode> {
 }
 
 #[cfg(test)]
-mod exit_build_tests {
-    use super::*;
-    use bitcoin::{
-        Amount, CompressedPublicKey, ScriptBuf, TxOut, Weight,
-        absolute::LockTime,
-        hashes::Hash,
-        key::Secp256k1,
-        secp256k1::{PublicKey, SecretKey},
-        transaction::Version,
-    };
-    use spark::{
-        Identifier,
-        services::{
-            ServiceError, UnilateralExitLeafFilter, UnilateralExitSelectedLeaf,
-            compute_cpfp_package_fee, compute_sweep_fee, plan_unilateral_exit,
-            quote_unilateral_exit,
-        },
-        tree::{SigningKeyshare, TreeNodeStatus},
-    };
-    use std::str::FromStr;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    const FEE_RATE: u64 = 250;
-    const TEST_PUBKEY: &str = "02e6642fd69bd211f93f7f1f36ca51a26a5290eb2dd1b0d8279a87bb0d480c8443";
-
-    fn anchor_tx(nonce: u32) -> Transaction {
-        Transaction {
-            version: Version::non_standard(3),
-            lock_time: LockTime::from_height(nonce).unwrap(),
-            input: vec![],
-            output: vec![TxOut {
-                value: Amount::from_sat(0),
-                script_pubkey: ScriptBuf::from(vec![0x51, 0x02, 0x4e, 0x73]),
-            }],
-        }
-    }
-
-    /// The refund of a leaf that `node` makes: an output that holds the leaf's
-    /// value, then the anchor.
-    fn refund_tx(nonce: u32) -> Transaction {
-        let mut tx = anchor_tx(nonce);
-        tx.output.insert(
-            0,
-            TxOut {
-                value: Amount::from_sat(100_000),
-                script_pubkey: ScriptBuf::new(),
-            },
-        );
-        tx
-    }
-
-    fn tx_paying(value: u64, nonce: u32) -> Transaction {
-        Transaction {
-            version: Version::non_standard(3),
-            lock_time: LockTime::from_height(nonce).unwrap(),
-            input: vec![],
-            output: vec![TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        }
-    }
-
-    fn node(
-        id: &str,
-        parent: Option<&str>,
-        node_tx: Transaction,
-        refund_tx: Option<Transaction>,
-    ) -> TreeNode {
-        let pk = PublicKey::from_str(TEST_PUBKEY).unwrap();
-        TreeNode {
-            id: TreeNodeId::from_str(id).unwrap(),
-            tree_id: "test".to_string(),
-            value: 100_000,
-            parent_node_id: parent.map(|p| TreeNodeId::from_str(p).unwrap()),
-            node_tx,
-            refund_tx,
-            direct_tx: None,
-            direct_refund_tx: None,
-            direct_from_cpfp_refund_tx: None,
-            vout: 0,
-            verifying_public_key: pk,
-            owner_identity_public_key: Some(pk),
-            signing_keyshare: SigningKeyshare {
-                public_key: pk,
-                owner_identifiers: vec![Identifier::try_from(1u16).unwrap()],
-                threshold: 2,
-            },
-            status: TreeNodeStatus::Available,
-        }
-    }
-
-    fn funding(value: u64) -> CpfpInput {
-        let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let pk = PublicKey::from_secret_key(&secp, &sk);
-        let script_pubkey =
-            Address::p2wpkh(&CompressedPublicKey(pk), bitcoin::Network::Testnet).script_pubkey();
-        CpfpInput {
-            outpoint: OutPoint {
-                txid: Txid::from_byte_array([7u8; 32]),
-                vout: 0,
-            },
-            witness_utxo: TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey,
-            },
-            signed_input_weight: 272,
-        }
-    }
-
-    fn single_leaf_plan() -> UnilateralExitPlan {
-        let root = node("root", None, anchor_tx(1), None);
-        let leaf = node("leaf", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        plan_of(root, leaf)
-    }
-
-    fn direct_leaf_plan() -> UnilateralExitPlan {
-        let root = node("root", None, anchor_tx(1), None);
-        let mut leaf = node("leaf", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        leaf.direct_tx = Some(anchor_tx(4));
-        leaf.direct_refund_tx = Some(anchor_tx(5));
-        plan_of(root, leaf)
-    }
-
-    fn plan_of(root: TreeNode, leaf: TreeNode) -> UnilateralExitPlan {
-        UnilateralExitPlan {
-            selected_leaves: vec![UnilateralExitSelectedLeaf {
-                id: leaf.id.clone(),
-                value: 100_000,
-                estimated_cost: 2_000,
-                cpfp_cost: 2_000,
-                needs_funding: true,
-                refund_fee: 0,
-            }],
-            fan_out_psbt: None,
-            per_branch_funding: vec![(leaf.id.clone(), vec![funding(100_000)])],
-            tree_nodes: to_node_map(vec![root, leaf]),
-        }
-    }
-
-    fn id(s: &str) -> TreeNodeId {
-        TreeNodeId::from_str(s).unwrap()
-    }
-
-    #[test]
-    fn build_fresh_drives_node_and_refund() {
-        let build =
-            build_exit(&single_leaf_plan(), &ResolvedExitState::default(), FEE_RATE).unwrap();
-
-        assert!(
-            build.fan_out.is_none(),
-            "single-input plan needs no fan-out"
-        );
-        assert_eq!(build.branches.len(), 1);
-        let txs = &build.branches[0].txs;
-        assert_eq!(txs.len(), 3);
-        assert!(
-            txs.iter().all(|t| t.to_sign.is_some()),
-            "every driven tx carries a CPFP child to sign"
-        );
-        let refund = txs.last().unwrap();
-        assert_eq!(refund.kind, ExitTxKind::Refund);
-        assert_eq!(build.refund_outputs.len(), 1);
-        assert_eq!(build.refund_outputs[0].signing_key.derived_from, id("leaf"));
-        assert_eq!(build.refund_outputs[0].outpoint.txid, refund.txid);
-        assert_eq!(build.refund_outputs[0].outpoint.vout, 0);
-        assert_eq!(build.cpfp_change_inputs.len(), 1);
-    }
-
-    fn anchorless_refund(value: u64) -> Transaction {
-        let mut script = vec![0x51, 0x20];
-        script.extend_from_slice(&[7u8; 32]);
-        Transaction {
-            version: Version::non_standard(3),
-            lock_time: LockTime::ZERO,
-            input: vec![bitcoin::TxIn::default()],
-            output: vec![TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: ScriptBuf::from_bytes(script),
-            }],
-        }
-    }
-
-    #[test]
-    fn build_pays_an_anchorless_refund_from_the_leaf() {
-        let root = node("root", None, anchor_tx(1), None);
-        let refund_tx = anchorless_refund(100_000);
-        let leaf = node("leaf", Some("root"), anchor_tx(2), Some(refund_tx.clone()));
-        let plan = plan_of(root, leaf);
-
-        let build = build_exit(&plan, &ResolvedExitState::default(), FEE_RATE).unwrap();
-
-        let txs = &build.branches[0].txs;
-        assert_eq!(txs.len(), 3);
-        let refund = txs.last().unwrap();
-        assert_eq!(refund.kind, ExitTxKind::Refund);
-        assert_eq!(refund.txid, refund_tx.compute_txid());
-        assert!(refund.to_sign.is_none(), "the funding pays nothing for it");
-        let child = refund.cpfp_tx.as_ref().expect("a child pays its fee");
-        assert_eq!(
-            child.input[0].previous_output,
-            OutPoint {
-                txid: refund.txid,
-                vout: 0
-            }
-        );
-        assert_eq!(
-            child.output[0].script_pubkey,
-            refund_tx.output[0].script_pubkey
-        );
-
-        let fee = spark::services::anchorless_refund_package_fee(&refund_tx, FEE_RATE);
-        assert_eq!(build.refund_fee_sat, fee);
-        assert_eq!(child.output[0].value.to_sat(), 100_000 - fee);
-
-        // The sweep takes the child's output, not the refund's.
-        assert_eq!(build.refund_outputs.len(), 1);
-        assert_eq!(
-            build.refund_outputs[0].outpoint,
-            OutPoint {
-                txid: child.compute_txid(),
-                vout: 0
-            }
-        );
-        assert_eq!(build.refund_outputs[0].value, 100_000 - fee);
-        // What the node's cpfp children left of the funding goes to the sweep too.
-        assert_eq!(build.cpfp_change_inputs.len(), 1);
-        let anchored =
-            build_exit(&single_leaf_plan(), &ResolvedExitState::default(), FEE_RATE).unwrap();
-        assert!(build.cpfp_fee_sat < anchored.cpfp_fee_sat);
-    }
-
-    #[test]
-    fn build_adopts_confirmed_refund() {
-        let adopted_outpoint = OutPoint {
-            txid: Txid::from_byte_array([0x42; 32]),
-            vout: 0,
-        };
-        let resolved = ResolvedExitState {
-            refunds: [(
-                id("leaf"),
-                RefundState::Adopted(ConfirmedRefund {
-                    block_height: None,
-                    tx: anchor_tx(9),
-                    outpoint: adopted_outpoint,
-                    value: 55_000,
-                }),
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-
-        let build = build_exit(&single_leaf_plan(), &resolved, FEE_RATE).unwrap();
-        let refund = build.branches[0].txs.last().unwrap();
-        assert_eq!(refund.kind, ExitTxKind::Refund);
-        assert!(
-            refund.to_sign.is_none(),
-            "an adopted refund needs no CPFP child"
-        );
-        assert_eq!(build.refund_outputs.len(), 1);
-        assert_eq!(build.refund_outputs[0].signing_key.derived_from, id("leaf"));
-        assert_eq!(build.refund_outputs[0].outpoint, adopted_outpoint);
-        assert_eq!(build.refund_outputs[0].value, 55_000);
-        assert!(
-            build.cpfp_change_inputs.is_empty(),
-            "no refund child was built, so no terminal change feeds the sweep"
-        );
-    }
-
-    #[test]
-    fn build_skips_confirmed_node() {
-        let resolved = ResolvedExitState {
-            nodes: [(id("root"), NodeState::ConfirmedCpfp { block_height: None })]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        let build = build_exit(&single_leaf_plan(), &resolved, FEE_RATE).unwrap();
-        let txs = &build.branches[0].txs;
-        let root = &txs[0];
-        assert_eq!(root.node_id.as_ref(), Some(&id("root")));
-        assert!(root.to_sign.is_none(), "a confirmed node carries no child");
-        assert_eq!(root.status, ExitTxStatus::Confirmed { block_height: None });
-        assert!(
-            txs.iter().skip(1).all(|t| t.to_sign.is_some()),
-            "nodes below the confirmed one are still driven"
-        );
-    }
-
-    #[test]
-    fn build_drives_direct_refund() {
-        let resolved = ResolvedExitState {
-            nodes: [
-                (id("root"), NodeState::ConfirmedCpfp { block_height: None }),
-                (
-                    id("leaf"),
-                    NodeState::ConfirmedDirect { block_height: None },
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            refunds: [(id("leaf"), RefundState::DriveDirect)]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        let build = build_exit(&direct_leaf_plan(), &resolved, FEE_RATE).unwrap();
-        let txs = &build.branches[0].txs;
-        assert_eq!(txs.len(), 3, "root, leaf (direct), refund (direct)");
-        let leaf_tx = &txs[1];
-        assert_eq!(leaf_tx.node_id.as_ref(), Some(&id("leaf")));
-        assert_eq!(leaf_tx.txid, anchor_tx(4).compute_txid());
-        assert!(leaf_tx.to_sign.is_none(), "a direct node pays its own fee");
-        let refund = &txs[2];
-        assert_eq!(refund.kind, ExitTxKind::Refund);
-        assert_eq!(refund.txid, anchor_tx(5).compute_txid());
-        assert!(refund.to_sign.is_none(), "a direct refund pays its own fee");
-        assert_eq!(build.refund_outputs.len(), 1);
-        assert_eq!(build.refund_outputs[0].signing_key.derived_from, id("leaf"));
-        assert_eq!(build.refund_outputs[0].outpoint.txid, refund.txid);
-        assert!(
-            build.cpfp_change_inputs.is_empty(),
-            "no cpfp child was built, so no terminal change feeds the sweep"
-        );
-    }
-
-    #[test]
-    fn build_emits_nothing_for_stopped_branch() {
-        let resolved = ResolvedExitState {
-            stopped: [id("leaf")].into_iter().collect(),
-            ..Default::default()
-        };
-        let build = build_exit(&single_leaf_plan(), &resolved, FEE_RATE).unwrap();
-        assert!(
-            build.branches[0].txs.is_empty(),
-            "a stopped branch emits no transactions"
-        );
-        assert!(
-            build.refund_outputs.is_empty(),
-            "a stopped branch yields no refund to sweep"
-        );
-        assert!(build.cpfp_change_inputs.is_empty());
-    }
-
-    #[test]
-    fn build_stopped_branch_still_adopts_surfaced_refund() {
-        let adopted_outpoint = OutPoint {
-            txid: Txid::from_byte_array([0x43; 32]),
-            vout: 0,
-        };
-        let resolved = ResolvedExitState {
-            stopped: [id("leaf")].into_iter().collect(),
-            refunds: [(
-                id("leaf"),
-                RefundState::Adopted(ConfirmedRefund {
-                    block_height: None,
-                    tx: anchor_tx(9),
-                    outpoint: adopted_outpoint,
-                    value: 40_000,
-                }),
-            )]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        let build = build_exit(&single_leaf_plan(), &resolved, FEE_RATE).unwrap();
-        assert_eq!(build.refund_outputs.len(), 1);
-        assert_eq!(build.refund_outputs[0].signing_key.derived_from, id("leaf"));
-        assert_eq!(build.refund_outputs[0].outpoint, adopted_outpoint);
-    }
-
-    #[test]
-    fn build_omits_swept_leaf_refund() {
-        let resolved = ResolvedExitState {
-            nodes: [
-                (id("root"), NodeState::ConfirmedCpfp { block_height: None }),
-                (id("leaf"), NodeState::ConfirmedCpfp { block_height: None }),
-            ]
-            .into_iter()
-            .collect(),
-            refunds: [(id("leaf"), RefundState::Swept)].into_iter().collect(),
-            ..Default::default()
-        };
-        let build = build_exit(&single_leaf_plan(), &resolved, FEE_RATE).unwrap();
-        assert!(
-            build.refund_outputs.is_empty(),
-            "a swept leaf yields no refund output to sweep"
-        );
-        assert!(
-            !build.branches[0]
-                .txs
-                .iter()
-                .any(|t| t.kind == ExitTxKind::Refund),
-            "a swept leaf emits no refund tx"
-        );
-        assert!(build.cpfp_change_inputs.is_empty());
-    }
-
-    fn shared_ancestor_plan() -> UnilateralExitPlan {
-        let root = node("root", None, anchor_tx(1), None);
-        let mid = node("mid", Some("root"), anchor_tx(2), None);
-        let leaf_a = node("leafA", Some("mid"), anchor_tx(3), Some(refund_tx(4)));
-        let leaf_b = node("leafB", Some("mid"), anchor_tx(5), Some(refund_tx(6)));
-        UnilateralExitPlan {
-            selected_leaves: vec![
-                UnilateralExitSelectedLeaf {
-                    id: leaf_a.id.clone(),
-                    value: 100_000,
-                    estimated_cost: 2_000,
-                    cpfp_cost: 2_000,
-                    needs_funding: true,
-                    refund_fee: 0,
-                },
-                UnilateralExitSelectedLeaf {
-                    id: leaf_b.id.clone(),
-                    value: 100_000,
-                    estimated_cost: 2_000,
-                    cpfp_cost: 2_000,
-                    needs_funding: true,
-                    refund_fee: 0,
-                },
-            ],
-            fan_out_psbt: None,
-            per_branch_funding: vec![
-                (leaf_a.id.clone(), vec![funding(100_000)]),
-                (leaf_b.id.clone(), vec![funding(100_000)]),
-            ],
-            tree_nodes: to_node_map(vec![root, mid, leaf_a, leaf_b]),
-        }
-    }
-
-    #[test]
-    fn build_dedups_shared_ancestors_and_threads_dependencies() {
-        let plan = shared_ancestor_plan();
-        let mid_txid = anchor_tx(2).compute_txid();
-        let build = build_exit(&plan, &ResolvedExitState::default(), FEE_RATE).unwrap();
-
-        assert_eq!(build.branches.len(), 2);
-        let all_txs: Vec<&ExitTx> = build.branches.iter().flat_map(|b| b.txs.iter()).collect();
-
-        for shared in ["root", "mid"] {
-            let count = all_txs
-                .iter()
-                .filter(|t| t.node_id.as_ref() == Some(&id(shared)))
-                .count();
-            assert_eq!(
-                count, 1,
-                "shared ancestor {shared} must appear exactly once"
-            );
-        }
-
-        let second = &build.branches[1];
-        let leaf_node = second
-            .txs
-            .iter()
-            .find(|t| t.kind == ExitTxKind::Node)
-            .expect("the second branch emits its own leaf node");
-        assert!(
-            leaf_node.depends_on.contains(&mid_txid),
-            "the second branch's leaf must depend on the shared ancestor mid"
-        );
-
-        assert_eq!(build.refund_outputs.len(), 2);
-    }
-
-    /// Two branches sharing root and mid, funded by a single fan-out that pays
-    /// each branch one output.
-    fn shared_ancestor_plan_with_fan_out() -> UnilateralExitPlan {
-        let root = node("root", None, anchor_tx(1), None);
-        let mid = node("mid", Some("root"), anchor_tx(2), None);
-        let leaf_a = node("leafA", Some("mid"), anchor_tx(3), Some(refund_tx(4)));
-        let leaf_b = node("leafB", Some("mid"), anchor_tx(5), Some(refund_tx(6)));
-
-        let mut fund_a = funding(100_000);
-        fund_a.outpoint.vout = 0;
-        let mut fund_b = funding(100_000);
-        fund_b.outpoint.vout = 1;
-
-        let fan_out_tx = Transaction {
-            version: bitcoin::transaction::Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![bitcoin::TxIn {
-                previous_output: OutPoint {
-                    txid: Txid::from_byte_array([0x99; 32]),
-                    vout: 0,
-                },
-                ..Default::default()
-            }],
-            output: vec![fund_a.witness_utxo.clone(), fund_b.witness_utxo.clone()],
-        };
-        let fan_out_psbt = bitcoin::Psbt::from_unsigned_tx(fan_out_tx).unwrap();
-
-        UnilateralExitPlan {
-            selected_leaves: vec![
-                UnilateralExitSelectedLeaf {
-                    id: leaf_a.id.clone(),
-                    value: 100_000,
-                    estimated_cost: 2_000,
-                    cpfp_cost: 2_000,
-                    needs_funding: true,
-                    refund_fee: 0,
-                },
-                UnilateralExitSelectedLeaf {
-                    id: leaf_b.id.clone(),
-                    value: 100_000,
-                    estimated_cost: 2_000,
-                    cpfp_cost: 2_000,
-                    needs_funding: true,
-                    refund_fee: 0,
-                },
-            ],
-            fan_out_psbt: Some(fan_out_psbt),
-            per_branch_funding: vec![
-                (leaf_a.id.clone(), vec![fund_a]),
-                (leaf_b.id.clone(), vec![fund_b]),
-            ],
-            tree_nodes: to_node_map(vec![root, mid, leaf_a, leaf_b]),
-        }
-    }
-
-    #[test]
-    fn build_fanout_shared_ancestor_threads_fanout_dependency() {
-        let plan = shared_ancestor_plan_with_fan_out();
-        let fan_out_txid = plan
-            .fan_out_psbt
-            .as_ref()
-            .unwrap()
-            .unsigned_tx
-            .compute_txid();
-        let build = build_exit(&plan, &ResolvedExitState::default(), FEE_RATE).unwrap();
-
-        // The first branch drives root first, so its root depends on the fan-out.
-        let first_root = build.branches[0]
-            .txs
-            .iter()
-            .find(|t| t.node_id.as_ref() == Some(&id("root")))
-            .expect("the first branch emits root");
-        assert!(
-            first_root.depends_on.contains(&fan_out_txid),
-            "the first branch's first driven node depends on the fan-out"
-        );
-
-        // The second branch shares root and mid (already emitted), so its own leaf
-        // is its first driven node. Its CPFP child spends the fan-out's per-branch
-        // output, so it must depend on the fan-out too.
-        let second_first = build.branches[1]
-            .txs
-            .iter()
-            .find(|t| t.kind == ExitTxKind::Node)
-            .expect("the second branch emits its own leaf node");
-        assert!(
-            second_first.depends_on.contains(&fan_out_txid),
-            "the second branch's first driven node must depend on the fan-out"
-        );
-    }
-
-    #[test]
-    fn resumed_branch_hangs_the_fanout_dependency_on_the_first_built_tx() {
-        // Resume with the shared ancestors already in a block. They are emitted
-        // first but build no child, so the leaf's child is what spends the
-        // fan-out output. A confirmed transaction never waits on anything, so a
-        // dependency parked on one is silently lost.
-        let plan = shared_ancestor_plan_with_fan_out();
-        let fan_out_txid = plan
-            .fan_out_psbt
-            .as_ref()
-            .unwrap()
-            .unsigned_tx
-            .compute_txid();
-        let resolved = ResolvedExitState {
-            nodes: [
-                (
-                    id("root"),
-                    NodeState::ConfirmedCpfp {
-                        block_height: Some(1),
-                    },
-                ),
-                (
-                    id("mid"),
-                    NodeState::ConfirmedCpfp {
-                        block_height: Some(2),
-                    },
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            ..Default::default()
-        };
-        let build = build_exit(&plan, &resolved, FEE_RATE).unwrap();
-
-        for branch in &build.branches {
-            let carrying: Vec<&ExitTx> = branch
-                .txs
-                .iter()
-                .filter(|t| t.depends_on.contains(&fan_out_txid))
-                .collect();
-            assert_eq!(
-                carrying.len(),
-                1,
-                "exactly one tx per branch waits on the fan-out"
-            );
-            assert!(
-                carrying[0].to_sign.is_some(),
-                "the tx waiting on the fan-out is the one whose child spends it"
-            );
-        }
-    }
-
-    #[test]
-    fn flag_unverified_preserves_confirmed_downstream_tx() {
-        // Both txs are in the unverified set, but only the unconfirmed one is
-        // upgraded: a confirmed child on the same branch keeps its status.
-        let node_tx = |nonce| ExitTx {
-            kind: ExitTxKind::Node,
-            node_id: Some(id(if nonce == 1 { "mid" } else { "leaf" })),
-            txid: anchor_tx(nonce).compute_txid(),
-            base_tx: anchor_tx(nonce),
-            to_sign: None,
-            cpfp_tx: None,
-            csv_timelock_blocks: None,
-            depends_on: vec![],
-            status: if nonce == 1 {
-                ExitTxStatus::Confirmed { block_height: None }
-            } else {
-                ExitTxStatus::Unconfirmed
-            },
-        };
-        let mut build = UnilateralExitBuild {
-            fan_out: None,
-            branches: vec![ExitBranch {
-                leaf_id: id("leaf"),
-                txs: vec![node_tx(1), node_tx(2)],
-            }],
-            refund_outputs: vec![],
-            cpfp_change_inputs: vec![],
-            recoverable_value_sat: 0,
-            cpfp_fee_sat: 0,
-            fanout_fee_sat: 0,
-            refund_fee_sat: 0,
-        };
-        let interpretation = ChainInterpretation {
-            resolved: ResolvedExitState::default(),
-            unverified: [id("mid"), id("leaf")].into_iter().collect(),
-        };
-        flag_unverified_txs(&mut build, &interpretation);
-
-        let txs = &build.branches[0].txs;
-        assert_eq!(
-            txs[0].status,
-            ExitTxStatus::Confirmed { block_height: None },
-            "a confirmed downstream tx is not downgraded"
-        );
-        assert_eq!(
-            txs[1].status,
-            ExitTxStatus::Unverified,
-            "the unconfirmed driven tx is upgraded to unverified"
-        );
-    }
-
-    fn psbt_fee(psbt: &bitcoin::Psbt) -> u64 {
-        let ins: u64 = psbt
-            .inputs
-            .iter()
-            .filter_map(|i| i.witness_utxo.as_ref())
-            .map(|o| o.value.to_sat())
-            .fold(0u64, u64::saturating_add);
-        let outs: u64 = psbt
-            .unsigned_tx
-            .output
-            .iter()
-            .map(|o| o.value.to_sat())
-            .fold(0u64, u64::saturating_add);
-        ins.saturating_sub(outs)
-    }
-
-    #[test]
-    fn build_cpfp_fee_sums_built_cpfp_children() {
-        let build =
-            build_exit(&single_leaf_plan(), &ResolvedExitState::default(), FEE_RATE).unwrap();
-        assert!(
-            build.fan_out.is_none(),
-            "single-input plan needs no fan-out"
-        );
-        let children_fee: u64 = build
-            .branches
-            .iter()
-            .flat_map(|b| b.txs.iter())
-            .filter_map(|t| t.to_sign.as_ref())
-            .map(psbt_fee)
-            .fold(0u64, u64::saturating_add);
-        assert!(children_fee > 0);
-        assert_eq!(build.cpfp_fee_sat, children_fee);
-        assert_eq!(build.fanout_fee_sat, 0);
-    }
-
-    #[test]
-    fn resume_confirmed_node_lowers_total_fee() {
-        let all_driven =
-            build_exit(&single_leaf_plan(), &ResolvedExitState::default(), FEE_RATE).unwrap();
-        let resolved = ResolvedExitState {
-            nodes: [(id("root"), NodeState::ConfirmedCpfp { block_height: None })]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        let resumed = build_exit(&single_leaf_plan(), &resolved, FEE_RATE).unwrap();
-        assert!(
-            resumed.cpfp_fee_sat < all_driven.cpfp_fee_sat,
-            "a confirmed node is not rebuilt, so the resume pays less \
-             ({} vs {})",
-            resumed.cpfp_fee_sat,
-            all_driven.cpfp_fee_sat
-        );
-    }
-
-    #[test]
-    fn plan_single_leaf_two_utxo_funding_boundary_is_exact() {
-        // A single leaf funded with TWO UTXOs: build funds the first CPFP child with
-        // both, so its fee is sized on their combined weight. The plan gate must
-        // charge that, not the one-input estimate the selection pass uses; otherwise
-        // funding in the gap passes the plan then fails build_cpfp_child.
-        let root = node("root", None, anchor_tx(1), None);
-        let leaf = node("leaf", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        let leaf_id = leaf.id.clone();
-        let nodes: HashMap<TreeNodeId, TreeNode> = [(id("root"), root), (leaf_id.clone(), leaf)]
-            .into_iter()
-            .collect();
-
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let dest_len = change_len;
-
-        // The first child's extra fee for the second input (272 wu more), which the
-        // old one-input gate omitted. The first bumped tx is the root's node_tx.
-        let two_input = compute_cpfp_package_fee(
-            anchor_tx(1).weight(),
-            Weight::from_wu(544),
-            change_len,
-            FEE_RATE,
-        );
-        let one_input = compute_cpfp_package_fee(
-            anchor_tx(1).weight(),
-            Weight::from_wu(272),
-            change_len,
-            FEE_RATE,
-        );
-        let extra_second_input_fee = two_input - one_input;
-        assert!(extra_second_input_fee > 0);
-
-        let two = |total: u64| {
-            let mut a = funding(total / 2);
-            a.outpoint.vout = 0;
-            let mut b = funding(total - total / 2);
-            b.outpoint.vout = 1;
-            plan_unilateral_exit(
-                nodes.clone(),
-                std::slice::from_ref(&leaf_id),
-                UnilateralExitLeafFilter::ProfitableOnly,
-                vec![a, b],
-                FEE_RATE,
-                dest_len,
-                &ExitChainState::default(),
-            )
-        };
-        let one = |total: u64| {
-            let mut only = funding(total);
-            only.outpoint.vout = 0;
-            plan_unilateral_exit(
-                nodes.clone(),
-                std::slice::from_ref(&leaf_id),
-                UnilateralExitLeafFilter::ProfitableOnly,
-                vec![only],
-                FEE_RATE,
-                dest_len,
-                &ExitChainState::default(),
-            )
-        };
-
-        // The gate reports its exact floor when funding is zero.
-        let floor_two = match two(0) {
-            Err(ServiceError::InsufficientCpfpBudget { required_sat }) => required_sat,
-            other => panic!("expected InsufficientCpfpBudget, got {other:?}"),
-        };
-        let floor_one = match one(0) {
-            Err(ServiceError::InsufficientCpfpBudget { required_sat }) => required_sat,
-            other => panic!("expected InsufficientCpfpBudget, got {other:?}"),
-        };
-        // The two-UTXO floor is exactly the one-UTXO floor plus the first child's
-        // second-input fee: the window the old one-input gate under-charged.
-        assert_eq!(floor_two, floor_one + extra_second_input_fee);
-
-        // Exactly the two-UTXO floor both plans AND builds: no plan/build mismatch.
-        let plan = two(floor_two).expect("funding at the two-UTXO floor plans");
-        assert!(plan.fan_out_psbt.is_none());
-        assert_eq!(plan.per_branch_funding.len(), 1);
-        let build = build_exit(&plan, &ResolvedExitState::default(), FEE_RATE)
-            .expect("funding at the plan floor also builds");
-        assert_eq!(build.cpfp_change_inputs.len(), 1);
-
-        // One sat under rejects up front with that exact floor.
-        match two(floor_two - 1) {
-            Err(ServiceError::InsufficientCpfpBudget { required_sat }) => {
-                assert_eq!(required_sat, floor_two);
-            }
-            other => panic!("expected InsufficientCpfpBudget, got {other:?}"),
-        }
-        // Funding the old one-input gate would have accepted is now rejected.
-        assert!(two(floor_one).is_err());
-    }
-
-    #[test]
-    fn plan_two_branch_multi_input_builds() {
-        // Two independent leaves, each funded with two UTXOs: the assignment lands
-        // two inputs per branch and the build funds each branch's first CPFP child
-        // with both. Proves the multi-branch arm handles >1 input per branch.
-        let leaf_a = node("leafA", None, anchor_tx(1), Some(refund_tx(2)));
-        let leaf_b = node("leafB", None, anchor_tx(3), Some(refund_tx(4)));
-        let a_id = leaf_a.id.clone();
-        let b_id = leaf_b.id.clone();
-        let nodes: HashMap<TreeNodeId, TreeNode> = [(a_id.clone(), leaf_a), (b_id.clone(), leaf_b)]
-            .into_iter()
-            .collect();
-
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let dust = funding(0)
-            .witness_utxo
-            .script_pubkey
-            .minimal_non_dust()
-            .to_sat();
-
-        // Each identical branch's one-UTXO requirement, split across two inputs so
-        // the assignment lands two per branch.
-        let quote = quote_unilateral_exit(
-            &nodes,
-            &[a_id.clone(), b_id.clone()],
-            UnilateralExitLeafFilter::ProfitableOnly,
-            272,
-            change_len,
-            dust,
-            FEE_RATE,
-            change_len,
-            &ExitChainState::default(),
-        )
-        .unwrap();
-        let half = quote.per_branch_funding[0].1 / 2 + 1;
-
-        let inputs: Vec<CpfpInput> = (0..4u32)
-            .map(|vout| {
-                let mut f = funding(half);
-                f.outpoint.vout = vout;
-                f
-            })
-            .collect();
-        let plan = plan_unilateral_exit(
-            nodes,
-            &[a_id, b_id],
-            UnilateralExitLeafFilter::ProfitableOnly,
-            inputs,
-            FEE_RATE,
-            change_len,
-            &ExitChainState::default(),
-        )
-        .unwrap();
-        assert!(
-            plan.fan_out_psbt.is_none(),
-            "four inputs partition two-per-branch without a fan-out"
-        );
-        assert_eq!(plan.per_branch_funding.len(), 2);
-        assert!(
-            plan.per_branch_funding
-                .iter()
-                .all(|(_, ins)| ins.len() == 2),
-            "each branch is funded with two inputs"
-        );
-        let build = build_exit(&plan, &ResolvedExitState::default(), FEE_RATE).unwrap();
-        assert_eq!(build.branches.len(), 2);
-    }
-
-    #[test]
-    fn plan_three_leaves_two_utxos_fans_out_and_builds() {
-        // Case e: more leaves than funding UTXOs. The plan fans out (2 inputs, 3
-        // outputs) and build_exit threads all three branches off that fan-out.
-        let leaf_a = node("leafA", None, anchor_tx(1), Some(refund_tx(2)));
-        let leaf_b = node("leafB", None, anchor_tx(3), Some(refund_tx(4)));
-        let leaf_c = node("leafC", None, anchor_tx(5), Some(refund_tx(6)));
-        let (a_id, b_id, c_id) = (leaf_a.id.clone(), leaf_b.id.clone(), leaf_c.id.clone());
-        let nodes: HashMap<TreeNodeId, TreeNode> = [
-            (a_id.clone(), leaf_a),
-            (b_id.clone(), leaf_b),
-            (c_id.clone(), leaf_c),
-        ]
-        .into_iter()
-        .collect();
-
-        // Two UTXOs cannot be matched one-per-branch across three leaves. Funded
-        // generously so the fan-out itself is affordable.
-        let two = |v: u64| {
-            let mut a = funding(v);
-            a.outpoint.vout = 0;
-            let mut b = funding(v);
-            b.outpoint.vout = 1;
-            vec![a, b]
-        };
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let plan = plan_unilateral_exit(
-            nodes,
-            &[a_id, b_id, c_id],
-            UnilateralExitLeafFilter::ProfitableOnly,
-            two(50_000),
-            FEE_RATE,
-            change_len,
-            &ExitChainState::default(),
-        )
-        .unwrap();
-        assert!(
-            plan.fan_out_psbt.is_some(),
-            "two UTXOs for three leaves must fan out"
-        );
-        assert_eq!(plan.per_branch_funding.len(), 3);
-
-        let build = build_exit(&plan, &ResolvedExitState::default(), FEE_RATE).unwrap();
-        assert!(build.fan_out.is_some());
-        assert_eq!(build.branches.len(), 3);
-    }
-
-    #[test]
-    fn leaves_under_one_root_build_from_the_quote_amounts_per_branch() {
-        let root = node("root", None, anchor_tx(1), None);
-        let leaf_a = node("leafA", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        let mut leaf_b = node("leafB", Some("root"), anchor_tx(4), Some(refund_tx(5)));
-        leaf_b.vout = 1;
-        let leaf_ids = [leaf_a.id.clone(), leaf_b.id.clone()];
-        let nodes = to_node_map(vec![root, leaf_a, leaf_b]);
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let dust = funding(0)
-            .witness_utxo
-            .script_pubkey
-            .minimal_non_dust()
-            .to_sat();
-
-        let quote = quote_unilateral_exit(
-            &nodes,
-            &leaf_ids,
-            UnilateralExitLeafFilter::All,
-            272,
-            change_len,
-            dust,
-            FEE_RATE,
-            change_len,
-            &ExitChainState::default(),
-        )
-        .unwrap();
-        let inputs: Vec<CpfpInput> = quote
-            .per_branch_funding
-            .iter()
-            .zip(0u32..)
-            .map(|((_, sats), vout)| {
-                let mut input = funding(*sats);
-                input.outpoint.vout = vout;
-                input
-            })
-            .collect();
-        let plan = plan_unilateral_exit(
-            nodes,
-            &leaf_ids,
-            UnilateralExitLeafFilter::All,
-            inputs,
-            FEE_RATE,
-            change_len,
-            &ExitChainState::default(),
-        )
-        .unwrap();
-        let build = build_unilateral_exit(&plan, &ExitChainState::default(), FEE_RATE).unwrap();
-
-        assert!(build.fan_out.is_none());
-        // The builder builds the root's child in the first branch only.
-        let children: Vec<usize> = build
-            .branches
-            .iter()
-            .map(|branch| branch.txs.iter().filter(|tx| tx.to_sign.is_some()).count())
-            .collect();
-        assert_eq!(children, [3, 2]);
-        assert_eq!(quote.cpfp_fee_sat, build.cpfp_fee_sat);
-    }
-
-    #[test]
-    fn quote_matches_the_build_for_a_node_only_the_operators_report_on_chain() {
-        let mut root = node("root", None, anchor_tx(1), None);
-        root.status = TreeNodeStatus::OnChain;
-        let leaf = node("leaf", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        let leaf_id = leaf.id.clone();
-        let nodes = to_node_map(vec![root, leaf]);
-        // The scan did not find the root in a block.
-        let on_chain = ExitChainState::default();
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let dust = funding(0)
-            .witness_utxo
-            .script_pubkey
-            .minimal_non_dust()
-            .to_sat();
-
-        let quote = quote_unilateral_exit(
-            &nodes,
-            std::slice::from_ref(&leaf_id),
-            UnilateralExitLeafFilter::All,
-            272,
-            change_len,
-            dust,
-            FEE_RATE,
-            change_len,
-            &on_chain,
-        )
-        .unwrap();
-        let plan = plan_unilateral_exit(
-            nodes,
-            std::slice::from_ref(&leaf_id),
-            UnilateralExitLeafFilter::All,
-            vec![funding(quote.single_utxo_funding_sat)],
-            FEE_RATE,
-            change_len,
-            &on_chain,
-        )
-        .unwrap();
-        let build = build_unilateral_exit(&plan, &on_chain, FEE_RATE).unwrap();
-
-        assert!(build.branches[0].txs.iter().all(|tx| tx.to_sign.is_some()));
-        assert_eq!(quote.cpfp_fee_sat, build.cpfp_fee_sat);
-    }
-
-    /// The fee of a sweep of the refund outputs and change inputs in `build`, as
-    /// `create_refund_sweep_transaction` computes it.
-    fn sweep_fee(build: &UnilateralExitBuild, destination_script_len: usize) -> u64 {
-        let refunds = p2tr_key_path_input_weight() * build.refund_outputs.len() as u64;
-        let change: u64 = build
-            .cpfp_change_inputs
-            .iter()
-            .map(|input| input.signed_input_weight)
-            .sum();
-        compute_sweep_fee(
-            refunds + Weight::from_wu(change),
-            destination_script_len,
-            FEE_RATE,
-        )
-    }
-
-    #[test]
-    fn quote_and_plan_match_the_build_of_a_direct_refund() {
-        let root = node("root", None, anchor_tx(1), None);
-        let mut leaf = node("leaf", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        // The output of each direct transaction holds its input less 955 sats.
-        let direct_refund = tx_paying(98_090, 5);
-        leaf.direct_tx = Some(tx_paying(99_045, 4));
-        leaf.direct_refund_tx = Some(direct_refund.clone());
-        let nodes = to_node_map(vec![root, leaf]);
-        let leaf_id = id("leaf");
-        let on_chain = ExitChainState {
-            nodes: vec![
-                ConfirmedExitNode {
-                    node_id: leaf_id.clone(),
-                    confirmed_by: ExitNodeConfirmation::Direct,
-                    block_height: None,
-                },
-                ConfirmedExitNode {
-                    node_id: id("root"),
-                    confirmed_by: ExitNodeConfirmation::Cpfp,
-                    block_height: None,
-                },
-            ],
-            ..Default::default()
-        };
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let dust = funding(0)
-            .witness_utxo
-            .script_pubkey
-            .minimal_non_dust()
-            .to_sat();
-
-        let quote = quote_unilateral_exit(
-            &nodes,
-            std::slice::from_ref(&leaf_id),
-            UnilateralExitLeafFilter::All,
-            272,
-            change_len,
-            dust,
-            FEE_RATE,
-            change_len,
-            &on_chain,
-        )
-        .unwrap();
-        let plan = plan_unilateral_exit(
-            nodes,
-            std::slice::from_ref(&leaf_id),
-            UnilateralExitLeafFilter::All,
-            Vec::new(),
-            FEE_RATE,
-            change_len,
-            &on_chain,
-        )
-        .unwrap();
-        let build = build_unilateral_exit(&plan, &on_chain, FEE_RATE).unwrap();
-
-        let txs = &build.branches[0].txs;
-        assert_eq!(txs.last().unwrap().txid, direct_refund.compute_txid());
-        assert!(txs.iter().all(|tx| tx.to_sign.is_none()));
-        assert_eq!(quote.cpfp_fee_sat, build.cpfp_fee_sat);
-        assert_eq!(quote.sweep_fee_sat, sweep_fee(&build, change_len));
-        assert!(quote.per_branch_funding.is_empty());
-        assert!(plan.per_branch_funding[0].1.is_empty());
-    }
-
-    #[test]
-    fn quote_and_plan_match_the_build_of_a_stopped_branch() {
-        let root = node("root", None, anchor_tx(1), None);
-        let mut stopped = node("stopped", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        // Worth more than its sibling, so it comes first.
-        stopped.value = 100_001;
-        let mut sibling = node("sibling", Some("root"), anchor_tx(4), Some(refund_tx(5)));
-        sibling.vout = 1;
-        let stopped_id = stopped.id.clone();
-        let leaf_ids = [stopped_id.clone(), sibling.id.clone()];
-        let nodes = to_node_map(vec![root, stopped, sibling]);
-        let refund = tx_paying(100_001, 9);
-        let on_chain = ExitChainState {
-            nodes: vec![ConfirmedExitNode {
-                node_id: id("root"),
-                confirmed_by: ExitNodeConfirmation::Cpfp,
-                block_height: None,
-            }],
-            refunds: vec![ExitRefund {
-                leaf_id: stopped_id.clone(),
-                state: ExitRefundState::OnChain {
-                    tx: refund.clone(),
-                    vout: 0,
-                    value: 100_001,
-                    block_height: None,
-                },
-            }],
-            stopped_leaves: vec![stopped_id],
-            ..Default::default()
-        };
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let dust = funding(0)
-            .witness_utxo
-            .script_pubkey
-            .minimal_non_dust()
-            .to_sat();
-
-        let quote = quote_unilateral_exit(
-            &nodes,
-            &leaf_ids,
-            UnilateralExitLeafFilter::All,
-            272,
-            change_len,
-            dust,
-            FEE_RATE,
-            change_len,
-            &on_chain,
-        )
-        .unwrap();
-        let plan = plan_unilateral_exit(
-            nodes,
-            &leaf_ids,
-            UnilateralExitLeafFilter::All,
-            vec![funding(quote.single_utxo_funding_sat)],
-            FEE_RATE,
-            change_len,
-            &on_chain,
-        )
-        .unwrap();
-        let build = build_unilateral_exit(&plan, &on_chain, FEE_RATE).unwrap();
-
-        let stopped_txs = &build.branches[0].txs;
-        assert_eq!(stopped_txs.len(), 1);
-        assert_eq!(stopped_txs[0].txid, refund.compute_txid());
-        assert!(stopped_txs[0].to_sign.is_none());
-        assert!(plan.per_branch_funding[0].1.is_empty());
-
-        let sibling_txs = &build.branches[1].txs;
-        assert_eq!(sibling_txs.len(), 3, "root, node, refund");
-        assert!(sibling_txs[0].to_sign.is_none());
-        assert!(sibling_txs[1..].iter().all(|tx| tx.to_sign.is_some()));
-        assert_eq!(quote.cpfp_fee_sat, build.cpfp_fee_sat);
-        assert_eq!(quote.sweep_fee_sat, sweep_fee(&build, change_len));
-        let funded: Vec<&TreeNodeId> = quote.per_branch_funding.iter().map(|(id, _)| id).collect();
-        assert_eq!(funded, [&leaf_ids[1]]);
-    }
-
-    #[test]
-    fn quote_and_build_report_the_fees_of_direct_transactions() {
-        let leaf = || node("leaf", Some("root"), anchor_tx(2), Some(refund_tx(3)));
-        let confirmed = |node_id: &str, confirmed_by: ExitNodeConfirmation| ConfirmedExitNode {
-            node_id: id(node_id),
-            confirmed_by,
-            block_height: None,
-        };
-
-        let nothing_on_chain = (leaf(), ExitChainState::default());
-
-        let direct_refund_on_chain = (
-            leaf(),
-            ExitChainState {
-                nodes: vec![
-                    confirmed("leaf", ExitNodeConfirmation::Cpfp),
-                    confirmed("root", ExitNodeConfirmation::Cpfp),
-                ],
-                refunds: vec![ExitRefund {
-                    leaf_id: id("leaf"),
-                    state: ExitRefundState::OnChain {
-                        tx: tx_paying(99_045, 4),
-                        vout: 0,
-                        value: 99_045,
-                        block_height: None,
-                    },
-                }],
-                ..Default::default()
-            },
-        );
-
-        let mut went_direct = leaf();
-        went_direct.direct_tx = Some(tx_paying(99_045, 4));
-        went_direct.direct_refund_tx = Some(tx_paying(98_090, 5));
-        let direct_tx_on_chain = (
-            went_direct,
-            ExitChainState {
-                nodes: vec![
-                    confirmed("leaf", ExitNodeConfirmation::Direct),
-                    confirmed("root", ExitNodeConfirmation::Cpfp),
-                ],
-                ..Default::default()
-            },
-        );
-
-        let change_len = funding(0).witness_utxo.script_pubkey.len();
-        let dust = funding(0)
-            .witness_utxo
-            .script_pubkey
-            .minimal_non_dust()
-            .to_sat();
-        for ((leaf, on_chain), refund_fee) in [
-            (nothing_on_chain, 0),
-            (direct_refund_on_chain, 955),
-            (direct_tx_on_chain, 1_910),
-        ] {
-            let nodes = to_node_map(vec![node("root", None, anchor_tx(1), None), leaf]);
-            let leaf_id = id("leaf");
-            let quote = quote_unilateral_exit(
-                &nodes,
-                std::slice::from_ref(&leaf_id),
-                UnilateralExitLeafFilter::All,
-                272,
-                change_len,
-                dust,
-                FEE_RATE,
-                change_len,
-                &on_chain,
-            )
-            .unwrap();
-            let funding_inputs = if quote.per_branch_funding.is_empty() {
-                Vec::new()
-            } else {
-                vec![funding(quote.single_utxo_funding_sat)]
-            };
-            let plan = plan_unilateral_exit(
-                nodes,
-                std::slice::from_ref(&leaf_id),
-                UnilateralExitLeafFilter::All,
-                funding_inputs,
-                FEE_RATE,
-                change_len,
-                &on_chain,
-            )
-            .unwrap();
-            let build = build_unilateral_exit(&plan, &on_chain, FEE_RATE).unwrap();
-
-            assert_eq!(quote.refund_fee_sat, refund_fee);
-            assert_eq!(build.refund_fee_sat, refund_fee);
-            let swept: u64 = build.refund_outputs.iter().map(|output| output.value).sum();
-            assert_eq!(build.recoverable_value_sat - build.refund_fee_sat, swept);
-        }
-    }
-}
+mod exit_build_tests;
 
 #[cfg(test)]
-mod interpret_tests {
-    use super::*;
-    use bitcoin::{
-        Amount, CompressedPublicKey, ScriptBuf, Sequence, TxIn, TxOut, absolute::LockTime,
-        hashes::Hash, secp256k1::PublicKey, transaction::Version,
-    };
-    use spark::{
-        Identifier,
-        tree::{SigningKeyshare, TreeNodeStatus},
-    };
-    use std::str::FromStr;
+mod interpret_tests;
 
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    const PK: &str = "02e6642fd69bd211f93f7f1f36ca51a26a5290eb2dd1b0d8279a87bb0d480c8443";
-
-    fn pubkey() -> PublicKey {
-        PublicKey::from_str(PK).unwrap()
-    }
-
-    fn tx_spending(prev: OutPoint, nonce: u32) -> Transaction {
-        Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::from_height(nonce).unwrap(),
-            input: vec![TxIn {
-                previous_output: prev,
-                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
-                ..Default::default()
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(10_000),
-                script_pubkey: ScriptBuf::new(),
-            }],
-        }
-    }
-
-    fn treenode(id: &str, parent: Option<&str>, node_tx: Transaction, vout: u32) -> TreeNode {
-        let pk = pubkey();
-        TreeNode {
-            id: TreeNodeId::from_str(id).unwrap(),
-            tree_id: "t".to_string(),
-            value: 100_000,
-            parent_node_id: parent.map(|p| TreeNodeId::from_str(p).unwrap()),
-            node_tx,
-            refund_tx: None,
-            direct_tx: None,
-            direct_refund_tx: None,
-            direct_from_cpfp_refund_tx: None,
-            vout,
-            verifying_public_key: pk,
-            owner_identity_public_key: Some(pk),
-            signing_keyshare: SigningKeyshare {
-                public_key: pk,
-                owner_identifiers: vec![Identifier::try_from(1u16).unwrap()],
-                threshold: 2,
-            },
-            status: TreeNodeStatus::Available,
-        }
-    }
-
-    fn leaf_addr() -> Address {
-        Address::p2wpkh(&CompressedPublicKey(pubkey()), bitcoin::Network::Regtest)
-    }
-
-    fn id(s: &str) -> TreeNodeId {
-        TreeNodeId::from_str(s).unwrap()
-    }
-
-    fn prepared_of(root: TreeNode, leaf: TreeNode) -> UnilateralExitPlan {
-        let leaf_id = leaf.id.clone();
-        UnilateralExitPlan {
-            selected_leaves: vec![],
-            fan_out_psbt: None,
-            per_branch_funding: vec![(leaf_id, vec![])],
-            tree_nodes: to_node_map(vec![root, leaf]),
-        }
-    }
-
-    fn funding(outpoint: OutPoint, value: u64, script: ScriptBuf) -> CpfpInput {
-        CpfpInput {
-            outpoint,
-            witness_utxo: TxOut {
-                value: Amount::from_sat(value),
-                script_pubkey: script,
-            },
-            signed_input_weight: 272,
-        }
-    }
-
-    /// A caller can hand back the outpoint it was given, spent or not: what the
-    /// spend produced at the same script is theirs, and is what funds the rest.
-    #[test]
-    fn scan_funding_follows_a_spend_to_what_it_produced() {
-        let script = leaf_addr().script_pubkey();
-        let original = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let elsewhere = ScriptBuf::from(vec![0x51]);
-        let fan_out = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: original,
-                ..Default::default()
-            }],
-            output: vec![
-                TxOut {
-                    value: Amount::from_sat(5_000),
-                    script_pubkey: script.clone(),
-                },
-                TxOut {
-                    value: Amount::from_sat(6_000),
-                    script_pubkey: script.clone(),
-                },
-                // Paid away: not the caller's to spend.
-                TxOut {
-                    value: Amount::from_sat(7_000),
-                    script_pubkey: elsewhere,
-                },
-            ],
-        };
-        let fan_out_txid = fan_out.compute_txid();
-        let branch = |vout| OutPoint {
-            txid: fan_out_txid,
-            vout,
-        };
-
-        let observed = vec![
-            spent(original, fan_out_txid),
-            Observation {
-                query: ChainQuery::Transaction(fan_out_txid),
-                result: ChainResult::Transaction(fan_out),
-            },
-            unspent(branch(0)),
-            unspent(branch(1)),
-        ];
-
-        let scan = scan_funding(
-            std::slice::from_ref(&funding(original, 20_000, script.clone())),
-            &observed,
-        );
-
-        assert!(scan.pending.is_empty());
-        let outpoints: Vec<OutPoint> = scan.inputs.iter().map(|i| i.outpoint).collect();
-        assert!(
-            !outpoints.contains(&original),
-            "the spent outpoint is gone: {outpoints:?}"
-        );
-        assert_eq!(outpoints.len(), 2, "one per output paying our script");
-        assert!(outpoints.contains(&branch(0)) && outpoints.contains(&branch(1)));
-        assert!(
-            scan.inputs.iter().all(|i| i.signed_input_weight == 272),
-            "a descendant signs the way its ancestor did"
-        );
-    }
-
-    /// The same UTXO reached twice, once given and once traced, is one input.
-    #[test]
-    fn scan_funding_counts_a_utxo_once() {
-        let script = leaf_addr().script_pubkey();
-        let original = OutPoint {
-            txid: Txid::from_byte_array([2u8; 32]),
-            vout: 0,
-        };
-        let child = Transaction {
-            version: Version::TWO,
-            lock_time: LockTime::ZERO,
-            input: vec![TxIn {
-                previous_output: original,
-                ..Default::default()
-            }],
-            output: vec![TxOut {
-                value: Amount::from_sat(9_000),
-                script_pubkey: script.clone(),
-            }],
-        };
-        let child_txid = child.compute_txid();
-        let change = OutPoint {
-            txid: child_txid,
-            vout: 0,
-        };
-
-        let observed = vec![
-            spent(original, child_txid),
-            Observation {
-                query: ChainQuery::Transaction(child_txid),
-                result: ChainResult::Transaction(child),
-            },
-            unspent(change),
-        ];
-
-        let scan = scan_funding(
-            &[
-                funding(original, 20_000, script.clone()),
-                funding(change, 9_000, script),
-            ],
-            &observed,
-        );
-
-        assert_eq!(
-            scan.inputs.len(),
-            1,
-            "the traced change and the given one are the same UTXO: {:?}",
-            scan.inputs
-        );
-        assert_eq!(scan.inputs[0].outpoint, change);
-    }
-
-    /// A spend that cannot be read leaves the outpoint out. It is known spent, so
-    /// building over it would double-spend; the exit is under-funded and says so,
-    /// rather than producing a package that can never be broadcast.
-    #[test]
-    fn scan_funding_drops_a_spend_it_cannot_read() {
-        let script = leaf_addr().script_pubkey();
-        let original = OutPoint {
-            txid: Txid::from_byte_array([4u8; 32]),
-            vout: 0,
-        };
-        let spender = Txid::from_byte_array([5u8; 32]);
-
-        let observed = vec![
-            spent(original, spender),
-            Observation {
-                query: ChainQuery::Transaction(spender),
-                result: ChainResult::Unavailable,
-            },
-        ];
-
-        let scan = scan_funding(
-            std::slice::from_ref(&funding(original, 20_000, script)),
-            &observed,
-        );
-
-        assert!(scan.pending.is_empty());
-        assert!(scan.inputs.is_empty(), "{:?}", scan.inputs);
-    }
-
-    /// Blind, it asks rather than guesses, and holds on to what it was given.
-    #[test]
-    fn scan_funding_keeps_what_it_cannot_read() {
-        let script = leaf_addr().script_pubkey();
-        let original = OutPoint {
-            txid: Txid::from_byte_array([3u8; 32]),
-            vout: 0,
-        };
-
-        let scan = scan_funding(
-            std::slice::from_ref(&funding(original, 20_000, script)),
-            &[],
-        );
-
-        assert_eq!(scan.pending, vec![ChainQuery::Outspend(original)]);
-        assert_eq!(scan.inputs.len(), 1);
-        assert_eq!(scan.inputs[0].outpoint, original);
-    }
-
-    fn spent(outpoint: OutPoint, spender: Txid) -> Observation {
-        Observation {
-            query: ChainQuery::Outspend(outpoint),
-            result: ChainResult::Spend(Some(SpendInfo {
-                spender_txid: spender,
-                confirmed: true,
-                block_height: None,
-            })),
-        }
-    }
-
-    fn no_refund(leaf_id: &TreeNodeId) -> Observation {
-        Observation {
-            query: ChainQuery::RefundAddress {
-                leaf_id: leaf_id.clone(),
-                address: leaf_addr(),
-            },
-            result: ChainResult::AddressUtxos(vec![]),
-        }
-    }
-
-    /// A chain of three, the last one in a block. One lookup settles all three:
-    /// a transaction in a block puts every one it spends from in a block too.
-    #[test]
-    fn check_settles_a_chain_from_its_deepest_confirmed() {
-        let mut chain = exit_chain_of_three();
-        // The caller last saw the whole chain in a block.
-        for tx in &mut chain {
-            tx.confirmed = true;
-        }
-        let deepest = chain[2].tx.compute_txid();
-
-        let observed = vec![Observation {
-            query: ChainQuery::TxConfirmed(deepest),
-            result: ChainResult::Confirmed {
-                confirmed: true,
-                block_height: None,
-            },
-        }];
-        let check = check_exit_chain(&chain, &observed);
-
-        assert!(check.pending.is_empty(), "{:?}", check.pending);
-        assert!(!check.diverged);
-        assert_eq!(check.confirmed.len(), 3, "everything above it too");
-    }
-
-    /// A transaction that landed since the caller last looked is found, and the
-    /// one below it opens in the same pass.
-    #[test]
-    fn check_finds_what_landed_since_the_caller_last_looked() {
-        let chain = exit_chain_of_three();
-        let first = chain[0].tx.compute_txid();
-        let second = chain[1].tx.compute_txid();
-
-        let observed = vec![
-            Observation {
-                query: ChainQuery::TxConfirmed(first),
-                result: ChainResult::Confirmed {
-                    confirmed: true,
-                    block_height: None,
-                },
-            },
-            // Broadcast and confirmed since; the caller still has it as pending.
-            spent(chain[1].tx.input[0].previous_output, second),
-            unspent(chain[2].tx.input[0].previous_output),
-        ];
-        let check = check_exit_chain(&chain, &observed);
-
-        assert!(check.pending.is_empty(), "{:?}", check.pending);
-        assert!(!check.diverged);
-        assert!(
-            check.confirmed.contains_key(&second),
-            "the one that landed is found"
-        );
-    }
-
-    /// The height a transaction confirmed at reaches the caller. A relative
-    /// timelock counts from it, so without it every caller fetches the
-    /// transaction again to work out when its child can go out.
-    #[test]
-    fn check_reports_the_height_a_transaction_confirmed_at() {
-        let chain = exit_chain_of_three();
-        let first = chain[0].tx.compute_txid();
-        let second = chain[1].tx.compute_txid();
-
-        let observed = vec![
-            Observation {
-                query: ChainQuery::TxConfirmed(first),
-                result: ChainResult::Confirmed {
-                    confirmed: true,
-                    block_height: Some(880_000),
-                },
-            },
-            // Landed since the caller last looked, so its height comes from the
-            // outspend that found it rather than from a TxConfirmed.
-            Observation {
-                query: ChainQuery::Outspend(chain[1].tx.input[0].previous_output),
-                result: ChainResult::Spend(Some(SpendInfo {
-                    spender_txid: second,
-                    confirmed: true,
-                    block_height: Some(880_002),
-                })),
-            },
-            unspent(chain[2].tx.input[0].previous_output),
-        ];
-        let check = check_exit_chain(&chain, &observed);
-
-        assert!(check.pending.is_empty(), "{:?}", check.pending);
-        assert_eq!(check.confirmed.get(&first), Some(&Some(880_000)));
-        assert_eq!(check.confirmed.get(&second), Some(&Some(880_002)));
-    }
-
-    /// The branch's CPFP child spends the fan-out output; the branch transaction
-    /// itself does not. Settling had followed the caller's broadcast order, which
-    /// lists the fan-out, and ticked it off as confirmed without asking. Told it
-    /// is in a block, the caller would never broadcast it.
-    #[test]
-    fn a_confirmed_branch_does_not_settle_the_fan_out_it_only_waits_for() {
-        let mut chain = exit_chain_of_three();
-        let fan_out = ExitCheckInput {
-            tx: Transaction {
-                version: bitcoin::transaction::Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![bitcoin::TxIn {
-                    previous_output: OutPoint {
-                        txid: Txid::from_byte_array([0x77; 32]),
-                        vout: 0,
-                    },
-                    ..Default::default()
-                }],
-                output: vec![],
-            },
-            cpfp: None,
-            confirmed: false,
-        };
-        let fan_out_txid = fan_out.tx.compute_txid();
-        for tx in &mut chain {
-            tx.confirmed = true;
-        }
-        let deepest = chain[2].tx.compute_txid();
-
-        let mut inputs = vec![fan_out];
-        inputs.extend(chain);
-        let check = check_exit_chain(
-            &inputs,
-            &[Observation {
-                query: ChainQuery::TxConfirmed(deepest),
-                result: ChainResult::Confirmed {
-                    confirmed: true,
-                    block_height: Some(880_002),
-                },
-            }],
-        );
-
-        assert!(
-            !check.confirmed.contains_key(&fan_out_txid),
-            "the fan-out is not settled by a transaction that never spends it"
-        );
-        assert!(
-            check.pending.contains(&ChainQuery::Outspend(OutPoint {
-                txid: Txid::from_byte_array([0x77; 32]),
-                vout: 0,
-            })),
-            "it is asked about instead"
-        );
-    }
-
-    /// A settled ancestor is never queried, so the check reports it with no
-    /// height. The height the caller already had is the only one there is.
-    #[test]
-    fn settling_along_the_spend_chain_reports_an_ancestor_without_a_height() {
-        let mut chain = exit_chain_of_three();
-        for tx in &mut chain {
-            tx.confirmed = true;
-        }
-        let first = chain[0].tx.compute_txid();
-        let deepest = chain[2].tx.compute_txid();
-
-        let check = check_exit_chain(
-            &chain,
-            &[Observation {
-                query: ChainQuery::TxConfirmed(deepest),
-                result: ChainResult::Confirmed {
-                    confirmed: true,
-                    block_height: Some(880_002),
-                },
-            }],
-        );
-
-        assert_eq!(check.confirmed.get(&first), Some(&None));
-    }
-
-    /// A transaction the chain reports as not in a block is listed in
-    /// `not_confirmed`, so a caller holding it as confirmed can discard that. A
-    /// failed lookup is not listed: it says nothing about where the transaction
-    /// is.
-    #[test]
-    fn check_reports_a_contradicted_confirmation_but_not_an_unreadable_one() {
-        let mut chain = exit_chain_of_three();
-        chain[0].confirmed = true;
-        let first = chain[0].tx.compute_txid();
-
-        let contradicted = check_exit_chain(
-            &chain[..1],
-            &[Observation {
-                query: ChainQuery::TxConfirmed(first),
-                result: ChainResult::Confirmed {
-                    confirmed: false,
-                    block_height: None,
-                },
-            }],
-        );
-        assert!(contradicted.not_confirmed.contains(&first));
-
-        let unreadable = check_exit_chain(
-            &chain[..1],
-            &[Observation {
-                query: ChainQuery::TxConfirmed(first),
-                result: ChainResult::Unavailable,
-            }],
-        );
-        assert!(
-            unreadable.not_confirmed.is_empty(),
-            "a failed lookup is not an answer"
-        );
-    }
-
-    /// A frontier whose own input was taken by somebody else: the exit no longer
-    /// matches the chain.
-    #[test]
-    fn check_reports_an_outpoint_taken_by_another_transaction() {
-        let chain = exit_chain_of_three();
-        let first = chain[0].tx.compute_txid();
-        let frontier_input = chain[1].tx.input[0].previous_output;
-        let stranger = Txid::from_byte_array([0xaa; 32]);
-
-        let observed = vec![
-            Observation {
-                query: ChainQuery::TxConfirmed(first),
-                result: ChainResult::Confirmed {
-                    confirmed: true,
-                    block_height: None,
-                },
-            },
-            spent(frontier_input, stranger),
-        ];
-        let check = check_exit_chain(&chain[..2], &observed);
-
-        assert!(check.diverged, "a stranger holds the outpoint it needs");
-    }
-
-    /// A frontier whose anchor a foreign child already bumped: our own child
-    /// conflicts with what is there.
-    #[test]
-    fn check_reports_an_anchor_bumped_by_another_child() {
-        let mut chain = exit_chain_of_three();
-        let first = chain[0].tx.compute_txid();
-        let frontier = chain[1].tx.compute_txid();
-        let anchor = OutPoint {
-            txid: frontier,
-            vout: 1,
-        };
-        chain[1].cpfp = Some(tx_spending(anchor, 99));
-        let stranger = Txid::from_byte_array([0xbb; 32]);
-
-        let observed = vec![
-            Observation {
-                query: ChainQuery::TxConfirmed(first),
-                result: ChainResult::Confirmed {
-                    confirmed: true,
-                    block_height: None,
-                },
-            },
-            unspent(chain[1].tx.input[0].previous_output),
-            spent(anchor, stranger),
-        ];
-        let check = check_exit_chain(&chain[..2], &observed);
-
-        assert!(check.diverged, "somebody else bumped the anchor");
-    }
-
-    /// Below an unconfirmed transaction there is no outpoint yet for anything to
-    /// take, so nothing there is asked about.
-    #[test]
-    fn check_asks_nothing_below_the_frontier() {
-        let chain = exit_chain_of_three();
-        let first = chain[0].tx.compute_txid();
-
-        let observed = vec![Observation {
-            query: ChainQuery::TxConfirmed(first),
-            result: ChainResult::Confirmed {
-                confirmed: true,
-                block_height: None,
-            },
-        }];
-        let check = check_exit_chain(&chain, &observed);
-
-        let asked: Vec<OutPoint> = check
-            .pending
-            .iter()
-            .filter_map(|q| match q {
-                ChainQuery::Outspend(outpoint) => Some(*outpoint),
-                _ => None,
-            })
-            .collect();
-        let deepest_input = chain[2].tx.input[0].previous_output;
-        assert!(
-            !asked.contains(&deepest_input),
-            "the one below the frontier was asked about: {asked:?}"
-        );
-    }
-
-    /// Three transactions, each spending the one before, the first recorded in a
-    /// block and the rest not.
-    fn exit_chain_of_three() -> Vec<ExitCheckInput> {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([5u8; 32]),
-            vout: 0,
-        };
-        let first = tx_spending(deposit, 1);
-        let second = tx_spending(
-            OutPoint {
-                txid: first.compute_txid(),
-                vout: 0,
-            },
-            2,
-        );
-        let third = tx_spending(
-            OutPoint {
-                txid: second.compute_txid(),
-                vout: 0,
-            },
-            3,
-        );
-        vec![
-            ExitCheckInput {
-                cpfp: None,
-                confirmed: true,
-                tx: first.clone(),
-            },
-            ExitCheckInput {
-                cpfp: None,
-                confirmed: false,
-                tx: second.clone(),
-            },
-            ExitCheckInput {
-                cpfp: None,
-                confirmed: false,
-                tx: third,
-            },
-        ]
-    }
-
-    /// The deepest node the operators label on-chain is where the walk picks up,
-    /// once it has checked that node itself. Everything above it is in a block by
-    /// the same spend chain, so it costs no lookups at all.
-    #[test]
-    fn scan_resumes_below_the_deepest_confirmed_node() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([7u8; 32]),
-            vout: 0,
-        };
-        let root = treenode("root", None, tx_spending(deposit, 1), 0);
-        let root_out = OutPoint {
-            txid: root.node_tx.compute_txid(),
-            vout: 0,
-        };
-        let mut mid = treenode("mid", Some("root"), tx_spending(root_out, 2), 0);
-        mid.status = TreeNodeStatus::OnChain;
-        let mid_txid = mid.node_tx.compute_txid();
-        let mid_out = OutPoint {
-            txid: mid_txid,
-            vout: 0,
-        };
-        let leaf = treenode("leaf", Some("mid"), tx_spending(mid_out, 3), 0);
-        let leaf_id = leaf.id.clone();
-        let tree = to_node_map(vec![root, mid, leaf]);
-        let addresses = HashMap::new();
-
-        let confirmed = |txid, yes| Observation {
-            query: ChainQuery::TxConfirmed(txid),
-            result: ChainResult::Confirmed {
-                confirmed: yes,
-                block_height: None,
-            },
-        };
-
-        let observed = vec![confirmed(mid_txid, true), unspent(mid_out)];
-        let scan = scan_exit_chain(&tree, std::slice::from_ref(&leaf_id), &addresses, &observed);
-
-        assert!(scan.pending.is_empty(), "{:?}", scan.pending);
-        let confirmed_ids: Vec<String> = scan
-            .state
-            .nodes
-            .iter()
-            .map(|n| n.node_id.to_string())
-            .collect();
-        assert_eq!(
-            confirmed_ids,
-            vec!["mid".to_string(), "root".to_string()],
-            "the node checked and everything above it"
-        );
-        // The deposit was never probed: one node in a block puts every one above
-        // it in a block too.
-        assert!(!observed_contains(
-            &observed,
-            &ChainQuery::Outspend(deposit)
-        ));
-    }
-
-    /// A label a reorg undid sends the walk up to the parent, and on up for as
-    /// long as the answer is no.
-    #[test]
-    fn scan_steps_up_when_the_deepest_confirmed_node_is_gone() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([8u8; 32]),
-            vout: 0,
-        };
-        let mut root = treenode("root", None, tx_spending(deposit, 1), 0);
-        root.status = TreeNodeStatus::OnChain;
-        let root_txid = root.node_tx.compute_txid();
-        let root_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let mut mid = treenode("mid", Some("root"), tx_spending(root_out, 2), 0);
-        mid.status = TreeNodeStatus::OnChain;
-        let mid_txid = mid.node_tx.compute_txid();
-        let leaf = treenode(
-            "leaf",
-            Some("mid"),
-            tx_spending(
-                OutPoint {
-                    txid: mid_txid,
-                    vout: 0,
-                },
-                3,
-            ),
-            0,
-        );
-        let leaf_id = leaf.id.clone();
-        let tree = to_node_map(vec![root, mid, leaf]);
-        let addresses = HashMap::new();
-
-        let confirmed = |txid, yes| Observation {
-            query: ChainQuery::TxConfirmed(txid),
-            result: ChainResult::Confirmed {
-                confirmed: yes,
-                block_height: None,
-            },
-        };
-
-        // mid is labelled on-chain but is not in a block; root still is.
-        let observed = vec![
-            confirmed(mid_txid, false),
-            confirmed(root_txid, true),
-            unspent(root_out),
-        ];
-        let scan = scan_exit_chain(&tree, std::slice::from_ref(&leaf_id), &addresses, &observed);
-
-        assert!(scan.pending.is_empty(), "{:?}", scan.pending);
-        let confirmed_ids: Vec<String> = scan
-            .state
-            .nodes
-            .iter()
-            .map(|n| n.node_id.to_string())
-            .collect();
-        assert_eq!(
-            confirmed_ids,
-            vec!["root".to_string()],
-            "only what is still in a block"
-        );
-    }
-
-    fn observed_contains(observed: &[Observation], query: &ChainQuery) -> bool {
-        observed.iter().any(|o| &o.query == query)
-    }
-
-    /// The scan answers what the chain has already done from the tree alone: no
-    /// plan, no funding, and the refund address read off the leaf's own
-    /// refund_tx rather than derived from the signer.
-    #[test]
-    fn scan_reads_a_landed_refund_without_any_funding() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([7u8; 32]),
-            vout: 0,
-        };
-        let root = treenode("root", None, tx_spending(deposit, 1), 0);
-        let root_out = OutPoint {
-            txid: root.node_tx.compute_txid(),
-            vout: 0,
-        };
-        let mut leaf = treenode("leaf", Some("root"), tx_spending(root_out, 2), 0);
-        let leaf_out = OutPoint {
-            txid: leaf.node_tx.compute_txid(),
-            vout: 0,
-        };
-        let mut refund_tx = tx_spending(leaf_out, 3);
-        refund_tx.output[0].script_pubkey = leaf_addr().script_pubkey();
-        leaf.refund_tx = Some(refund_tx.clone());
-        let leaf_id = leaf.id.clone();
-        let refund_txid = refund_tx.compute_txid();
-        let tree = to_node_map(vec![root, leaf]);
-
-        // A refund on-chain and unspent: the three lookups it takes to adopt it.
-        let observed = vec![
-            refund_scan(&leaf_id, refund_txid, 55_000),
-            unspent(OutPoint {
-                txid: refund_txid,
-                vout: 0,
-            }),
-            Observation {
-                query: ChainQuery::Transaction(refund_txid),
-                result: ChainResult::Transaction(refund_tx),
-            },
-        ];
-
-        let addresses = leaf_refund_addresses(
-            &tree,
-            std::slice::from_ref(&leaf_id),
-            bitcoin::Network::Regtest,
-        );
-        let scan = scan_exit_chain(&tree, std::slice::from_ref(&leaf_id), &addresses, &observed);
-        match scan.state.refunds.as_slice() {
-            [refund] => {
-                assert_eq!(refund.leaf_id, leaf_id);
-                assert!(matches!(refund.state, ExitRefundState::OnChain { .. }));
-            }
-            other => panic!("expected one landed refund, got {other:?}"),
-        }
-
-        // Blind, it reports nothing and asks the chain instead, so an unreadable
-        // chain understates what is done rather than overstating it.
-        let blind = scan_exit_chain(&tree, std::slice::from_ref(&leaf_id), &addresses, &[]);
-        assert!(blind.state.refunds.is_empty());
-        assert!(blind.state.nodes.is_empty());
-        assert!(!blind.pending.is_empty());
-    }
-
-    /// Production scans the tree first and hands the result to the build, so the
-    /// tests interpret the same way: one pass over the observations they set up.
-    fn scan_of(plan: &UnilateralExitPlan, observed: &[Observation]) -> ExitChainScan {
-        let leaf_ids: Vec<TreeNodeId> = plan
-            .per_branch_funding
-            .iter()
-            .map(|(leaf_id, _)| leaf_id.clone())
-            .collect();
-        scan_exit_chain(
-            &plan.tree_nodes,
-            &leaf_ids,
-            &leaf_ids
-                .iter()
-                .map(|id| (id.clone(), leaf_addr()))
-                .collect(),
-            observed,
-        )
-    }
-
-    fn interpret_chain(plan: &UnilateralExitPlan, observed: &[Observation]) -> ChainInterpretation {
-        super::interpret_chain(plan, &scan_of(plan, observed).state)
-    }
-
-    /// Every lookup reading the tree still needs. The build asks for none: its
-    /// funding was resolved before the plan was made.
-    fn next_chain_queries(
-        plan: &UnilateralExitPlan,
-        observed: &[Observation],
-    ) -> Result<Vec<ChainQuery>, SparkWalletError> {
-        Ok(scan_of(plan, observed).pending)
-    }
-
-    fn refund_scan(leaf_id: &TreeNodeId, refund_txid: Txid, value: u64) -> Observation {
-        Observation {
-            query: ChainQuery::RefundAddress {
-                leaf_id: leaf_id.clone(),
-                address: leaf_addr(),
-            },
-            result: ChainResult::AddressUtxos(vec![AddressUtxo {
-                txid: refund_txid,
-                vout: 0,
-                value,
-                confirmed: true,
-                block_height: None,
-            }]),
-        }
-    }
-
-    fn unspent(outpoint: OutPoint) -> Observation {
-        Observation {
-            query: ChainQuery::Outspend(outpoint),
-            result: ChainResult::Spend(None),
-        }
-    }
-
-    fn spent_unconfirmed(outpoint: OutPoint, spender: Txid) -> Observation {
-        Observation {
-            query: ChainQuery::Outspend(outpoint),
-            result: ChainResult::Spend(Some(SpendInfo {
-                spender_txid: spender,
-                confirmed: false,
-                block_height: None,
-            })),
-        }
-    }
-
-    #[test]
-    fn next_query_probes_deposit_and_refund_address() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root = treenode("root", None, tx_spending(deposit, 1), 0);
-        let leaf = treenode(
-            "leaf",
-            Some("root"),
-            tx_spending(
-                OutPoint {
-                    txid: root.node_tx.compute_txid(),
-                    vout: 0,
-                },
-                2,
-            ),
-            0,
-        );
-        let prepared = prepared_of(root, leaf);
-
-        let queries = next_chain_queries(&prepared, &[]).unwrap();
-        assert!(queries.contains(&ChainQuery::Outspend(deposit)));
-        assert!(
-            queries
-                .iter()
-                .any(|q| matches!(q, ChainQuery::RefundAddress { .. }))
-        );
-    }
-
-    #[test]
-    fn walk_takes_the_parent_index_from_the_node_tx_not_the_reported_vout() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-
-        // An operator that renewed a timelock without rewriting the index still
-        // reports the one the leaf held under its previous parent, while its
-        // transaction spends the new parent's output 1.
-        let spent_index = OutPoint {
-            txid: root_txid,
-            vout: 1,
-        };
-        let leaf = treenode("leaf", Some("root"), tx_spending(spent_index, 2), 0);
-        let prepared = prepared_of(root, leaf);
-
-        let scan = scan_of(&prepared, &[spent(deposit, root_txid)]);
-
-        assert!(
-            scan.pending.contains(&ChainQuery::Outspend(spent_index)),
-            "the walk follows the index the transaction spends"
-        );
-        assert!(
-            !scan.pending.contains(&ChainQuery::Outspend(OutPoint {
-                txid: root_txid,
-                vout: 0,
-            })),
-            "the reported index is not followed"
-        );
-    }
-
-    #[test]
-    fn interpret_detects_leaf_direct() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_direct = tx_spending(leaf_parent_out, 3);
-        let leaf_direct_txid = leaf_direct.compute_txid();
-        let mut leaf = treenode("leaf", Some("root"), tx_spending(leaf_parent_out, 2), 0);
-        leaf.direct_tx = Some(leaf_direct);
-        leaf.direct_refund_tx = Some(tx_spending(
-            OutPoint {
-                txid: leaf_direct_txid,
-                vout: 0,
-            },
-            4,
-        ));
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let observed = vec![
-            spent(deposit, root_txid),
-            spent(leaf_parent_out, leaf_direct_txid),
-            no_refund(&leaf_id),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert_eq!(
-            interp.resolved.nodes.get(&id("root")),
-            Some(&NodeState::ConfirmedCpfp { block_height: None }),
-            "the leaf went direct, so the root's cpfp change is never resolved"
-        );
-        assert_eq!(
-            interp.resolved.nodes.get(&leaf_id),
-            Some(&NodeState::ConfirmedDirect { block_height: None })
-        );
-        assert!(matches!(
-            interp.resolved.refunds.get(&leaf_id),
-            Some(RefundState::DriveDirect)
-        ));
-    }
-
-    #[test]
-    fn interpret_stops_branch_on_foreign_spend() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root = treenode("root", None, tx_spending(deposit, 1), 0);
-        let leaf = treenode(
-            "leaf",
-            Some("root"),
-            tx_spending(
-                OutPoint {
-                    txid: root.node_tx.compute_txid(),
-                    vout: 0,
-                },
-                2,
-            ),
-            0,
-        );
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let observed = vec![
-            spent(deposit, Txid::from_byte_array([9u8; 32])),
-            no_refund(&leaf_id),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert!(
-            interp.resolved.stopped.contains(&leaf_id),
-            "a foreign spender stops the branch"
-        );
-        assert!(
-            !interp.resolved.nodes.contains_key(&id("root")),
-            "a stopped branch records no node state"
-        );
-        assert!(
-            !interp.resolved.refunds.contains_key(&leaf_id),
-            "a stopped branch drives no refund"
-        );
-    }
-
-    #[test]
-    fn interpret_ignores_a_spender_that_is_only_in_the_mempool() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_tx = tx_spending(leaf_parent_out, 2);
-        let leaf_txid = leaf_tx.compute_txid();
-        let leaf_direct = tx_spending(leaf_parent_out, 3);
-        let leaf_direct_txid = leaf_direct.compute_txid();
-        let mut leaf = treenode("leaf", Some("root"), leaf_tx, 0);
-        leaf.direct_tx = Some(leaf_direct);
-        leaf.direct_refund_tx = Some(tx_spending(
-            OutPoint {
-                txid: leaf_direct_txid,
-                vout: 0,
-            },
-            4,
-        ));
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        // The leaf's node tx, its direct tx, then a transaction that is not the
-        // leaf's.
-        let foreign_txid = Txid::from_byte_array([9u8; 32]);
-        for spender in [leaf_txid, leaf_direct_txid, foreign_txid] {
-            let observed = vec![
-                spent(deposit, root_txid),
-                spent_unconfirmed(leaf_parent_out, spender),
-                no_refund(&leaf_id),
-            ];
-            let interp = interpret_chain(&prepared, &observed);
-
-            assert!(!interp.resolved.nodes.contains_key(&leaf_id));
-            assert!(!interp.resolved.refunds.contains_key(&leaf_id));
-            assert!(!interp.resolved.stopped.contains(&leaf_id));
-        }
-    }
-
-    #[test]
-    fn interpret_adopts_onchain_refund() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_cpfp = tx_spending(leaf_parent_out, 2);
-        let leaf_cpfp_txid = leaf_cpfp.compute_txid();
-        let leaf = treenode("leaf", Some("root"), leaf_cpfp, 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let refund_tx = tx_spending(
-            OutPoint {
-                txid: leaf_cpfp_txid,
-                vout: 0,
-            },
-            5,
-        );
-        let refund_txid = refund_tx.compute_txid();
-
-        let refund_outpoint = OutPoint {
-            txid: refund_txid,
-            vout: 0,
-        };
-        let observed = vec![
-            spent(deposit, root_txid),
-            spent(leaf_parent_out, leaf_cpfp_txid),
-            refund_scan(&leaf_id, refund_txid, 42_000),
-            unspent(refund_outpoint),
-            Observation {
-                query: ChainQuery::Transaction(refund_txid),
-                result: ChainResult::Transaction(refund_tx),
-            },
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        match interp.resolved.refunds.get(&leaf_id) {
-            Some(RefundState::Adopted(adopted)) => {
-                assert_eq!(adopted.outpoint.txid, refund_txid);
-                assert_eq!(adopted.value, 42_000);
-            }
-            other => panic!("expected an adopted refund, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn interpret_readopts_pending_swept_refund() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_cpfp = tx_spending(leaf_parent_out, 2);
-        let leaf_cpfp_txid = leaf_cpfp.compute_txid();
-        let leaf = treenode("leaf", Some("root"), leaf_cpfp, 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let refund_tx = tx_spending(
-            OutPoint {
-                txid: leaf_cpfp_txid,
-                vout: 0,
-            },
-            5,
-        );
-        let refund_txid = refund_tx.compute_txid();
-        let refund_outpoint = OutPoint {
-            txid: refund_txid,
-            vout: 0,
-        };
-        // The refund is confirmed but spent by an unconfirmed sweep (a sweep sitting
-        // in the mempool), so it must be re-adopted, not treated as done.
-        let observed = vec![
-            spent(deposit, root_txid),
-            spent(leaf_parent_out, leaf_cpfp_txid),
-            refund_scan(&leaf_id, refund_txid, 42_000),
-            spent_unconfirmed(refund_outpoint, Txid::from_byte_array([7u8; 32])),
-            Observation {
-                query: ChainQuery::Transaction(refund_txid),
-                result: ChainResult::Transaction(refund_tx),
-            },
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert!(
-            matches!(
-                interp.resolved.refunds.get(&leaf_id),
-                Some(RefundState::Adopted(_))
-            ),
-            "a refund spent only by an unconfirmed sweep is re-adopted, not swept"
-        );
-    }
-
-    #[test]
-    fn interpret_marks_swept_refund() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_cpfp = tx_spending(leaf_parent_out, 2);
-        let leaf_cpfp_txid = leaf_cpfp.compute_txid();
-        let leaf = treenode("leaf", Some("root"), leaf_cpfp, 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let refund_txid = Txid::from_byte_array([5u8; 32]);
-        let refund_outpoint = OutPoint {
-            txid: refund_txid,
-            vout: 0,
-        };
-        // The refund is confirmed and spent by a confirmed sweep: fully done, even
-        // with a later payment to the address listed ahead of it.
-        let mut scan = refund_scan(&leaf_id, refund_txid, 42_000);
-        if let ChainResult::AddressUtxos(txos) = &mut scan.result {
-            txos.insert(
-                0,
-                AddressUtxo {
-                    txid: Txid::from_byte_array([9u8; 32]),
-                    vout: 0,
-                    value: 330,
-                    confirmed: true,
-                    block_height: None,
-                },
-            );
-        }
-        let observed = vec![
-            spent(deposit, root_txid),
-            spent(leaf_parent_out, leaf_cpfp_txid),
-            scan,
-            spent(refund_outpoint, Txid::from_byte_array([7u8; 32])),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert!(
-            matches!(
-                interp.resolved.refunds.get(&leaf_id),
-                Some(RefundState::Swept)
-            ),
-            "a refund spent by a confirmed sweep is swept"
-        );
-    }
-
-    /// The leaf, its refund and a child of that refund paying the leaf's address
-    /// again, with the address listing that holds both outputs.
-    fn refund_with_child() -> (
-        UnilateralExitPlan,
-        TreeNodeId,
-        Vec<Observation>,
-        OutPoint,
-        Transaction,
-    ) {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_cpfp = tx_spending(leaf_parent_out, 2);
-        let leaf_cpfp_txid = leaf_cpfp.compute_txid();
-        let leaf = treenode("leaf", Some("root"), leaf_cpfp, 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let refund_outpoint = OutPoint {
-            txid: Txid::from_byte_array([5u8; 32]),
-            vout: 0,
-        };
-        let child_tx = tx_spending(refund_outpoint, 6);
-        let child_outpoint = OutPoint {
-            txid: child_tx.compute_txid(),
-            vout: 0,
-        };
-        let mut scan = refund_scan(&leaf_id, refund_outpoint.txid, 42_000);
-        if let ChainResult::AddressUtxos(txos) = &mut scan.result {
-            txos.push(AddressUtxo {
-                txid: child_outpoint.txid,
-                vout: 0,
-                value: 41_000,
-                confirmed: true,
-                block_height: None,
-            });
-        }
-        let observed = vec![
-            spent(deposit, root_txid),
-            spent(leaf_parent_out, leaf_cpfp_txid),
-            scan,
-            spent(refund_outpoint, child_outpoint.txid),
-        ];
-        (prepared, leaf_id, observed, child_outpoint, child_tx)
-    }
-
-    #[test]
-    fn interpret_adopts_the_output_of_a_child_paying_the_address_again() {
-        let (prepared, leaf_id, mut observed, child_outpoint, child_tx) = refund_with_child();
-        observed.push(unspent(child_outpoint));
-        observed.push(Observation {
-            query: ChainQuery::Transaction(child_outpoint.txid),
-            result: ChainResult::Transaction(child_tx),
-        });
-        let interp = interpret_chain(&prepared, &observed);
-
-        match interp.resolved.refunds.get(&leaf_id) {
-            Some(RefundState::Adopted(adopted)) => {
-                assert_eq!(adopted.outpoint, child_outpoint);
-                assert_eq!(adopted.value, 41_000);
-            }
-            other => panic!("expected the child's output adopted, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn interpret_marks_swept_once_the_child_output_is_spent() {
-        let (prepared, leaf_id, mut observed, child_outpoint, _) = refund_with_child();
-        observed.push(spent(child_outpoint, Txid::from_byte_array([7u8; 32])));
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert!(matches!(
-            interp.resolved.refunds.get(&leaf_id),
-            Some(RefundState::Swept)
-        ));
-    }
-
-    #[test]
-    fn a_scan_names_the_sweep_of_a_swept_refund() {
-        let (prepared, leaf_id, mut observed, child_outpoint, _) = refund_with_child();
-        let sweep = Txid::from_byte_array([7u8; 32]);
-        observed.push(Observation {
-            query: ChainQuery::Outspend(child_outpoint),
-            result: ChainResult::Spend(Some(SpendInfo {
-                spender_txid: sweep,
-                confirmed: true,
-                block_height: Some(120),
-            })),
-        });
-
-        let scan = scan_of(&prepared, &observed);
-
-        assert_eq!(
-            scan.sweeps,
-            vec![RefundSweep {
-                leaf_id,
-                txid: sweep,
-                block_height: Some(120),
-            }]
-        );
-    }
-
-    fn sweep_lookup(
-        leaf_id: &TreeNodeId,
-        observed: &[Observation],
-    ) -> (RefundSweepLookup, Vec<ChainQuery>) {
-        let addresses = HashMap::from([(leaf_id.clone(), leaf_addr())]);
-        let mut scan = scan_refund_sweeps(&addresses, observed);
-        (scan.lookups.remove(leaf_id).unwrap(), scan.pending)
-    }
-
-    fn spent_in_block(outpoint: OutPoint, spender: Txid, block_height: u32) -> Observation {
-        Observation {
-            query: ChainQuery::Outspend(outpoint),
-            result: ChainResult::Spend(Some(SpendInfo {
-                spender_txid: spender,
-                confirmed: true,
-                block_height: Some(block_height),
-            })),
-        }
-    }
-
-    #[test]
-    fn a_refund_sweep_takes_the_address_and_one_outspend() {
-        let leaf_id = TreeNodeId::from_str("leaf").unwrap();
-        let refund = OutPoint {
-            txid: Txid::from_byte_array([5u8; 32]),
-            vout: 0,
-        };
-        let sweep = Txid::from_byte_array([7u8; 32]);
-        let address = refund_scan(&leaf_id, refund.txid, 42_000);
-
-        let (lookup, pending) = sweep_lookup(&leaf_id, &[]);
-        assert_eq!(lookup, RefundSweepLookup::Pending);
-        assert_eq!(pending, vec![address.query.clone()]);
-
-        let (lookup, pending) = sweep_lookup(&leaf_id, std::slice::from_ref(&address));
-        assert_eq!(lookup, RefundSweepLookup::Pending);
-        assert_eq!(pending, vec![ChainQuery::Outspend(refund)]);
-
-        let swept = [address.clone(), spent_in_block(refund, sweep, 120)];
-        let (lookup, pending) = sweep_lookup(&leaf_id, &swept);
-        assert!(pending.is_empty());
-        assert_eq!(
-            lookup,
-            RefundSweepLookup::Swept(RefundSweep {
-                leaf_id: leaf_id.clone(),
-                txid: sweep,
-                block_height: Some(120),
-            })
-        );
-    }
-
-    #[test]
-    fn a_refund_without_a_sweep_in_a_block_is_not_swept() {
-        let leaf_id = TreeNodeId::from_str("leaf").unwrap();
-        let refund = OutPoint {
-            txid: Txid::from_byte_array([5u8; 32]),
-            vout: 0,
-        };
-        let sweep = Txid::from_byte_array([7u8; 32]);
-        let address = refund_scan(&leaf_id, refund.txid, 42_000);
-
-        // The refund itself is not fetched: its spend settles the lookup.
-        for outspend in [unspent(refund), spent_unconfirmed(refund, sweep)] {
-            let (lookup, pending) = sweep_lookup(&leaf_id, &[address.clone(), outspend]);
-            assert!(pending.is_empty());
-            assert_eq!(lookup, RefundSweepLookup::NotSwept);
-        }
-        let (lookup, pending) = sweep_lookup(&leaf_id, &[no_refund(&leaf_id)]);
-        assert!(pending.is_empty());
-        assert_eq!(lookup, RefundSweepLookup::NotSwept);
-    }
-
-    #[test]
-    fn a_refund_sweep_is_followed_through_the_child_paying_the_refunds_fee() {
-        let (_, leaf_id, observed, child_outpoint, _) = refund_with_child();
-        let sweep = Txid::from_byte_array([7u8; 32]);
-        // The address listing and the spend of the refund by its child.
-        let followed = &observed[2..];
-
-        let (lookup, pending) = sweep_lookup(&leaf_id, followed);
-        assert_eq!(lookup, RefundSweepLookup::Pending);
-        assert_eq!(pending, vec![ChainQuery::Outspend(child_outpoint)]);
-
-        let swept = [followed, &[spent_in_block(child_outpoint, sweep, 120)]].concat();
-        let (lookup, pending) = sweep_lookup(&leaf_id, &swept);
-        assert!(pending.is_empty());
-        assert_eq!(
-            lookup,
-            RefundSweepLookup::Swept(RefundSweep {
-                leaf_id,
-                txid: sweep,
-                block_height: Some(120),
-            })
-        );
-    }
-
-    #[test]
-    fn a_refund_query_without_a_result_leaves_the_sweep_lookup_pending() {
-        let leaf_id = TreeNodeId::from_str("leaf").unwrap();
-        let unavailable = Observation {
-            query: ChainQuery::RefundAddress {
-                leaf_id: leaf_id.clone(),
-                address: leaf_addr(),
-            },
-            result: ChainResult::Unavailable,
-        };
-
-        let (lookup, pending) = sweep_lookup(&leaf_id, &[unavailable]);
-
-        assert_eq!(lookup, RefundSweepLookup::Pending);
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn interpret_empty_scan_leaves_refund_unresolved() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let root = treenode("root", None, root_tx, 0);
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_cpfp = tx_spending(leaf_parent_out, 2);
-        let leaf_cpfp_txid = leaf_cpfp.compute_txid();
-        let leaf = treenode("leaf", Some("root"), leaf_cpfp, 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let observed = vec![
-            spent(deposit, root_txid),
-            spent(leaf_parent_out, leaf_cpfp_txid),
-            no_refund(&leaf_id),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert!(
-            !interp.resolved.refunds.contains_key(&leaf_id),
-            "a never-funded refund is driven fresh, not marked swept"
-        );
-    }
-
-    #[test]
-    fn next_query_probes_outspend_after_refund_found() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root = treenode("root", None, tx_spending(deposit, 1), 0);
-        let leaf = treenode(
-            "leaf",
-            Some("root"),
-            tx_spending(
-                OutPoint {
-                    txid: root.node_tx.compute_txid(),
-                    vout: 0,
-                },
-                2,
-            ),
-            0,
-        );
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        // Once a confirmed refund output is found, its spend is probed to tell an
-        // adoptable refund from an already-swept one.
-        let refund_txid = Txid::from_byte_array([5u8; 32]);
-        let queries =
-            next_chain_queries(&prepared, &[refund_scan(&leaf_id, refund_txid, 42_000)]).unwrap();
-        assert!(queries.contains(&ChainQuery::Outspend(OutPoint {
-            txid: refund_txid,
-            vout: 0,
-        })));
-    }
-
-    #[test]
-    fn interpret_marks_unavailable_unverified() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root = treenode("root", None, tx_spending(deposit, 1), 0);
-        let leaf = treenode(
-            "leaf",
-            Some("root"),
-            tx_spending(
-                OutPoint {
-                    txid: root.node_tx.compute_txid(),
-                    vout: 0,
-                },
-                2,
-            ),
-            0,
-        );
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let observed = vec![
-            Observation {
-                query: ChainQuery::Outspend(deposit),
-                result: ChainResult::Unavailable,
-            },
-            no_refund(&leaf_id),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert!(interp.unverified.contains(&id("root")));
-        assert!(!interp.resolved.nodes.contains_key(&id("root")));
-    }
-
-    #[test]
-    fn interpret_falls_back_to_onchain_status() {
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root_tx = tx_spending(deposit, 1);
-        let root_txid = root_tx.compute_txid();
-        let mut root = treenode("root", None, root_tx, 0);
-        root.status = TreeNodeStatus::OnChain;
-
-        let leaf_parent_out = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf_cpfp = tx_spending(leaf_parent_out, 2);
-        let leaf_cpfp_txid = leaf_cpfp.compute_txid();
-        let leaf = treenode("leaf", Some("root"), leaf_cpfp, 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let observed = vec![
-            // The chain cannot be read at all, the resume probe included, so the
-            // walk starts at the deposit and its own fallback applies.
-            Observation {
-                query: ChainQuery::TxConfirmed(root_txid),
-                result: ChainResult::Unavailable,
-            },
-            Observation {
-                query: ChainQuery::Outspend(deposit),
-                result: ChainResult::Unavailable,
-            },
-            spent(leaf_parent_out, leaf_cpfp_txid),
-            no_refund(&leaf_id),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert_eq!(
-            interp.resolved.nodes.get(&id("root")),
-            Some(&NodeState::ConfirmedCpfp { block_height: None })
-        );
-        assert_eq!(
-            interp.resolved.nodes.get(&leaf_id),
-            Some(&NodeState::ConfirmedCpfp { block_height: None })
-        );
-    }
-
-    #[test]
-    fn interpret_flags_driven_child_below_operator_confirmed_node() {
-        // The root's chain lookup is unavailable, so its confirmation rests on the
-        // operators' OnChain flag: scan_funding can't see the spend, so the leaf
-        // driven below it is flagged unverified rather than broadcast.
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let mut root = treenode("root", None, tx_spending(deposit, 1), 0);
-        root.status = TreeNodeStatus::OnChain;
-        let root_txid = root.node_tx.compute_txid();
-        let leaf_parent = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf = treenode("leaf", Some("root"), tx_spending(leaf_parent, 2), 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let observed = vec![
-            // The chain cannot be read at all, the resume probe included, so the
-            // walk starts at the deposit and its own fallback applies.
-            Observation {
-                query: ChainQuery::TxConfirmed(root_txid),
-                result: ChainResult::Unavailable,
-            },
-            Observation {
-                query: ChainQuery::Outspend(deposit),
-                result: ChainResult::Unavailable,
-            },
-            Observation {
-                query: ChainQuery::Outspend(leaf_parent),
-                result: ChainResult::Spend(None),
-            },
-            no_refund(&leaf_id),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert_eq!(
-            interp.resolved.nodes.get(&id("root")),
-            Some(&NodeState::ConfirmedCpfp { block_height: None }),
-            "root confirmed via the operator fallback"
-        );
-        assert!(
-            !interp.resolved.nodes.contains_key(&leaf_id),
-            "the leaf is the driven frontier"
-        );
-        assert!(
-            interp.unverified.contains(&leaf_id),
-            "a driven child below an operator-confirmed node is flagged unverified"
-        );
-    }
-
-    #[test]
-    fn interpret_does_not_flag_chain_verified_unresolved_change() {
-        // The root is confirmed on-chain (spend visible) but carries no anchor, so
-        // its CPFP change can't be resolved. scan_funding still protects any reused
-        // input, so the leaf driven below stays unconfirmed rather than flagged.
-        let deposit = OutPoint {
-            txid: Txid::from_byte_array([1u8; 32]),
-            vout: 0,
-        };
-        let root = treenode("root", None, tx_spending(deposit, 1), 0);
-        let root_txid = root.node_tx.compute_txid();
-        let leaf_parent = OutPoint {
-            txid: root_txid,
-            vout: 0,
-        };
-        let leaf = treenode("leaf", Some("root"), tx_spending(leaf_parent, 2), 0);
-        let leaf_id = leaf.id.clone();
-        let prepared = prepared_of(root, leaf);
-
-        let observed = vec![
-            spent(deposit, root_txid),
-            Observation {
-                query: ChainQuery::Outspend(leaf_parent),
-                result: ChainResult::Spend(None),
-            },
-            no_refund(&leaf_id),
-        ];
-        let interp = interpret_chain(&prepared, &observed);
-
-        assert_eq!(
-            interp.resolved.nodes.get(&id("root")),
-            Some(&NodeState::ConfirmedCpfp { block_height: None }),
-            "root is chain-confirmed but its change is unresolved"
-        );
-        assert!(
-            !interp.unverified.contains(&leaf_id),
-            "a chain-verified confirmation does not flag the driven child"
-        );
-    }
-}
+#[cfg(test)]
+mod per_node_build_tests;

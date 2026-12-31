@@ -2,6 +2,7 @@
 name = "spark-mysql"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 
 [features]
 test-utils = ["spark-wallet/test-utils"]
@@ -17,7 +18,6 @@ hex.workspace = true
 macros.workspace = true
 mysql_async = { workspace = true, features = ["chrono"] }
 platform-utils.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 spark-wallet.workspace = true
 thiserror.workspace = true
@@ -27,6 +27,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 spark-mysql = { workspace = true, features = ["test-utils"] }
-testcontainers.workspace = true
-testcontainers-modules = { workspace = true, features = ["mysql"] }
+test-databases = { workspace = true, features = ["mysql"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

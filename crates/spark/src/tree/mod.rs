@@ -7,7 +7,14 @@ mod service;
 mod store;
 
 #[cfg(any(test, feature = "test-utils"))]
-#[allow(clippy::indexing_slicing)] // Test suites: a panic there is a failed assertion.
+// Test suites: a panic or overflow there is a failed assertion.
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects
+)]
 pub mod tests;
 
 pub use chain::{assemble_exit_chains, chain_backs_exit, chain_reaches_root};
@@ -27,6 +34,7 @@ pub use store::{
 use tracing::trace;
 
 use crate::services::LeafKeyTweak;
+use crate::utils::store_clock::StoreInstant;
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -39,6 +47,12 @@ use uuid::Uuid;
 /// The refund timelock at or below which the operators refuse to decrement a
 /// returned leaf's refunds, and renew it through the arms that reset them.
 const OPERATOR_RENEW_TIMELOCK_THRESHOLD: u16 = 300;
+
+/// The relative timelock in blocks: the low 16 bits of the sequence.
+fn sequence_timelock(sequence: bitcoin::Sequence) -> u16 {
+    let [low, high, ..] = sequence.to_consensus_u32().to_le_bytes();
+    u16::from_le_bytes([low, high])
+}
 
 #[derive(PartialEq)]
 pub struct Leaves {
@@ -73,7 +87,9 @@ impl Leaves {
     /// Total balance including swap-reserved leaves but excluding
     /// payment-reserved leaves (since those are being spent).
     pub fn balance(&self) -> u64 {
-        self.available_balance() + self.missing_operators_balance() + self.swap_reserved_balance()
+        self.available_balance()
+            .saturating_add(self.missing_operators_balance())
+            .saturating_add(self.swap_reserved_balance())
     }
 
     /// Ids of every leaf in the set, across all buckets, deduplicated and
@@ -117,113 +133,13 @@ pub struct VerifiedLeafKeys {
 }
 
 #[cfg(test)]
-mod verified_leaf_keys_tests {
-    use super::*;
-    use crate::tree::tests::create_test_tree_node;
-
-    #[test]
-    fn a_leaf_part_way_through_an_exit_counts_as_verified() {
-        // It reached the store, so it passed the ownership check. Leaving it out
-        // re-verifies it on every refresh for as long as the exit runs.
-        let exiting = create_test_tree_node("exiting", 1_000);
-        let leaves = Leaves {
-            available: vec![],
-            not_available: vec![exiting.clone()],
-            available_missing_from_operators: vec![],
-            reserved_for_payment: vec![],
-            reserved_for_swap: vec![],
-        };
-        let keys = verified_leaf_keys_from_leaves(&leaves);
-        assert_eq!(
-            keys.get(&exiting.id).map(|k| k.verifying_public_key),
-            Some(exiting.verifying_public_key)
-        );
-    }
-}
+mod verified_leaf_keys_tests;
 
 #[cfg(test)]
-mod malformed_tx_tests {
-    use crate::tree::tests::create_test_tree_node;
-
-    #[test]
-    fn a_leaf_whose_txs_all_have_inputs_and_outputs_is_well_formed() {
-        let mut leaf = create_test_tree_node("leaf", 1_000);
-        leaf.refund_tx = Some(leaf.node_tx.clone());
-        assert_eq!(leaf.malformed_tx(), None);
-    }
-
-    #[test]
-    fn names_the_tx_missing_inputs_or_outputs() {
-        let mut leaf = create_test_tree_node("leaf", 1_000);
-        leaf.node_tx.output.clear();
-        assert_eq!(
-            leaf.malformed_tx().as_deref(),
-            Some("node tx has no outputs")
-        );
-
-        let mut leaf = create_test_tree_node("leaf", 1_000);
-        let mut direct_refund_tx = leaf.node_tx.clone();
-        direct_refund_tx.input.clear();
-        leaf.direct_refund_tx = Some(direct_refund_tx);
-        assert_eq!(
-            leaf.malformed_tx().as_deref(),
-            Some("direct refund tx has no inputs")
-        );
-    }
-}
+mod malformed_tx_tests;
 
 #[cfg(test)]
-mod returned_leaf_tests {
-    use bitcoin::Sequence;
-
-    use super::TreeNodeStatus;
-    use crate::tree::tests::create_test_tree_node;
-
-    fn leaf_with_refund_timelock(status: TreeNodeStatus, timelock: u32) -> super::TreeNode {
-        let mut leaf = create_test_tree_node("leaf", 1_000);
-        let mut refund_tx = leaf.node_tx.clone();
-        refund_tx.input[0].sequence = Sequence::from_consensus(timelock | (1 << 30));
-        leaf.refund_tx = Some(refund_tx);
-        leaf.status = status;
-        leaf
-    }
-
-    #[test]
-    fn returned_is_parsed_rather_than_unknown() {
-        assert_eq!(TreeNodeStatus::from("RETURNED"), TreeNodeStatus::Returned);
-    }
-
-    /// Above the operators' threshold a returned leaf takes the refund decrement;
-    /// at or below it, the arms that reset the refund.
-    #[test]
-    fn only_a_returned_leaf_above_the_threshold_renews_by_decrement() {
-        let returned = |timelock| leaf_with_refund_timelock(TreeNodeStatus::Returned, timelock);
-        assert!(returned(2_000).renews_by_refund_decrement());
-        assert!(returned(301).renews_by_refund_decrement());
-        assert!(!returned(300).renews_by_refund_decrement());
-        assert!(!returned(150).renews_by_refund_decrement());
-        assert!(
-            !leaf_with_refund_timelock(TreeNodeStatus::Available, 2_000)
-                .renews_by_refund_decrement()
-        );
-    }
-
-    #[test]
-    fn a_returned_leaf_needs_renewal_whatever_its_timelock() {
-        for timelock in [2_000, 300, 100] {
-            assert!(
-                leaf_with_refund_timelock(TreeNodeStatus::Returned, timelock)
-                    .needs_renewal()
-                    .unwrap()
-            );
-        }
-        assert!(
-            !leaf_with_refund_timelock(TreeNodeStatus::Available, 300)
-                .needs_renewal()
-                .unwrap()
-        );
-    }
-}
+mod returned_leaf_tests;
 
 /// Projects the verified-leaf categories of `leaves` into the keys keyed by id.
 /// Every stored leaf passed the ownership check on its way in, whatever its
@@ -256,21 +172,21 @@ pub enum TreeNodeStatus {
     Creating,
     /// Available is the status of a tree node that is available.
     Available,
-    /// FrozenByIssuer is the status of a tree node that is frozen by the issuer.
+    /// `FrozenByIssuer` is the status of a tree node that is frozen by the issuer.
     FrozenByIssuer,
-    /// TransferLocked is the status of a tree node that is transfer locked.
+    /// `TransferLocked` is the status of a tree node that is transfer locked.
     TransferLocked,
-    /// SplitLocked is the status of a tree node that is split locked.
+    /// `SplitLocked` is the status of a tree node that is split locked.
     SplitLocked,
     /// Splitted is the status of a tree node that is splitted.
     Splitted,
     /// Aggregated is the status of a tree node that is aggregated, this is a terminal state.
     Aggregated,
-    /// OnChain is the status of a tree node that is on chain, this is a terminal state.
+    /// `OnChain` is the status of a tree node that is on chain, this is a terminal state.
     OnChain,
     /// Exited is the status of a tree node where the whole tree exited, this is a terminal state.
     Exited,
-    /// AggregateLock is the status of a tree node that is aggregate locked.
+    /// `AggregateLock` is the status of a tree node that is aggregate locked.
     AggregateLock,
     /// Investigation is the status of a tree node that is investigated.
     Investigation,
@@ -278,16 +194,16 @@ pub enum TreeNodeStatus {
     Lost,
     /// Reimbursed is the status of a tree node that is reimbursed after LOST.
     Reimbursed,
-    /// RenewLocked is the status of a tree node that is locked for renewal.
+    /// `RenewLocked` is the status of a tree node that is locked for renewal.
     RenewLocked,
-    /// ParentExited is the status of a tree node whose parent is exiting,
+    /// `ParentExited` is the status of a tree node whose parent is exiting,
     /// making this node not valid for transfer, timelock refresh, etc.
     ParentExited,
     /// Consolidated is the status of a tree node whose subtree was aggregated into it.
     Consolidated,
-    /// WatchtowerExited is the status of a tree node below one whose direct tx confirmed.
+    /// `WatchtowerExited` is the status of a tree node below one whose direct tx confirmed.
     WatchtowerExited,
-    /// WatchtowerExitRecovered is the status of a watchtower-exited node with a co-signed recovery.
+    /// `WatchtowerExitRecovered` is the status of a watchtower-exited node with a co-signed recovery.
     WatchtowerExitRecovered,
     /// Returned is the status of a leaf whose outbound preimage swap was returned.
     /// The leaf is still owned, but a refund signed for that swap stays valid, so
@@ -416,13 +332,13 @@ impl TreeNode {
         let Some(sequence) = self.node_sequence() else {
             return false;
         };
-        let sequence_num = sequence.to_consensus_u32() as u16;
+        let sequence_num = sequence_timelock(sequence);
         trace!("Node tx sequence: {} node id: {}", sequence_num, self.id);
         sequence_num <= 100
     }
 
     pub fn needs_refund_tx_renewed(&self) -> Result<bool, TreeServiceError> {
-        let sequence_num = self.refund_sequence()?.to_consensus_u32() as u16;
+        let sequence_num = sequence_timelock(self.refund_sequence()?);
         trace!("Refund tx sequence: {} node id: {}", sequence_num, self.id);
         Ok(sequence_num <= 100)
     }
@@ -440,13 +356,13 @@ impl TreeNode {
     pub fn renews_by_refund_decrement(&self) -> bool {
         self.status == TreeNodeStatus::Returned
             && self.refund_sequence().is_ok_and(|sequence| {
-                sequence.to_consensus_u32() as u16 > OPERATOR_RENEW_TIMELOCK_THRESHOLD
+                sequence_timelock(sequence) > OPERATOR_RENEW_TIMELOCK_THRESHOLD
             })
     }
 
     pub fn is_zero_timelock(&self) -> bool {
         self.node_sequence()
-            .is_some_and(|sequence| sequence.to_consensus_u32() as u16 == 0)
+            .is_some_and(|sequence| sequence_timelock(sequence) == 0)
     }
 
     /// Names the first transaction of this leaf that has no inputs or no outputs,
@@ -480,9 +396,10 @@ impl TreeNode {
         // Zero-timelock nodes must not have a direct refund tx (SO enforces this).
         // During renew_zero_timelock, the direct refund tx is intentionally omitted,
         // so we must also omit it during transfers to avoid server rejection.
-        match self.is_zero_timelock() {
-            true => None,
-            false => self.direct_tx.as_ref(),
+        if self.is_zero_timelock() {
+            None
+        } else {
+            self.direct_tx.as_ref()
         }
     }
 }
@@ -573,7 +490,7 @@ pub enum ReservationPurpose {
     #[default]
     Payment,
     /// Leaves will be swapped. Included in balance since we will receive
-    /// the same amount back. Not removed by set_leaves to ensure consistent balance calculation.
+    /// the same amount back. Not removed by `set_leaves` to ensure consistent balance calculation.
     Swap,
 }
 
@@ -606,7 +523,7 @@ pub struct LeavesReservation {
 
 impl LeavesReservation {
     pub fn new(leaves: Vec<TreeNode>, id: LeavesReservationId) -> Self {
-        Self { leaves, id }
+        Self { id, leaves }
     }
 
     pub fn sum(&self) -> u64 {
@@ -674,7 +591,7 @@ impl TargetAmounts {
             Self::AmountAndFee {
                 amount_sats,
                 fee_sats,
-            } => amount_sats + fee_sats.unwrap_or(0),
+            } => amount_sats.saturating_add(fee_sats.unwrap_or(0)),
             Self::ExactDenominations { denominations } => denominations.iter().sum(),
         }
     }
@@ -733,6 +650,12 @@ pub struct LeafPedigree {
 /// The trait includes a reservation system that allows leaves to be temporarily
 /// reserved for transactions, preventing double-spending while maintaining
 /// transactional consistency.
+///
+/// A leaf is in the pool or in one reservation. A leaf a reservation holds stays
+/// with it when another call writes it (the node is updated in place), since a
+/// refresh can store a swap's outputs before the swap settles and another
+/// reservation can take one. [`TreeStore::update_reservation`] takes the leaves
+/// it keeps from the pool or from any other reservation.
 #[macros::async_trait]
 pub trait TreeStore: Send + Sync {
     /// Adds leaves to the pool. Re-adding an existing id overwrites the stored
@@ -762,6 +685,9 @@ pub trait TreeStore: Send + Sync {
     ///
     /// Returns ids only, but costs one lookup per stored leaf.
     async fn leaves_missing_exit_chains(&self) -> Result<Vec<TreeNodeId>, TreeServiceError>;
+
+    /// Ids of the reservations made for a swap ([`ReservationPurpose::Swap`]).
+    async fn swap_reservation_ids(&self) -> Result<Vec<LeavesReservationId>, TreeServiceError>;
 
     /// Reconstructs the exit chains for many leaves at once, each as a
     /// [`LeafPedigree`] (the leaf plus its ancestors, nearest first), by walking
@@ -848,14 +774,15 @@ pub trait TreeStore: Send + Sync {
         &self,
         leaves: &[TreeNode],
         missing_operators_leaves: &[TreeNode],
-        refresh_started_at: platform_utils::time::SystemTime,
+        refresh_started_at: StoreInstant,
     ) -> Result<(), TreeServiceError>;
 
     /// Cancels a leaf reservation, replacing its leaves with the given keep-list.
     ///
     /// All leaves currently attached to this reservation are removed from the store.
     /// The reservation row is dropped. The supplied `leaves_to_keep` are then upserted
-    /// into the available pool with no reservation.
+    /// into the available pool with no reservation, except a leaf another reservation
+    /// holds (e.g. one a swap update took), which is updated and stays with it.
     ///
     /// To preserve today's "release everything back to the pool" behavior, callers
     /// pass the original reservation leaves as `leaves_to_keep`. To drop part of the
@@ -878,7 +805,8 @@ pub trait TreeStore: Send + Sync {
     /// # Parameters
     ///
     /// * `id` - The unique reservation ID to finalize
-    /// * `new_leaves` - Optional new leaves to add to the main pool.
+    /// * `new_leaves` - Optional new leaves to add to the main pool. One another
+    ///   reservation holds stays with it.
     ///
     /// # Returns
     ///
@@ -946,12 +874,15 @@ pub trait TreeStore: Send + Sync {
         target_amounts: Option<&TargetAmounts>,
     ) -> Result<LeafSelection, TreeServiceError>;
 
-    /// Returns the current time from the store's clock.
-    ///
-    /// For in-memory stores this returns `SystemTime::now()`. For database-backed
-    /// stores this queries the database server time, avoiding clock skew between
-    /// the application and database servers.
-    async fn now(&self) -> Result<platform_utils::time::SystemTime, TreeServiceError>;
+    /// Reads the clock the store stamps its rows with: the local clock for an
+    /// in-memory store, the server's for a database store. Callers use
+    /// [`Self::now`].
+    async fn read_clock(&self) -> Result<platform_utils::time::SystemTime, TreeServiceError>;
+
+    /// The current time on the store's clock, which [`Self::set_leaves`] takes.
+    async fn now(&self) -> Result<StoreInstant, TreeServiceError> {
+        Ok(StoreInstant::from_store_clock(self.read_clock().await?))
+    }
 
     /// Subscribe to balance change notifications.
     ///
@@ -965,8 +896,10 @@ pub trait TreeStore: Send + Sync {
     /// This method is used when a swap has been performed and we need to
     /// update the reservation to use specific leaves from the swap output.
     /// The operation:
-    /// 1. Updates the reservation to use the provided reserved_leaves
-    /// 2. Adds the change_leaves to the available pool
+    /// 1. Updates the reservation to use the provided `reserved_leaves`, taking
+    ///    them from the pool or from any other reservation
+    /// 2. Adds the `change_leaves` to the available pool, except one another
+    ///    reservation holds, which stays with it
     ///
     /// The reservation's permit is preserved - no new permit is needed.
     ///
@@ -974,7 +907,8 @@ pub trait TreeStore: Send + Sync {
     ///
     /// * `reservation_id` - The ID of the existing reservation to update
     /// * `reserved_leaves` - The exact leaves to keep in the reservation
-    /// * `change_leaves` - The leaves to add to the available pool (change from swap)
+    /// * `change_leaves` - The change from the swap, added to the available pool
+    ///   unless another reservation holds it
     ///
     /// Both sets carry their ancestors: swap outputs are fresh nodes whose chain
     /// is otherwise unstored, so without them the leaf could not be exited offline.
@@ -993,6 +927,15 @@ pub trait TreeStore: Send + Sync {
 pub enum LeafSelection {
     Exact(Vec<TreeNode>),
     SwapNeeded(Vec<TreeNode>),
+}
+
+/// What one [`TreeService::resume_swaps`] did, and whether to call it again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResumedSwaps {
+    /// A swap's output was stored, so new leaves became available.
+    pub output_stored: bool,
+    /// A leftover swap may still be completed by a later call.
+    pub unresolved: bool,
 }
 
 #[macros::async_trait]
@@ -1143,6 +1086,12 @@ pub trait TreeService: Send + Sync {
     /// # }
     /// ```
     async fn refresh_leaves(&self) -> Result<(), TreeServiceError>;
+
+    /// Completes the swaps an earlier run left reserved, once the service provider
+    /// took their leaves. It looks only at the swap reservations stored when it first
+    /// ran, so the first call has to come before this run reserves leaves for a swap.
+    /// A failure is logged, and the next call looks at the swap again.
+    async fn resume_swaps(&self) -> ResumedSwaps;
 
     /// Inserts new leaves into the tree, each with the ancestors the caller
     /// already knows.

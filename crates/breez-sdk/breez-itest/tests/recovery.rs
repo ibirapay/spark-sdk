@@ -135,9 +135,11 @@ fn build_expected_payments(payments: &[Payment], balance_sats: u64) -> ExpectedR
                         tx_id: tx_id.clone(),
                     })
                 }
-                Some(PaymentDetails::Withdraw { tx_id }) => Some(ExpectedPaymentDetails::OnChain {
-                    tx_id: tx_id.clone(),
-                }),
+                Some(PaymentDetails::Withdraw { tx_id, .. }) => {
+                    Some(ExpectedPaymentDetails::OnChain {
+                        tx_id: tx_id.clone(),
+                    })
+                }
                 Some(PaymentDetails::Token { metadata, .. }) => {
                     Some(ExpectedPaymentDetails::Token {
                         token_identifier: metadata.identifier.clone(),
@@ -175,6 +177,7 @@ async fn create_mint_test_token(instance: &SdkInstance) -> Result<TokenMetadata>
             decimals: 2,
             is_freezable: false,
             max_supply: 100_000_000,
+            extra_metadata: None,
         })
         .await?;
 
@@ -346,6 +349,8 @@ async fn test_setup_recovery_wallet(#[future] env: Result<Environment>) -> Resul
     bob.sdk
         .claim_htlc_payment(ClaimHtlcPaymentRequest {
             preimage: preimage1,
+            transfer_id: None,
+            min_amount_sats: None,
         })
         .await?;
 
@@ -388,6 +393,8 @@ async fn test_setup_recovery_wallet(#[future] env: Result<Environment>) -> Resul
         .sdk
         .claim_htlc_payment(ClaimHtlcPaymentRequest {
             preimage: preimage2,
+            transfer_id: None,
+            min_amount_sats: None,
         })
         .await?;
 
@@ -399,11 +406,14 @@ async fn test_setup_recovery_wallet(#[future] env: Result<Environment>) -> Resul
         .sdk
         .receive_payment(ReceivePaymentRequest {
             payment_method: ReceivePaymentMethod::Bolt11Invoice {
-                description: "Recovery test lightning payment".to_string(),
+                description: Bolt11InvoiceDescription::Memo {
+                    memo: "Recovery test lightning payment".to_string(),
+                },
                 amount_sats: Some(1_000),
                 expiry_secs: None,
                 payment_hash: None,
                 receiver_identity_public_key: None,
+                preimage: None,
             },
         })
         .await?
@@ -440,11 +450,14 @@ async fn test_setup_recovery_wallet(#[future] env: Result<Environment>) -> Resul
         .sdk
         .receive_payment(ReceivePaymentRequest {
             payment_method: ReceivePaymentMethod::Bolt11Invoice {
-                description: "Recovery test lightning receive".to_string(),
+                description: Bolt11InvoiceDescription::Memo {
+                    memo: "Recovery test lightning receive".to_string(),
+                },
                 amount_sats: Some(800),
                 expiry_secs: None,
                 payment_hash: None,
                 receiver_identity_public_key: None,
+                preimage: None,
             },
         })
         .await?
@@ -909,7 +922,7 @@ async fn test_wallet_recovery_from_mnemonic() -> Result<()> {
             }
             Some(ExpectedPaymentDetails::OnChain { tx_id }) => match &payment.details {
                 Some(PaymentDetails::Deposit { tx_id: t, .. })
-                | Some(PaymentDetails::Withdraw { tx_id: t }) => {
+                | Some(PaymentDetails::Withdraw { tx_id: t, .. }) => {
                     assert_eq!(t, tx_id, "OnChain tx_id mismatch for {}", expected.id);
                 }
                 _ => {

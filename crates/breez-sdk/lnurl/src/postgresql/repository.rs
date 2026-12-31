@@ -4,8 +4,8 @@ use spark_postgres::deadpool_postgres::{GenericClient, Pool};
 use spark_postgres::tokio_postgres;
 
 use crate::repository::{
-    DomainConfig, Invoice, LnurlSenderComment, NameStatus, PendingZapReceipt, RegistrationLimit,
-    TransferRequest, WebhookPayloadData,
+    DomainAliasConfig, DomainConfig, Invoice, LnurlSenderComment, NameStatus, PendingZapReceipt,
+    RegistrationLimit, TransferRequest, WebhookPayloadData,
 };
 use crate::webhooks::repository::{
     NewWebhookDelivery, WebhookConfig, WebhookDelivery, WebhookRepositoryError,
@@ -26,6 +26,11 @@ impl LnurlRepository {
     pub fn new(pool: Pool) -> Self {
         LnurlRepository { pool }
     }
+}
+
+/// `text` without NUL characters, which Postgres refuses in a text column.
+fn without_nul(text: &str) -> String {
+    text.replace('\0', "")
 }
 
 /// Record `statement_hash` as acted on, returning whether this call recorded it.
@@ -598,6 +603,7 @@ impl crate::repository::LnurlRepository for LnurlRepository {
                  ,      z.zap_event
                  ,      GREATEST(COALESCE(z.updated_at, 0), COALESCE(sc.updated_at, 0), COALESCE(i.updated_at, 0)) AS updated_at
                  ,      i.preimage
+                 ,      i.username || '@' || i.actual_domain
                  FROM (
                      SELECT payment_hash FROM invoices WHERE user_pubkey = $1 AND updated_at > $4
                      UNION
@@ -625,6 +631,7 @@ impl crate::repository::LnurlRepository for LnurlRepository {
                     nostr_zap_receipt: row.try_get(3)?,
                     updated_at: row.try_get(4)?,
                     preimage: row.try_get(5)?,
+                    lightning_address: row.try_get(6)?,
                 })
             })
             .collect::<Result<Vec<_>, tokio_postgres::Error>>()?;
@@ -669,6 +676,38 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         Ok(())
     }
 
+    async fn list_domain_aliases(&self) -> Result<Vec<DomainAliasConfig>, LnurlRepositoryError> {
+        let client = self.pool.get().await?;
+        // Not EXISTS: for a domain without rows, postgres answers that with a
+        // scan of the whole table.
+        let stmt = client
+            .prepare_cached(
+                "SELECT a.domain, a.target_domain,
+                        (SELECT u.pubkey FROM users u
+                         WHERE u.domain = a.domain
+                         ORDER BY u.pubkey LIMIT 1) IS NOT NULL
+                        OR (SELECT n.name FROM released_names n
+                            WHERE n.domain = a.domain
+                            ORDER BY n.name LIMIT 1) IS NOT NULL
+                 FROM domain_aliases a",
+            )
+            .await?;
+        let rows = client.query(&stmt, &[]).await?;
+
+        let aliases = rows
+            .into_iter()
+            .map(|row| {
+                Ok(DomainAliasConfig {
+                    domain: row.try_get(0)?,
+                    target_domain: row.try_get(1)?,
+                    has_names: row.try_get(2)?,
+                })
+            })
+            .collect::<Result<Vec<DomainAliasConfig>, tokio_postgres::Error>>()?;
+
+        Ok(aliases)
+    }
+
     async fn set_domain_jwt(&self, domain: &str, jwt: &str) -> Result<(), LnurlRepositoryError> {
         let client = self.pool.get().await?;
         let stmt = client
@@ -682,8 +721,8 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         let client = self.pool.get().await?;
         let stmt = client
             .prepare_cached(
-                "INSERT INTO invoices (payment_hash, user_pubkey, invoice, preimage, invoice_expiry, created_at, updated_at, domain, amount_received_sat)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                "INSERT INTO invoices (payment_hash, user_pubkey, invoice, preimage, invoice_expiry, created_at, updated_at, domain, amount_received_sat, actual_domain, username)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT(payment_hash) DO UPDATE
                  SET user_pubkey = excluded.user_pubkey
                  ,   invoice = excluded.invoice
@@ -691,7 +730,9 @@ impl crate::repository::LnurlRepository for LnurlRepository {
                  ,   invoice_expiry = excluded.invoice_expiry
                  ,   updated_at = excluded.updated_at
                  ,   domain = excluded.domain
-                 ,   amount_received_sat = excluded.amount_received_sat",
+                 ,   amount_received_sat = excluded.amount_received_sat
+                 ,   actual_domain = excluded.actual_domain
+                 ,   username = excluded.username",
             )
             .await?;
         client
@@ -707,6 +748,8 @@ impl crate::repository::LnurlRepository for LnurlRepository {
                     &invoice.updated_at,
                     &invoice.domain,
                     &invoice.amount_received_sat,
+                    &invoice.actual_domain,
+                    &invoice.username,
                 ],
             )
             .await?;
@@ -720,7 +763,7 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         let client = self.pool.get().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT payment_hash, user_pubkey, invoice, preimage, invoice_expiry, created_at, updated_at, domain, amount_received_sat
+                "SELECT payment_hash, user_pubkey, invoice, preimage, invoice_expiry, created_at, updated_at, domain, amount_received_sat, actual_domain, username
                  FROM invoices
                  WHERE payment_hash = $1",
             )
@@ -738,6 +781,8 @@ impl crate::repository::LnurlRepository for LnurlRepository {
                     created_at: row.try_get(5)?,
                     updated_at: row.try_get(6)?,
                     domain: row.try_get(7)?,
+                    actual_domain: row.try_get(9)?,
+                    username: row.try_get(10)?,
                     amount_received_sat: row.try_get(8)?,
                 })
             })
@@ -768,6 +813,8 @@ impl crate::repository::LnurlRepository for LnurlRepository {
                  ,      i.updated_at     AS i_updated_at
                  ,      i.domain         AS i_domain
                  ,      i.amount_received_sat AS i_amount_received_sat
+                 ,      i.actual_domain  AS i_actual_domain
+                 ,      i.username       AS i_username
                  FROM (SELECT $1::text AS payment_hash) ph
                  LEFT JOIN zaps z ON z.payment_hash = ph.payment_hash
                  LEFT JOIN invoices i ON i.payment_hash = ph.payment_hash",
@@ -802,6 +849,8 @@ impl crate::repository::LnurlRepository for LnurlRepository {
                     created_at: row.try_get("i_created_at")?,
                     updated_at: row.try_get("i_updated_at")?,
                     domain: row.try_get("i_domain")?,
+                    actual_domain: row.try_get("i_actual_domain")?,
+                    username: row.try_get("i_username")?,
                     amount_received_sat: row.try_get("i_amount_received_sat")?,
                 })
             })
@@ -935,7 +984,7 @@ impl crate::repository::LnurlRepository for LnurlRepository {
         let stmt = client
             .prepare_cached(
                 "SELECT i.payment_hash, i.user_pubkey, i.invoice, i.preimage, i.amount_received_sat,
-                        u.name, u.domain,
+                        COALESCE(i.username, u.name), COALESCE(i.actual_domain, i.domain),
                         sc.sender_comment,
                         i.domain,
                         z.zap_request
@@ -953,8 +1002,8 @@ impl crate::repository::LnurlRepository for LnurlRepository {
             .into_iter()
             .map(|row| {
                 let name: Option<String> = row.try_get(5)?;
-                let user_domain: Option<String> = row.try_get(6)?;
-                let lightning_address = match (name, user_domain) {
+                let actual_domain: Option<String> = row.try_get(6)?;
+                let lightning_address = match (name, actual_domain) {
                     (Some(n), Some(d)) => Some(format!("{n}@{d}")),
                     _ => None,
                 };
@@ -1082,6 +1131,8 @@ impl crate::webhooks::WebhookRepository for LnurlRepository {
         body: Option<&str>,
         url: &str,
     ) -> Result<(), WebhookRepositoryError> {
+        // A partner's endpoint may have written the body, with NUL characters in it.
+        let body = body.map(without_nul);
         let client = self.pool.get().await?;
         let stmt = client
             .prepare_cached(
@@ -1164,215 +1215,4 @@ impl crate::webhooks::WebhookRepository for LnurlRepository {
 }
 
 #[cfg(test)]
-mod postgres_tests {
-    use spark_postgres::deadpool_postgres::Pool;
-
-    use crate::repository::shared_tests;
-    use crate::test_support::test_pool;
-
-    /// Seed `a.com` with an api key the way admins do: allowlist it, then set its
-    /// key in the attribution table.
-    async fn seed_domain_with_api_key(pool: &Pool) {
-        let client = pool.get().await.unwrap();
-        client
-            .execute("INSERT INTO allowed_domains (domain) VALUES ('a.com')", &[])
-            .await
-            .unwrap();
-        client
-            .execute(
-                "INSERT INTO domain_attribution (domain, api_key) VALUES ('a.com', 'key-a')",
-                &[],
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn list_domains_surfaces_api_keys() {
-        let (_pg, pool) = test_pool().await;
-        seed_domain_with_api_key(&pool).await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::list_domains_surfaces_api_keys(&db).await;
-    }
-
-    #[tokio::test]
-    async fn set_domain_jwt_round_trips() {
-        let (_pg, pool) = test_pool().await;
-        seed_domain_with_api_key(&pool).await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::set_domain_jwt_round_trips(&db).await;
-    }
-
-    #[tokio::test]
-    async fn registering_taken_name_with_other_pubkey_is_rejected() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::registering_taken_name_with_other_pubkey_is_rejected(&db).await;
-    }
-
-    #[tokio::test]
-    async fn deleting_a_name_the_pubkey_no_longer_holds_is_a_no_op() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::deleting_a_name_the_pubkey_no_longer_holds_is_a_no_op(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_statement_is_claimable_once() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_statement_is_claimable_once(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_transfer_runs_once() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_transfer_runs_once(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_failed_transfer_stays_retryable() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_failed_transfer_stays_retryable(&db).await;
-    }
-
-    #[tokio::test]
-    async fn pruning_removes_only_expired_claims() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::pruning_removes_only_expired_claims(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_transfer_pair_is_spendable_once_across_domains() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_transfer_pair_is_spendable_once_across_domains(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_released_name_is_held_for_the_pubkey_that_released_it() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_released_name_is_held_for_the_pubkey_that_released_it(&db).await;
-    }
-
-    #[tokio::test]
-    async fn registering_another_name_holds_the_one_left_behind() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::registering_another_name_holds_the_one_left_behind(&db).await;
-    }
-
-    #[tokio::test]
-    async fn registering_twice_at_once_holds_the_name_that_loses() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::registering_twice_at_once_holds_the_name_that_loses(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_transfer_holds_the_name_the_target_gave_up() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_transfer_holds_the_name_the_target_gave_up(&db).await;
-    }
-
-    #[tokio::test]
-    async fn the_registration_limit_bounds_name_changes() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::the_registration_limit_bounds_name_changes(&db).await;
-    }
-
-    #[tokio::test]
-    async fn re_registering_the_held_name_is_not_counted() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::re_registering_the_held_name_is_not_counted(&db).await;
-    }
-
-    #[tokio::test]
-    async fn registrations_outside_the_window_do_not_count() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::registrations_outside_the_window_do_not_count(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_refused_registration_does_not_consume_quota() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_refused_registration_does_not_consume_quota(&db).await;
-    }
-
-    #[tokio::test]
-    async fn reclaiming_a_reserved_name_consumes_quota() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::reclaiming_a_reserved_name_consumes_quota(&db).await;
-    }
-
-    #[tokio::test]
-    async fn a_transfer_ignores_the_registration_limit() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::a_transfer_ignores_the_registration_limit(&db).await;
-    }
-
-    #[tokio::test]
-    async fn pruning_removes_only_old_registrations() {
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool);
-        shared_tests::pruning_removes_only_old_registrations(&db).await;
-    }
-
-    /// A hold whose `reclaimable_from` has passed stops standing in anyone's
-    /// way. Nothing writes a non-NULL `reclaimable_from` yet, so the row is
-    /// seeded directly: the read side is what a cooldown policy would build on.
-    #[tokio::test]
-    async fn a_lapsed_hold_lets_anyone_register_the_name() {
-        use crate::repository::{LnurlRepository, NameStatus};
-
-        let (_pg, pool) = test_pool().await;
-        let db = super::LnurlRepository::new(pool.clone());
-        let domain = "lapsed.com";
-
-        pool.get()
-            .await
-            .unwrap()
-            .execute(
-                "INSERT INTO released_names (domain, name, pubkey, released_at, reclaimable_from)
-                 VALUES ($1, 'jane', 'jjjj', 0, 1)",
-                &[&domain],
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(
-            db.name_status(domain, "jane", None).await.unwrap(),
-            NameStatus::Free,
-            "a hold whose time has passed must read as free"
-        );
-        db.upsert_user(
-            &crate::user::User {
-                domain: domain.into(),
-                pubkey: "kkkk".into(),
-                name: "jane".into(),
-                description: "jane".into(),
-            },
-            None,
-        )
-        .await
-        .expect("a lapsed hold must not refuse the registration");
-        assert_eq!(
-            db.get_user_by_name(domain, "jane")
-                .await
-                .unwrap()
-                .map(|u| u.pubkey),
-            Some("kkkk".to_string())
-        );
-    }
-}
+mod postgres_tests;

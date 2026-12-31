@@ -2,9 +2,11 @@ use spark_wallet::LightningReceivePayment;
 use tracing::instrument;
 
 use crate::{
-    ClaimHtlcPaymentRequest, ClaimHtlcPaymentResponse, FetchConversionLimitsRequest,
-    FetchConversionLimitsResponse, GetPaymentRequest, GetPaymentResponse,
-    RefundPendingConversionsResponse, WaitForPaymentIdentifier,
+    Bolt11InvoiceDescription, ClaimHtlcPaymentRequest, ClaimHtlcPaymentResponse,
+    FetchConversionLimitsRequest, FetchConversionLimitsResponse, FetchHtlcPaymentsRequest,
+    FetchHtlcPaymentsResponse, FetchLightningSendStatusRequest, FetchLightningSendStatusResponse,
+    GetPaymentRequest, GetPaymentResponse, RefundPendingConversionsResponse,
+    WaitForPaymentIdentifier,
     error::SdkError,
     models::{
         BuildUnsignedBatchPackageRequest, BuildUnsignedPullPackageRequest,
@@ -22,6 +24,8 @@ use super::BreezSdk;
 
 pub(in crate::sdk) mod client_signing;
 pub(in crate::sdk) mod conversion;
+mod htlc;
+mod lightning_send_status;
 mod polling;
 pub(in crate::sdk) mod prepare;
 pub(in crate::sdk) mod receive;
@@ -39,11 +43,25 @@ impl BreezSdk {
         receive::receive_payment(self, request).await
     }
 
+    /// Claims an HTLC payment with its preimage.
+    ///
+    /// Set `min_amount_sats` to the least you expect to receive. An HTLC that pays
+    /// this wallet less is refused, and the preimage is not revealed.
     pub async fn claim_htlc_payment(
         &self,
         request: ClaimHtlcPaymentRequest,
     ) -> Result<ClaimHtlcPaymentResponse, SdkError> {
-        receive::claim_htlc_payment(self, request).await
+        htlc::claim_htlc_payment(self, request).await
+    }
+
+    /// Fetches the payments locked to a payment hash from the Spark operators, without reading
+    /// the local payment history. Covers Spark HTLC payments and Lightning payments this wallet
+    /// sent or received.
+    pub async fn fetch_htlc_payments(
+        &self,
+        request: FetchHtlcPaymentsRequest,
+    ) -> Result<FetchHtlcPaymentsResponse, SdkError> {
+        htlc::fetch_htlc_payments(self, request).await
     }
 
     pub async fn prepare_send_payment(
@@ -59,14 +77,11 @@ impl BreezSdk {
             target_overpay_bps,
         } = request.payment_request
         {
-            let amount = request.amount.ok_or(SdkError::InvalidInput(
-                "Amount is required for cross-chain sends".to_string(),
-            ))?;
             return prepare::cross_chain::prepare(
                 self,
                 address,
                 route,
-                amount,
+                request.amount,
                 request.token_identifier.clone(),
                 request.conversion_options.clone(),
                 request.fee_policy.unwrap_or_default(),
@@ -213,16 +228,11 @@ impl BreezSdk {
             .map_err(Into::into)
     }
 
-    /// Runs one full pass of the pending-conversion refunder and returns how
-    /// many conversions were refunded, skipped (held back by a safety window),
-    /// or failed.
+    /// Runs one pass over conversions that had not settled when their call
+    /// returned, recording each as delivered or refunded once the provider has
+    /// settled it, and returns how many were refunded, skipped or failed.
     ///
-    /// The pass has two parts: refunding locally-marked failed conversions, and
-    /// reconciling against Flashnet's clawback-eligible listing to catch
-    /// conversions with no local marker (e.g. a storage write that never
-    /// landed). The SDK's periodic background schedule runs only the local
-    /// part; the reconcile runs at SDK init and on each call to this method, so
-    /// this is the explicit entry point for driving a full pass on demand.
+    /// The SDK runs this in the background. In server mode the host calls it.
     pub async fn refund_pending_conversions(
         &self,
     ) -> Result<RefundPendingConversionsResponse, SdkError> {
@@ -250,14 +260,13 @@ impl BreezSdk {
         request: ListPaymentsRequest,
     ) -> Result<ListPaymentsResponse, SdkError> {
         use crate::utils::conversions::extract_conversion_info;
-        use crate::utils::payments::build_conversions;
+        use crate::utils::payments::{apply_conversion_details, may_have_amm_children};
 
         let mut payments = self.storage.list_payments(request.into()).await?;
 
-        // Query child payments for payments that have conversion_details set (AMM)
         let parent_ids: Vec<String> = payments
             .iter()
-            .filter(|p| p.conversion_details.is_some())
+            .filter(|p| may_have_amm_children(p))
             .map(|p| p.id.clone())
             .collect();
 
@@ -268,36 +277,21 @@ impl BreezSdk {
         };
 
         for payment in &mut payments {
-            let has_conversion_details = payment.conversion_details.is_some();
+            let has_amm_children = may_have_amm_children(payment);
             let has_crosschain_info = extract_conversion_info(payment.details.clone())
                 .is_some_and(|info| !matches!(info, crate::ConversionInfo::Amm { .. }));
 
-            if !has_conversion_details && !has_crosschain_info {
+            if !has_amm_children && !has_crosschain_info {
                 continue;
             }
 
-            let child_payments = if has_conversion_details {
+            let child_payments = if has_amm_children {
                 related_payments_map.get(&payment.id).map(Vec::as_slice)
             } else {
                 None
             };
 
-            let conversions = build_conversions(payment, child_payments);
-
-            if !conversions.is_empty() {
-                if let Some(ref mut cd) = payment.conversion_details {
-                    cd.conversions = conversions;
-                } else {
-                    let status = extract_conversion_info(payment.details.clone())
-                        .map_or(crate::ConversionStatus::Completed, |info| {
-                            info.status().clone()
-                        });
-                    payment.conversion_details = Some(crate::models::ConversionDetails {
-                        status,
-                        conversions,
-                    });
-                }
-            }
+            apply_conversion_details(payment, child_payments);
         }
 
         Ok(ListPaymentsResponse { payments })
@@ -312,36 +306,28 @@ impl BreezSdk {
 
         Ok(GetPaymentResponse { payment })
     }
+
+    /// Fetches the status of this wallet's Lightning payment of a Bolt11 invoice from the Spark
+    /// operators, without reading the local payment history. A payment made by a direct Spark
+    /// transfer to the invoice's Spark address is not covered.
+    pub async fn fetch_lightning_send_status(
+        &self,
+        request: FetchLightningSendStatusRequest,
+    ) -> Result<FetchLightningSendStatusResponse, SdkError> {
+        lightning_send_status::fetch_lightning_send_status(self, request).await
+    }
 }
 
 // Private payment methods
 impl BreezSdk {
-    pub(crate) async fn receive_bolt11_invoice(
-        &self,
-        description: String,
-        amount_sats: Option<u64>,
-        expiry_secs: Option<u32>,
-        payment_hash: Option<String>,
-        receiver_identity_public_key: Option<String>,
-    ) -> Result<ReceivePaymentResponse, SdkError> {
-        receive::receive_bolt11_invoice(
-            self,
-            description,
-            amount_sats,
-            expiry_secs,
-            payment_hash,
-            receiver_identity_public_key,
-        )
-        .await
-    }
-
     pub(crate) async fn receive_bolt11_invoice_inner(
         &self,
-        description: String,
+        description: Bolt11InvoiceDescription,
         amount_sats: Option<u64>,
         expiry_secs: Option<u32>,
         payment_hash: Option<String>,
         receiver_identity_public_key: Option<String>,
+        preimage: Option<String>,
     ) -> Result<LightningReceivePayment, SdkError> {
         receive::receive_bolt11_invoice_inner(
             self,
@@ -350,6 +336,7 @@ impl BreezSdk {
             expiry_secs,
             payment_hash,
             receiver_identity_public_key,
+            preimage,
         )
         .await
     }

@@ -22,7 +22,7 @@ The shared-pool, shared-chain-service, and shared-connection-manager components 
 
 When using the SDK Builder, you either have to provide a Storage implementation or use the default storage from the SDK.
 
-**Note:** Flutter currently only supports using the default storage.
+The default storage is file-based and meant for a single wallet. A service that holds a wallet per user must use the [PostgreSQL](#with-postgres-backend) or [MySQL](#with-mysql-backend) backend instead. See [Multi-user configuration](server_mode.md#storage).
 
 <h2 id="with-postgres-backend">
     <a class="header" href="#with-postgres-backend">With PostgreSQL Backend</a>
@@ -32,7 +32,7 @@ The SDK includes a PostgreSQL backend as an alternative to file-based storage. B
 
 If your service owns the database schema and applies SDK-compatible migrations externally, set {{#name run_migration}} to `false` on the storage config. The SDK will trust the existing schema and skip all migration runs, including writes to schema migration tables.
 
-**Note:** Not available on iOS or Android, where calling it returns an error, or for React Native or Flutter. For JavaScript/TypeScript, only supported in Node.js (not in the browser).
+**Note:** Not available on iOS or Android, where calling it returns an error, or for React Native. For JavaScript/TypeScript, only supported in Node.js (not in the browser).
 
 {{#tabs sdk_building:init-sdk-postgres}}
 
@@ -53,7 +53,7 @@ The SDK includes a MySQL backend (MySQL 8.0+) as an alternative to file-based st
 
 If your service owns the database schema and applies SDK-compatible migrations externally, set {{#name run_migration}} to `false` on the storage config. The SDK will trust the existing schema and skip all migration runs, including writes to schema migration tables.
 
-**Note:** Not available on iOS or Android, where calling it returns an error, or for React Native or Flutter. For JavaScript/TypeScript, only supported in Node.js (not in the browser).
+**Note:** Not available on iOS or Android, where calling it returns an error, or for React Native. For JavaScript/TypeScript, only supported in Node.js (not in the browser).
 
 {{#tabs sdk_building:init-sdk-mysql}}
 
@@ -96,7 +96,7 @@ The LNURL Client is used to make REST requests specifically when interacting wit
 
 ## With Account Number
 
-The SDK derives all wallet keys from the seed at the derivation path `m/8797555'/<account number>'`. By default the account number is 0 on Regtest and 1 on all other networks. Set a different account number to derive an independent wallet from the same seed:
+The SDK derives all wallet keys from the seed at the derivation path `m/8797555'/<account number>'`. By default the account number is 0 on Regtest and Signet, and 1 on Mainnet. Set a different account number to derive an independent wallet from the same seed:
 
 {{#tabs sdk_building:with-account-number}}
 
@@ -104,17 +104,15 @@ The SDK derives all wallet keys from the seed at the derivation path `m/8797555'
 
 By implementing the Payment Observer interface you can be notified before a payment is sent. It includes information about the provisional payment including the payment ID, amount to be sent (in satoshis or token base units) and payment details based on the payment method.
 
-**Note:** Flutter currently does not support this.
-
 {{#tabs sdk_building:with-payment-observer}}
 
 ## With Session Store
 
 The SDK caches the auth tokens it obtains from the Spark operators and the SSP in a session store, keyed by each service's identity. By default the store is provided by the storage backend (a `brz_`-prefixed table on the PostgreSQL/MySQL backends, an in-memory store otherwise), and tokens are stored as-is.
 
-Use {{#name with_session_store}} to provide your own {{#name SessionStore}}. This can be a completely different persistence layer, or a decorator that wraps the backend's own store to transform tokens on read and write while keeping its persistence: fetch the backend's store with {{#name default_session_store}}, then intercept {{#name get_session}} and {{#name set_session}}.
+Use {{#name with_session_store}} to provide your own {{#name SessionStore}}. This can be a completely different persistence layer, or a decorator that wraps the backend's own store to transform tokens on read and write while keeping its persistence: fetch the backend's store with {{#name default_session_store}}, then intercept {{#name get_session}} and {{#name set_session}}. A store with its own persistence must persist both {{#name refresh_token}} and {{#name refresh_token_expiration}}, or the SDK signs a new challenge every time a session expires.
 
-At-rest encryption is one such transform (the SDK does not encrypt tokens itself), shown below: encrypt the token in {{#name set_session}} and decrypt it in {{#name get_session}}.
+At-rest encryption is one such transform (the SDK does not encrypt tokens itself), shown below: encrypt the tokens in {{#name set_session}} and decrypt them in {{#name get_session}}. A session for a Spark operator can carry a {{#name refresh_token}} next to its {{#name token}}. The SDK uses it to renew the session without a new signature, and it stays valid for much longer, so encrypt both.
 
 {{#tabs sdk_building:with-session-store}}
 
@@ -123,11 +121,9 @@ At-rest encryption is one such transform (the SDK does not encrypt tokens itself
 
 When wrapping the backend's store, pass the same storage backend to both {{#name with_storage_backend}} and {{#name default_session_store}} so the session store shares the SDK's persistence. On the WASM binding {{#name default_session_store}} takes the storage config and the wallet identity public key (hex) instead of a backend.
 
-**Note:** Not supported in Flutter.
-
 </div>
 
-<h2 id="with-context">
+<h2 id="with-shared-context">
     <a class="header" href="#with-shared-context">With Shared SDK Context</a>
 </h2>
 

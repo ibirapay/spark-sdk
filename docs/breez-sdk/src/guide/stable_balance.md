@@ -15,10 +15,10 @@ Your balance remains stable in value, denominated in USD.
 
 To enable stable balance, configure the [stable balance config](./config.md#stable-balance-configuration) when initializing the SDK:
 
-- **Tokens**: The stablecoin to use. Specify its bech32m token identifier for the network (`btkn1…` on mainnet) and a display label. Any other form is rejected when the SDK starts.
+- **Tokens**: The stablecoin to use. Specify its bech32m token identifier for the network (`btkn1…` on mainnet) and a display label. Any other form is rejected when the SDK starts. The label is only for display: the token identifier selects the token. On mainnet the token must be one the SDK can [convert](./token_conversion.md), which is USDB. Activating any other at runtime fails with {{#enum SdkError::InvalidInput}}. A token already active when the SDK starts, from the default label or an earlier choice, is not checked, and its conversions fail.
 - **Default Active Label**: Optional label to activate by default. If unset, Stable Balance starts deactivated and can be activated at runtime via [user settings](./user_settings.md). A choice made through user settings, including turning Stable Balance off, is remembered and takes precedence over this default.
 - **Threshold Sats**: Optional minimum sats balance to trigger automatic conversion. We recommend omitting this to use the conversion limit minimum.
-- **Maximum Slippage**: Optional maximum slippage in basis points. We recommend omitting this to use the default of 10 bps (0.1%).
+- **Maximum Slippage**: Optional maximum slippage in basis points. We recommend omitting this to use the default of 10 bps (0.1%). On mainnet it must be at least 10 bps, and a lower value is rejected when the SDK starts.
 
 {{#tabs config:stable-balance-config}}
 
@@ -65,9 +65,11 @@ When you [prepare to send a payment](./send_payment.md#preparing-payments) witho
 1. If you have enough bitcoin balance, no conversion is needed
 2. If your bitcoin balance is insufficient, the SDK configures conversion options using your Stable Balance settings (token identifier and slippage)
 
+If the price moves past the maximum slippage before you send, the send can fail before anything is spent. Prepare the payment again to get the new amounts.
+
 For [bitcoin address](./send_payment.md#bitcoin) destinations the prepare response marks its fee quote {{#name is_estimate}} when your bitcoin balance is zero. Any balance at all still gets a real quote. An estimate is always replaced with a real one before the payment goes out.
 
-The same flow extends to [USDC/USDT](./send_payment.md#usdc-usdt): when paying a recipient on USDC or USDT, the SDK can spend the user's USDB balance directly (Orchestra routes that accept USDB as source) or auto-convert it through bitcoin if the chosen route only accepts sats.
+The same flow extends to [USDC/USDT](./send_payment.md#usdc-usdt): when paying a recipient on USDC or USDT, the SDK spends the user's USDB balance directly when the route accepts USDB as its source, even when the amount is given in sats, priced at the current BTC/USD rate. It converts USDB to bitcoin first only when the route accepts sats alone.
 
 <div class="warning">
 <h4>Developer note</h4>
@@ -78,7 +80,7 @@ You can still explicitly specify `conversion options` in your request if you nee
 
 ## Sending entire balance
 
-When Stable Balance is active, you can send your entire balance, both the token balance and any remaining bitcoin, in a single payment. 
+When Stable Balance is active, you can send your entire balance, both the token balance and any remaining bitcoin, in a single payment.
 
 To send all, provide the full token balance as the amount along with {{#enum FeePolicy::FeesIncluded}} and {{#enum ConversionType::ToBitcoin}} conversion options. The SDK converts all specified tokens to bitcoin, combines the result with any existing bitcoin balance, and deducts payment fees from the total.
 
@@ -91,7 +93,7 @@ The same approach works with {{#name prepare_lnurl_pay}} for [LNURL payments](./
 <div class="warning">
 <h4>Developer note</h4>
 
-The actual sats received from conversion may differ slightly from the estimate due to price movement. The SDK handles this by querying the actual balance after conversion completes and sending the full available amount.
+The actual sats received from conversion may differ slightly from the estimate due to price movement. The SDK sends what the conversion delivered plus the bitcoin balance counted at prepare. LNURL payments and USDC/USDT sends use at most the prepared amount, and the rest stays in your balance. If the bitcoin counted at prepare was spent or converted since, the send fails with {{#enum SdkError::InsufficientFunds}} before any tokens are converted: prepare the payment again.
 
 </div>
 
@@ -121,16 +123,34 @@ The {{#name status}} field tracks the lifecycle of the conversion:
 
 ### Conversion steps
 
-The {{#name from}} and {{#name to}} fields are conversion step objects describing each side of the conversion:
+The {{#name conversions}} field lists the steps of the conversion in the order they ran. On a send, a conversion on Spark comes before a cross-chain step. On a receive, the cross-chain step comes first. A payment lists only the steps it took, and the list can be empty while a conversion is still pending, so use the overall {{#name status}} for its state.
+
+Each step has these fields:
 
 | Field | Description |
 |-------|-------------|
-| {{#name payment_id}} | The ID of the internal conversion payment |
-| {{#name amount}} | The amount in the step's denomination (sats or token units) |
-| {{#name fee}} | Fee charged for this step |
-| {{#name method}} | Payment method ({{#enum PaymentMethod::Spark}} for bitcoin, {{#enum PaymentMethod::Token}} for stablecoins) |
-| {{#name token_metadata}} | Token metadata (name, symbol, etc.) — present when method is {{#enum PaymentMethod::Token}} |
-| {{#name amount_adjustment}} | Present if the amount was modified before conversion (see [amount adjustments](#amount-adjustments)) |
+| {{#name provider}} | What performed the step: {{#enum ConversionProvider::Amm}} converts between bitcoin and a token on Spark, while {{#enum ConversionProvider::Orchestra}} and {{#enum ConversionProvider::Boltz}} convert across chains |
+| {{#name status}} | The status of this step, with the same values as the overall status |
+| {{#name from}} | The side the funds were converted from |
+| {{#name to}} | The side the funds were converted to |
+| {{#name amount_adjustment}} | Present if the amount was modified before conversion (see [amount adjustments](#amount-adjustments)). Only {{#enum ConversionProvider::Amm}} steps set it |
+
+The {{#name from}} and {{#name to}} sides each have:
+
+| Field | Description |
+|-------|-------------|
+| {{#name chain}} | Where the funds are: {{#enum ConversionChain::Spark}}, {{#enum ConversionChain::Lightning}}, or {{#enum ConversionChain::External}} for another chain, with its {{#name name}} (for example `base`) and, when the provider supplies one, its {{#name chain_id}} |
+| {{#name asset}} | The asset on this side, described below |
+| {{#name amount}} | The amount in base units: sats, or the token's smallest unit |
+| {{#name fee}} | The fee charged on this side, in the same units as {{#name amount}} |
+
+Each side's {{#name asset}} has:
+
+| Field | Description |
+|-------|-------------|
+| {{#name ticker}} | The ticker, such as `BTC`, `USDB` or `USDC`. A ticker can name different assets on different chains, so compare {{#name identifier}} to tell them apart |
+| {{#name identifier}} | The Spark token identifier, or the contract or mint address of an asset on another chain. Unset for bitcoin |
+| {{#name decimals}} | The decimal places to apply to {{#name amount}} for display: `0` for bitcoin, whose amount is already in sats, and for example `6` for USDC |
 
 ### Amount adjustments
 
@@ -138,7 +158,7 @@ The {{#name amount_adjustment}} field is present when the conversion amount was 
 
 | Reason | Description |
 |--------|-------------|
-| {{#enum AmountAdjustmentReason::FlooredToMinLimit}} | Amount was increased to meet the minimum conversion limit |
+| {{#enum AmountAdjustmentReason::FlooredToMinLimit}} | Amount was increased to meet the minimum conversion limit. With a balance under that limit, preparing the payment fails instead |
 | {{#enum AmountAdjustmentReason::IncreasedToAvoidDust}} | Amount was increased to convert the entire remaining balance, avoiding a leftover too small to convert back |
 
 ## Related pages

@@ -1,50 +1,413 @@
 name: Claude Code Review
 
 on:
-  workflow_dispatch:    
+  # Manual for now: a review starts only from a "@claude review" comment, a manual run or
+  # a workflow that calls this one. Uncomment to review every non-draft PR when it is
+  # opened or marked ready.
+  # pull_request:
+  #   types: [opened, ready_for_review, reopened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'PR number to review'
+        required: true
+      post:
+        description: 'Post the review on the PR (otherwise it goes to the job summary only)'
+        type: boolean
+        default: false
+      mode:
+        description: 'quick (default) or full'
+        type: choice
+        options: [quick, full]
+        default: quick
+  workflow_call:
+    inputs:
+      pr:
+        type: string
+        required: true
+      mode:
+        type: string
+        default: quick
+      follow_up:
+        type: boolean
+        default: false
+      # Each call in one run needs its own artifact names.
+      tag:
+        type: string
+        default: ''
+      # Callers leave it at true: no other trigger has it, so inputs.loop marks a called run.
+      loop:
+        type: boolean
+        default: true
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+    outputs:
+      outcome:
+        value: ${{ jobs.publish.outputs.outcome }}
+      cost:
+        value: ${{ jobs.claude-review.outputs.cost }}
 
 jobs:
-  claude-review:
-    # Optional: Filter by PR author
-    # if: |
-    #   github.event.pull_request.user.login == 'external-contributor' ||
-    #   github.event.pull_request.user.login == 'new-developer' ||
-    #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
-
+  acknowledge:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '@claude review') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     runs-on: ubuntu-latest
     permissions:
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/comments/${{ github.event.comment.id }}/reactions" \
+            -f content=eyes > /dev/null || true
+
+  claude-review:
+    # Claude runs here with a token that can only read: it reads text that anyone can
+    # write. The publish job posts what it wrote.
+    # Non-draft PRs from branches in this repo, a "@claude review" comment on any PR,
+    # forks included, from someone with write access ("@claude review full" runs every
+    # pass), a manual run, or a call from another workflow. Automatic runs skip forks:
+    # GitHub gives them no secrets.
+    if: >-
+      inputs.loop ||
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '@claude review') &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+    runs-on: ubuntu-latest
+    # 75 for the review, and up to 30 more waiting for the Mutants run.
+    timeout-minutes: 105
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      # A called review waits for a typed one instead of cancelling it.
+      cancel-in-progress: ${{ !inputs.loop }}
+    permissions:
+      # actions reads the Mutants run on the head and its logs.
+      actions: read
       contents: read
       pull-requests: read
       issues: read
-      id-token: write
+    env:
+      PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      same: ${{ steps.since.outputs.same }}
+      packed: ${{ steps.pack.outputs.packed }}
+      base: ${{ steps.base.outputs.sha }}
+      head: ${{ steps.base.outputs.head }}
+      main: ${{ steps.base.outputs.main }}
+      version: ${{ steps.base.outputs.version }}
+      cost: ${{ steps.usage.outputs.cost }}
 
     steps:
-      - name: Checkout repository
+      - name: Resolve the PR
+        id: pr
+        run: |
+          gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json baseRefName,isDraft,isCrossRepository \
+            --jq '"base_ref=\(.baseRefName)\ndraft=\(.isDraft)\nfork=\(.isCrossRepository)"' >> "$GITHUB_OUTPUT"
+
+      - name: Pick the mode
+        id: scope
+        env:
+          BODY: ${{ github.event.comment.body }}
+          INPUT_MODE: ${{ inputs.mode }}
+          FOLLOW_UP: ${{ inputs.follow_up }}
+        run: |
+          asked=quick
+          case "$BODY" in "@claude review full"*) asked=full ;; esac
+          [ "$INPUT_MODE" = full ] && asked=full
+          mode=$asked
+          if [ "$FOLLOW_UP" != true ]; then
+            gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' \
+              | grep -qx deep-review && mode=full
+          fi
+          echo "asked=$asked" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the PR head
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          ref: refs/pull/${{ env.PR }}/head
+          fetch-depth: 0
+          # Fork code is read by a session holding secrets: leave no git token on disk.
+          persist-credentials: false
 
-      - name: Run Claude Code Review
-        id: claude-review
-        uses: anthropics/claude-code-action@v1
+      - name: Find the last review
+        # A quick re-review on a comment or a call covers only the commits since the last
+        # review. A called review the label made full runs it too, only to skip a head
+        # already reviewed.
+        id: since
+        if: >-
+          (github.event_name == 'issue_comment' && steps.scope.outputs.mode == 'quick') ||
+          (inputs.loop && steps.scope.outputs.asked == 'quick')
+        env:
+          MODE: ${{ steps.scope.outputs.mode }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body' \
+            | grep -o 'breez-review head=[0-9a-f]\{40\}' | tail -1 | cut -d= -f2)
+          if [ -z "$last" ] || ! git merge-base --is-ancestor "$last" HEAD; then exit 0; fi
+          if [ "$last" = "$(git rev-parse HEAD)" ]; then
+            echo "same=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$MODE" = quick ]; then
+            echo "sha=$last" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Load the review rules from main
+        if: steps.since.outputs.same != 'true'
+        id: base
+        run: |
+          git fetch --no-tags origin "${{ steps.pr.outputs.base_ref }}"
+          BASE=$(git merge-base FETCH_HEAD HEAD)
+          # From main, like this workflow: a PR must not rewrite the rules it is reviewed by,
+          # and the base branch of a stacked PR can have older ones.
+          git fetch --no-tags origin main
+          MAIN=$(git rev-parse FETCH_HEAD)
+          # All of .claude: its settings and hooks run code in the session. docs/dev holds the
+          # rules CLAUDE.md points to, and the check keeps the step working on a main without it.
+          rm -rf .claude .mcp.json docs/dev
+          git checkout "$MAIN" -- .claude REVIEW.md CLAUDE.md
+          if git cat-file -e "$MAIN:docs/dev" 2>/dev/null; then
+            git checkout "$MAIN" -- docs/dev
+          fi
+          mkdir -p "$RUNNER_TEMP/rules"
+          for f in review_threads.py mutants_report.py; do git show "$MAIN:.github/scripts/$f" > "$RUNNER_TEMP/rules/$f"; done
+          # A PR could commit these, and they would be taken for the review.
+          rm -rf review.md findings.json existing-comments.json mutants.json
+          echo "version=$(git rev-parse --short=9 "$MAIN:.claude/skills/breez-review")" >> "$GITHUB_OUTPUT"
+          echo "sha=$BASE" >> "$GITHUB_OUTPUT"
+          echo "main=$MAIN" >> "$GITHUB_OUTPUT"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: List the comments already on the PR
+        # Without the list the review repeats some comments, which beats no review.
+        if: steps.since.outputs.same != 'true'
+        continue-on-error: true
+        run: |
+          # -I everywhere: otherwise Python can import a file of the PR, from the folder it runs in.
+          python3 -I "$RUNNER_TEMP/rules/review_threads.py" existing --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR" --out existing-comments.json
+
+      - name: Get the missed mutants
+        # The review raises the missed mutants that matter in the Mutants run on the head. A PR
+        # that changes none of the files it mutates has no run, and the review goes on without
+        # one when this fails. A follow-up review takes the run as it is, without waiting.
+        if: steps.since.outputs.same != 'true'
+        continue-on-error: true
+        timeout-minutes: 35
+        env:
+          HEAD: ${{ steps.base.outputs.head }}
+          WAIT: ${{ inputs.follow_up && '0' || '30' }}
+        run: |
+          python3 -I "$RUNNER_TEMP/rules/mutants_report.py" --for-review mutants.json \
+            --repo "$GITHUB_REPOSITORY" --head "$HEAD" --wait "$WAIT"
+
+      - name: Fetch dependency sources
+        # A fork's Cargo.lock could point at git sources someone controls.
+        if: steps.since.outputs.same != 'true' && steps.pr.outputs.fork != 'true'
+        # The deep-thread pass reads dependency code under ~/.cargo/registry.
+        run: cargo fetch --locked || true
+
+      - name: Run the review
+        id: review
+        if: steps.since.outputs.same != 'true'
+        # A commit on the action's main branch: its last release, v1.0.298, installs a
+        # Claude Code that does not know Opus 5.6 and caps its responses at 32K tokens
+        # instead of 128K. Go back to @v1 once a release installs 2.1.354 or later.
+        uses: anthropics/claude-code-action@d5bb3f4e60fb9de377ffdd760488cd5aaa44232a
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Without this the action gets a token of the Claude app that can write to the
+          # repo, whatever this job's permissions are, and gives it to the session.
+          github_token: ${{ github.token }}
+          # Team members can ask for reviews of fork PRs.
+          allow_fork_prs: "true"
           prompt: |
-            REPO: ${{ github.repository }}
-            PR NUMBER: ${{ github.event.pull_request.number }}
+            Run the `breez-review` skill in CI mode: read .claude/skills/breez-review/SKILL.md
+            and follow it with pr=${{ env.PR }} base=${{ steps.base.outputs.sha }}
+            mode=${{ steps.scope.outputs.mode }} since=${{ steps.since.outputs.sha }}
+            (an empty since means review the whole change).
+            Write review.md and findings.json at the repository root as the skill's CI
+            output says. Do not post them; the workflow does that.
+            This is a non-interactive run: it ends when you end your turn. Run every
+            subagent in the foreground (never run_in_background) and wait for all the
+            passes to return. Do not end your turn until review.md is written.
+          claude_args: >-
+            --model claude-opus-5-6
+            --allowedTools "Agent,Skill,Read,Grep,Glob,Edit(./review.md),Edit(./findings.json),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git merge-base:*),Bash(git rev-parse:*),Bash(gh pr view:*),Bash(gh pr diff:*)"
+            --disallowedTools "Bash(git push:*)"
+        env:
+          CLAUDE_CODE_EFFORT_LEVEL: max
 
-            Please review this pull request and provide feedback on:
-            - Code quality and best practices
-            - Potential bugs or issues
-            - Performance considerations
-            - Security concerns
-            - Test coverage
+      - name: Look for tokens in the transcript
+        id: log
+        if: always() && steps.review.outcome != 'skipped' && hashFiles('review.md') == ''
+        env:
+          OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          LOG="$RUNNER_TEMP/claude-execution-output.json"
+          if [ -s "$LOG" ] && ! grep -qF -e "$OAUTH" -e "$GH_TOKEN" "$LOG" \
+             && ! grep -qE 'sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}' "$LOG"; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+          elif [ -s "$LOG" ]; then
+            echo "The transcript contained a token, so it was not kept." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-            Use the repository's CLAUDE.md for guidance on style and conventions. Be constructive and helpful in your feedback.
+      - name: Keep the transcript when no report came out
+        if: always() && steps.log.outputs.clean == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-review-transcript${{ inputs.tag }}
+          path: ${{ runner.temp }}/claude-execution-output.json
+          retention-days: 7
+          if-no-files-found: ignore
 
-            Use `gh pr comment` with your Bash tool to leave your review as a comment on the PR.
+      - name: Pack the report
+        id: pack
+        if: always() && steps.since.outputs.same != 'true'
+        env:
+          OAUTH: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          # The session can have left files here.
+          rm -rf "$RUNNER_TEMP/report"
+          mkdir -p "$RUNNER_TEMP/report"
+          if [ ! -s review.md ]; then
+            echo "The review produced no report." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          touch findings.json
+          # A PR could talk the review into quoting a secret, and anyone can download an
+          # artifact of a public repo.
+          if grep -qF -e "$OAUTH" -e "$GH_TOKEN" review.md findings.json \
+             || grep -qE 'sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}' review.md findings.json; then
+            echo "The review contained a token, so it was not kept." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          cp review.md findings.json "$RUNNER_TEMP/report/"
+          echo "packed=true" >> "$GITHUB_OUTPUT"
 
-          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-          # or https://code.claude.com/docs/en/cli-reference for available options
-          claude_args: '--allowed-tools "Bash(gh issue view:*),Bash(gh search:*),Bash(gh issue list:*),Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*)"'
+      - name: Keep the numbers of the run
+        # Only those: the log itself holds everything that was read.
+        id: usage
+        if: always() && steps.since.outputs.same != 'true'
+        env:
+          LOG: ${{ steps.review.outputs.execution_file || format('{0}/claude-execution-output.json', runner.temp) }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/report"
+          python3 -I "$RUNNER_TEMP/rules/review_threads.py" usage --log "$LOG" --out "$RUNNER_TEMP/report/usage.json" >> "$GITHUB_OUTPUT" || true
+          if grep -sqE 'sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}' "$RUNNER_TEMP/report/usage.json"; then
+            rm "$RUNNER_TEMP/report/usage.json"
+          fi
 
+      - name: Keep the report
+        if: always() && steps.pack.outputs.packed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-review${{ inputs.tag }}
+          path: |
+            ${{ runner.temp }}/report/review.md
+            ${{ runner.temp }}/report/findings.json
+            ${{ runner.temp }}/report/usage.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  publish:
+    # Posts the report, with no model involved. What the review job wrote is data here: this
+    # job runs nothing from it and nothing from the PR.
+    needs: claude-review
+    if: always() && needs.claude-review.result != 'skipped' && needs.claude-review.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ needs.claude-review.outputs.base }}
+      HEAD: ${{ needs.claude-review.outputs.head }}
+      MAIN: ${{ needs.claude-review.outputs.main }}
+      VERSION: ${{ needs.claude-review.outputs.version }}
+    outputs:
+      outcome: ${{ steps.outcome.outputs.outcome }}
+    steps:
+      - name: Report that there is nothing new
+        if: needs.claude-review.outputs.same == 'true' && !inputs.loop
+        run: gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "No new commits since the last breez-review."
+
+      - name: Checkout the PR head
+        if: needs.claude-review.outputs.packed == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.claude-review.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Get the report
+        if: needs.claude-review.outputs.packed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: claude-review${{ inputs.tag }}
+          path: ${{ runner.temp }}/report
+
+      - name: Publish the review
+        id: publish
+        if: needs.claude-review.outputs.packed == 'true'
+        env:
+          POST: ${{ github.event_name != 'workflow_dispatch' || inputs.post || inputs.loop }}
+        run: |
+          case "$BASE$HEAD$MAIN$VERSION" in *[!0-9a-f]*) echo "not commits: $BASE $HEAD $MAIN $VERSION"; exit 1 ;; esac
+          git fetch --no-tags origin main
+          mkdir -p "$RUNNER_TEMP/rules"
+          for f in post_review.py review_threads.py; do git show "$MAIN:.github/scripts/$f" > "$RUNNER_TEMP/rules/$f"; done
+          python3 -I "$RUNNER_TEMP/rules/review_threads.py" existing --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR" --out "$RUNNER_TEMP/rules/existing.json" || true
+          # A PR could commit these as links to other files.
+          rm -rf review.md findings.json
+          cp "$RUNNER_TEMP/report/review.md" "$RUNNER_TEMP/report/findings.json" .
+          if grep -qE 'sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}' review.md findings.json; then
+            echo "The review contained a token, so it was not posted." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
+          ARGS="--base $BASE --pr $PR --repo $GITHUB_REPOSITORY --head $HEAD --existing $RUNNER_TEMP/rules/existing.json"
+          ARGS="$ARGS --version=$VERSION --usage $RUNNER_TEMP/report/usage.json"
+          if [ "$POST" = "true" ]; then
+            python3 -I "$RUNNER_TEMP/rules/post_review.py" $ARGS
+          else
+            python3 -I "$RUNNER_TEMP/rules/post_review.py" $ARGS --dry-run > review-payload.json
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"; cat review-payload.json >> "$GITHUB_STEP_SUMMARY"; echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Tell the commenter it failed
+        if: >-
+          always() && !inputs.loop && github.event_name == 'issue_comment' &&
+          (failure() || (needs.claude-review.result == 'failure' && needs.claude-review.outputs.packed != 'true'))
+        run: |
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+            --body "breez-review failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Report the outcome
+        id: outcome
+        if: always()
+        env:
+          SAME: ${{ needs.claude-review.outputs.same }}
+          PUBLISHED: ${{ steps.publish.outcome }}
+        run: |
+          if [ "$SAME" = "true" ]; then outcome=same
+          elif [ "$PUBLISHED" = "success" ]; then outcome=reviewed
+          else outcome=failed
+          fi
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"

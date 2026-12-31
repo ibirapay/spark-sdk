@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use platform_utils::tokio;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,12 @@ impl LeafOptimizationOptions {
 #[derive(Clone, Debug, Default)]
 struct RunState {
     is_running: bool,
+}
+
+/// Locks the run state. A panic aborts a release build, so the lock is never
+/// poisoned there.
+fn lock_state(state: &Mutex<RunState>) -> MutexGuard<'_, RunState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Events emitted during the lifecycle of a background ("auto")
@@ -166,7 +172,7 @@ impl RunningGuard {
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_state(&self.state);
         state.is_running = false;
         drop(state);
 
@@ -213,7 +219,7 @@ impl LeafOptimizer {
     /// Checks if optimization is currently running and may have leaves in use.
     /// Used to determine if optimization should be cancelled when payments fail.
     pub fn is_running(&self) -> bool {
-        self.state.lock().unwrap().is_running
+        lock_state(&self.state).is_running
     }
 
     fn should_optimize(&self, leaves: &[TreeNode]) -> bool {
@@ -238,9 +244,9 @@ impl LeafOptimizer {
     /// delivered to the configured handler.
     ///
     /// Returns early (without spawning) if optimization is already running.
-    pub async fn start(self: &Arc<Self>) {
+    pub fn start(self: &Arc<Self>) {
         let running_guard = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_state(&self.state);
             if state.is_running {
                 trace!("Optimization already running, skipping");
                 return;
@@ -291,7 +297,7 @@ impl LeafOptimizer {
         // under the same lock so a concurrent `cancel()` can't be
         // clobbered (see `start` for the same pattern).
         let running_guard = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = lock_state(&self.state);
             if state.is_running {
                 return Err(OptimizationError::AlreadyRunning);
             }
@@ -319,6 +325,7 @@ impl LeafOptimizer {
     /// `fully_converges = false` from the give-too-big / receive-too-big
     /// split branches), we return `InProgress` and let the caller's next
     /// call discover the terminal state.
+    #[expect(clippy::too_many_lines)]
     async fn run_inner(
         &self,
         max_rounds: Option<u32>,
@@ -365,12 +372,12 @@ impl LeafOptimizer {
                 break;
             }
 
-            let rounds_in_iter = swaps.len() as u32;
+            let rounds_in_iter = u32::try_from(swaps.len()).unwrap_or(u32::MAX);
             // A single-swap, fully-converging plan means executing this
             // swap leaves the wallet optimal — capped runs use this to
             // return `Completed` in the same call.
             let plan_is_terminal = rounds_in_iter == 1 && plan_fully_converges;
-            let last_total_estimate = rounds_this_call + rounds_in_iter;
+            let last_total_estimate = rounds_this_call.saturating_add(rounds_in_iter);
 
             info!(
                 "Optimization iteration {iteration}: {} rounds, {} input leaves, {} output leaves",
@@ -398,13 +405,13 @@ impl LeafOptimizer {
                     return Err(OptimizationError::Cancelled);
                 }
 
-                let round_number = rounds_this_call + 1;
+                let round_number = rounds_this_call.saturating_add(1);
                 match self
                     .execute_one_swap(swap, round_number, last_total_estimate, emit_events)
                     .await
                 {
                     Ok(true) => {
-                        rounds_this_call += 1;
+                        rounds_this_call = rounds_this_call.saturating_add(1);
                     }
                     Ok(false) => {
                         // Round skipped (insufficient funds / busy);
@@ -460,7 +467,7 @@ impl LeafOptimizer {
     /// round will complete before stopping. Blocks until the run has fully
     /// stopped and leaves reserved for swaps are released.
     pub async fn cancel(&self) -> Result<(), TreeServiceError> {
-        if !self.state.lock().unwrap().is_running {
+        if !lock_state(&self.state).is_running {
             debug!("No optimization running to cancel");
             return Ok(());
         }
@@ -474,7 +481,7 @@ impl LeafOptimizer {
 
         // Double-check: if optimization already stopped between our first check
         // and creating the notified future, we can return early
-        if !self.state.lock().unwrap().is_running {
+        if !lock_state(&self.state).is_running {
             debug!("Optimization already stopped");
             return Ok(());
         }
@@ -532,11 +539,11 @@ impl LeafOptimizer {
                 .tree_service
                 .leaves_to_send(swap_reservation.leaves.clone())
                 .await?;
-            Ok::<_, TreeServiceError>(
-                self.swap_service
-                    .swap_leaves(&leaves, Some(swap.leaves_to_receive))
-                    .await?,
-            )
+            let transfer_id = Swap::reservation_transfer_id(&swap_reservation.id);
+            self.swap_service
+                .swap_leaves(&leaves, Some(swap.leaves_to_receive), transfer_id)
+                .await
+                .map_err(TreeServiceError::from)
         }
         .await;
         match swapped {
@@ -643,7 +650,7 @@ fn maximize_unilateral_exit(
 
     // Sort leaves ascending
     let mut leaves: Vec<u64> = input_leave_amounts.to_vec();
-    leaves.sort();
+    leaves.sort_unstable();
     let fully_converges = leaves.len() <= max_leaves_per_swap_usize;
 
     // Process leaves in batches of up to approximately max_leaves_per_swap
@@ -766,7 +773,7 @@ fn minimize_transfer_swap(
                 let mut found_valid_cutoff = false;
                 for cutoff in (1..=max_leaves).rev() {
                     let sum_cut: u64 = to_receive_batch.iter().take(cutoff).sum();
-                    let remainder = give_sum - sum_cut;
+                    let remainder = give_sum.saturating_sub(sum_cut);
                     let mut alternate_batch: Vec<u64> =
                         to_receive_batch.iter().take(cutoff).copied().collect();
                     alternate_batch.extend(greedy_leaves(remainder));
@@ -817,22 +824,21 @@ fn swap_minimizing_leaves(amount: u64, multiplicity: u8) -> Vec<u64> {
     let mut power = 1u64;
     while power <= amount {
         for _ in 0..multiplicity {
-            if remaining >= power {
-                remaining -= power;
+            if let Some(rest) = remaining.checked_sub(power) {
+                remaining = rest;
                 result.push(power);
             }
         }
-        // Prevent overflow
-        if power > u64::MAX / 2 {
+        let Some(next) = power.checked_mul(2) else {
             break;
-        }
-        power *= 2;
+        };
+        power = next;
     }
 
     // Handle any remaining balance with greedy decomposition
     result.extend(greedy_leaves(remaining));
 
-    result.sort();
+    result.sort_unstable();
     result
 }
 
@@ -843,21 +849,22 @@ fn greedy_leaves(mut value: u64) -> Vec<u64> {
     let mut power = 1u64 << 63; // Start from highest power of 2
 
     while value > 0 && power > 0 {
-        while value >= power {
+        while let Some(rest) = value.checked_sub(power) {
             result.push(power);
-            value -= power;
+            value = rest;
         }
         power /= 2;
     }
 
-    result.sort();
+    result.sort_unstable();
     result
 }
 
 fn count_occurrences(values: &[u64]) -> std::collections::HashMap<u64, u64> {
     let mut counter = std::collections::HashMap::new();
     for &v in values {
-        *counter.entry(v).or_insert(0) += 1;
+        let count = counter.entry(v).or_insert(0);
+        *count = u64::saturating_add(*count, 1);
     }
     counter
 }
@@ -869,8 +876,8 @@ fn subtract_counters(
     let mut result = std::collections::HashMap::new();
     for (&k, &v) in a {
         let b_count = b.get(&k).copied().unwrap_or(0);
-        if v > b_count {
-            result.insert(k, v - b_count);
+        if let Some(diff) = v.checked_sub(b_count).filter(|d| *d > 0) {
+            result.insert(k, diff);
         }
     }
     result
@@ -892,364 +899,8 @@ fn counter_to_flat_array(counter: &std::collections::HashMap<u64, u64>) -> Vec<u
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use macros::{async_test_all, test_all};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+mod property_tests;
 
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    #[test_all]
-    fn test_optimization_options_validation() {
-        let valid = LeafOptimizationOptions {
-            multiplicity: 2,
-            max_leaves_per_swap: 64,
-        };
-        assert!(valid.validate().is_ok());
-
-        // multiplicity 0 is valid
-        let multiplicity_zero = LeafOptimizationOptions {
-            multiplicity: 0,
-            ..valid.clone()
-        };
-        assert!(multiplicity_zero.validate().is_ok());
-
-        let invalid_max_leaves = LeafOptimizationOptions {
-            max_leaves_per_swap: 0,
-            ..valid
-        };
-        assert!(invalid_max_leaves.validate().is_err());
-    }
-
-    #[test_all]
-    fn test_calculate_optimization_swaps() {
-        // Test optimize for unilateral exit (multiplicity = 0). Wallet
-        // fits in one batch → fully converges.
-        assert_eq!(
-            calculate_optimization_swaps(&[8], 0, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![],
-                fully_converges: true,
-            }
-        );
-        assert_eq!(
-            calculate_optimization_swaps(&[16], 0, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![],
-                fully_converges: true,
-            }
-        );
-        assert_eq!(
-            calculate_optimization_swaps(
-                &[16, 16, 16, 16, 16, 16, 16, 16],
-                0,
-                DEFAULT_MAX_LEAVES_PER_SWAP
-            ),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![16, 16, 16, 16, 16, 16, 16, 16],
-                    leaves_to_receive: vec![128],
-                }],
-                fully_converges: true,
-            }
-        );
-        assert_eq!(
-            calculate_optimization_swaps(&[100000], 0, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![100000],
-                    leaves_to_receive: vec![32, 128, 512, 1024, 32768, 65536],
-                }],
-                fully_converges: true,
-            }
-        );
-
-        // Test optimize for swap minimization (multiplicity = 1). All
-        // wallets here fit in one swap (no split branch) → converges.
-        assert_eq!(
-            calculate_optimization_swaps(&[8], 1, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![8],
-                    leaves_to_receive: vec![1, 1, 2, 4],
-                }],
-                fully_converges: true,
-            }
-        );
-        assert_eq!(
-            calculate_optimization_swaps(&[1, 4], 1, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![4],
-                    leaves_to_receive: vec![2, 2],
-                }],
-                fully_converges: true,
-            }
-        );
-        assert_eq!(
-            calculate_optimization_swaps(&[1, 16], 1, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![16],
-                    leaves_to_receive: vec![2, 2, 4, 8],
-                }],
-                fully_converges: true,
-            }
-        );
-    }
-
-    #[test_all]
-    fn test_calculate_optimization_swaps_does_not_converge_when_split() {
-        // multiplicity=0 wallet with more leaves than fits one batch:
-        // multiple batches → no convergence guarantee from one iteration.
-        let plan = calculate_optimization_swaps(&[16, 16, 16, 16], 0, 2);
-        assert!(
-            !plan.swaps.is_empty(),
-            "expected at least one swap for non-greedy input"
-        );
-        assert!(
-            !plan.fully_converges,
-            "multi-batch unilateral-exit plans cannot guarantee convergence in one iteration"
-        );
-
-        // multiplicity=15 with a large balance forces the planner into
-        // its receive-too-big branch (optimal set far exceeds
-        // max_leaves_per_swap), so the emitted plan should NOT claim
-        // convergence.
-        let plan = calculate_optimization_swaps(&[50_000], 15, DEFAULT_MAX_LEAVES_PER_SWAP);
-        assert!(
-            !plan.swaps.is_empty(),
-            "expected at least one swap when wallet differs from optimal"
-        );
-        assert!(
-            !plan.fully_converges,
-            "receive-too-big fallback in minimize_transfer_swap must not claim convergence"
-        );
-    }
-
-    #[test_all]
-    fn test_swap_minimizing_leaves() {
-        assert_eq!(swap_minimizing_leaves(0, 1), Vec::<u64>::new());
-        assert_eq!(swap_minimizing_leaves(1, 1), vec![1]);
-        assert_eq!(
-            swap_minimizing_leaves(100, 1),
-            vec![1, 1, 2, 4, 4, 8, 16, 32, 32]
-        );
-        assert_eq!(
-            swap_minimizing_leaves(255, 1),
-            vec![1, 2, 4, 8, 16, 32, 64, 128]
-        );
-        assert_eq!(
-            swap_minimizing_leaves(256, 1),
-            vec![1, 1, 2, 4, 8, 16, 32, 64, 128]
-        );
-    }
-
-    #[test_all]
-    fn test_maximize_unilateral_exit() {
-        assert_eq!(
-            maximize_unilateral_exit(&[100, 64, 28, 1, 1], DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![1, 1, 28, 64, 100],
-                    leaves_to_receive: vec![2, 64, 128]
-                }],
-                fully_converges: true,
-            }
-        );
-        assert_eq!(
-            maximize_unilateral_exit(&[1, 1, 1, 1, 1, 1, 1, 1], 2),
-            OptimizationPlan {
-                swaps: vec![
-                    SwapPlan {
-                        leaves_to_give: vec![1, 1],
-                        leaves_to_receive: vec![2]
-                    },
-                    SwapPlan {
-                        leaves_to_give: vec![1, 1],
-                        leaves_to_receive: vec![2]
-                    },
-                    SwapPlan {
-                        leaves_to_give: vec![1, 1],
-                        leaves_to_receive: vec![2]
-                    },
-                    SwapPlan {
-                        leaves_to_give: vec![1, 1],
-                        leaves_to_receive: vec![2]
-                    }
-                ],
-                // 8 leaves with max=2 = multiple batches: no single-iteration
-                // convergence guarantee.
-                fully_converges: false,
-            }
-        );
-    }
-
-    #[test_all]
-    fn test_minimize_transfer_swap() {
-        assert_eq!(
-            minimize_transfer_swap(&[8], 1, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![8],
-                    leaves_to_receive: vec![1, 1, 2, 4]
-                }],
-                fully_converges: true,
-            }
-        );
-        assert_eq!(
-            minimize_transfer_swap(&[100], 1, DEFAULT_MAX_LEAVES_PER_SWAP),
-            OptimizationPlan {
-                swaps: vec![SwapPlan {
-                    leaves_to_give: vec![100],
-                    leaves_to_receive: vec![1, 1, 2, 4, 4, 8, 16, 32, 32]
-                }],
-                fully_converges: true,
-            }
-        );
-    }
-
-    #[test_all]
-    fn test_greedy_leaves() {
-        assert_eq!(greedy_leaves(0), Vec::<u64>::new());
-        assert_eq!(greedy_leaves(1), vec![1]);
-        assert_eq!(greedy_leaves(100), vec![4, 32, 64]);
-        assert_eq!(greedy_leaves(255), vec![1, 2, 4, 8, 16, 32, 64, 128]);
-        assert_eq!(greedy_leaves(256), vec![256]);
-    }
-
-    #[test_all]
-    fn test_count_occurrences() {
-        let values = vec![100, 200, 100, 300, 100];
-        let counter = count_occurrences(&values);
-        assert_eq!(counter.get(&100), Some(&3));
-        assert_eq!(counter.get(&200), Some(&1));
-        assert_eq!(counter.get(&300), Some(&1));
-    }
-
-    #[test_all]
-    fn test_subtract_counters() {
-        let mut a = std::collections::HashMap::new();
-        a.insert(100, 5);
-        a.insert(200, 3);
-
-        let mut b = std::collections::HashMap::new();
-        b.insert(100, 2);
-        b.insert(200, 3);
-        b.insert(300, 1);
-
-        let result = subtract_counters(&a, &b);
-        assert_eq!(result.get(&100), Some(&3));
-        assert_eq!(result.get(&200), None); // Equal, so not in result
-        assert_eq!(result.get(&300), None); // Not in a
-    }
-
-    #[test_all]
-    fn test_running_guard_drop_clears_state() {
-        let state = Arc::new(std::sync::Mutex::new(RunState { is_running: true }));
-        let terminated = Arc::new(tokio::sync::Notify::new());
-
-        {
-            let _guard = RunningGuard::new(Arc::clone(&state), Arc::clone(&terminated));
-            assert!(state.lock().unwrap().is_running);
-        } // guard dropped here
-
-        // After drop, state should be cleared
-        assert!(!state.lock().unwrap().is_running);
-    }
-
-    #[async_test_all]
-    async fn test_running_guard_notifies_on_clear() {
-        let state = Arc::new(std::sync::Mutex::new(RunState { is_running: true }));
-        let terminated = Arc::new(tokio::sync::Notify::new());
-
-        let notified = terminated.notified();
-
-        let guard = RunningGuard::new(Arc::clone(&state), Arc::clone(&terminated));
-
-        drop(guard);
-
-        // Should be notified
-        notified.await;
-    }
-
-    /// Calculate the maximum amount that can be unilaterally exited given fees per leaf
-    fn calculate_max_unilateral_exit(leaves: &[u64], fee_per_leaf: u64) -> u64 {
-        if leaves.is_empty() {
-            return 0;
-        }
-
-        // Sort leaves in descending order (largest first) to maximize exit value per fee paid
-        let mut sorted_leaves = leaves.to_vec();
-        sorted_leaves.sort_by(|a, b| b.cmp(a));
-
-        let mut total_exited = 0u64;
-
-        for &leaf_value in &sorted_leaves {
-            // Check if we can afford to exit this leaf
-            let fee_cost = fee_per_leaf;
-            if leaf_value > fee_cost {
-                total_exited += leaf_value - fee_cost;
-            } else {
-                // If we can't afford to exit this leaf profitably, we're done
-                // since smaller leaves will be even less profitable
-                break;
-            }
-        }
-
-        total_exited
-    }
-
-    /// Analysis of unilateral exit trade-offs across different multiplicities
-    /// This analysis explores how multiplicity affects unilateral exit capability under various fee scenarios
-    /// Run with: cargo test --package spark --lib leaf_optimizer::tests::unilateral_exit_trade_off_analysis -- --nocapture --ignored
-    #[ignore]
-    #[test_all]
-    fn unilateral_exit_trade_off_analysis() {
-        println!("=== Systematic Unilateral Exit Analysis ===");
-        println!("Exploring multiplicity impact across fees and fund sizes\n");
-
-        // Fees per leaf (sats)
-        let fee_values = vec![5000, 10000, 20000, 40000];
-        let total_funds_values = vec![10000, 100000, 1000000, 10000000];
-        let multiplicities = vec![0, 1, 2, 3, 4, 5];
-
-        for &fee_per_leaf in &fee_values {
-            println!(
-                "══════════════════════════════════════════════════════════════════════════════════════════════"
-            );
-            println!("FEE PER LEAF: {} SATS", fee_per_leaf);
-            println!(
-                "══════════════════════════════════════════════════════════════════════════════════════════════"
-            );
-            println!("Total Funds | Mult | Leaves | Exit Amount | Efficiency | Loss Amount");
-            println!("------------|------|--------|-------------|------------|------------");
-
-            for &total_funds in &total_funds_values {
-                for &multiplicity in &multiplicities {
-                    let leaves = if multiplicity == 0 {
-                        greedy_leaves(total_funds)
-                    } else {
-                        swap_minimizing_leaves(total_funds, multiplicity)
-                    };
-                    let max_exit = calculate_max_unilateral_exit(&leaves, fee_per_leaf);
-                    let efficiency = (max_exit as f64) / (total_funds as f64) * 100.0;
-                    let loss = total_funds - max_exit;
-
-                    println!(
-                        "{:>10}k | {:>4} | {:>6} | {:>11} | {:>8.1}% | {:>10}",
-                        total_funds / 1000,
-                        multiplicity,
-                        leaves.len(),
-                        max_exit,
-                        efficiency,
-                        loss
-                    );
-                }
-                println!("------------|------|--------|-------------|------------|------------");
-            }
-
-            println!();
-        }
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -7,8 +7,8 @@ Future<void> buyBitcoin(BreezSdk sdk) async {
   // Optionally, set a redirect URL for after the purchase is completed
   String? optionalRedirectUrl = "https://example.com/purchase-complete";
 
-  final request = BuyBitcoinRequest_Moonpay(
-    delivery: MoonpayDelivery_Bitcoin(amountSat: optionalAmountSat),
+  final request = BuyBitcoinRequest.moonpay(
+    delivery: MoonpayDelivery.bitcoin(optionalAmountSat),
     redirectUrl: optionalRedirectUrl,
   );
 
@@ -23,8 +23,8 @@ Future<void> buyBitcoinViaCrossChain(BreezSdk sdk) async {
   // USD amount to receive, in 6-decimal base units ($50)
   final amount = BigInt.from(50000000);
 
-  final request = BuyBitcoinRequest_Moonpay(
-    delivery: MoonpayDelivery_CrossChain(amount: amount, feeMode: null),
+  final request = BuyBitcoinRequest.moonpay(
+    delivery: MoonpayDelivery.crossChain(amount: amount, feeMode: null),
     redirectUrl: null,
   );
 
@@ -49,10 +49,23 @@ Future<void> buyBitcoinViaCashapp(BreezSdk sdk) async {
   // Cash App requires the amount to be specified up front.
   final amountSats = BigInt.from(50000);
 
-  final request = BuyBitcoinRequest_CashApp(amountSats: amountSats);
+  final request = BuyBitcoinRequest.cashApp(amountSats);
 
   final response = await sdk.buyBitcoin(request: request);
   print("Open this URL in Cash App to complete the purchase:");
   print(response.url);
   // ANCHOR_END: buy-bitcoin-cashapp
+}
+
+Future<void> buyBitcoinViaMtpelerin(BreezSdk sdk) async {
+  // ANCHOR: buy-bitcoin-mtpelerin
+  // Prefill the sats to buy, or the fiat to spend with a source amount
+  final amount = MtPelerinAmount.destination(BigInt.from(100000));
+
+  final request = BuyBitcoinRequest.mtPelerin(amount);
+
+  final response = await sdk.buyBitcoin(request: request);
+  print("Open this URL in a browser to complete the purchase:");
+  print(response.url);
+  // ANCHOR_END: buy-bitcoin-mtpelerin
 }

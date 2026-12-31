@@ -30,7 +30,7 @@ const TEST_IDENTITY: [u8; 33] = [
     0x20,
 ];
 
-/// Helper to create a WasmTreeStore instance for testing
+/// Helper to create a `WasmTreeStore` instance for testing
 async fn create_test_tree_store(test_name: &str) -> WasmTreeStore {
     let conn_string_js = create_test_connection_string(test_name)
         .await
@@ -401,6 +401,12 @@ async fn test_spent_ids_cleaned_up_when_no_longer_in_refresh() {
 }
 
 #[wasm_bindgen_test]
+async fn test_spent_marker_lasts_five_minutes() {
+    let store = create_test_tree_store("mysql_tree_spent_marker_lifetime").await;
+    breez_sdk_spark::tree_store_tests::test_spent_marker_lasts_five_minutes(&store).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_add_leaves_not_deleted_by_set_leaves() {
     let store = create_test_tree_store("mysql_tree_add_not_deleted").await;
     breez_sdk_spark::tree_store_tests::test_add_leaves_not_deleted_by_set_leaves(&store).await;
@@ -483,6 +489,38 @@ async fn test_update_reservation_clears_pending() {
 async fn test_update_reservation_preserves_purpose() {
     let store = create_test_tree_store("mysql_tree_update_purpose").await;
     breez_sdk_spark::tree_store_tests::test_update_reservation_preserves_purpose(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_finalize_new_leaf_stays_reserved() {
+    let store = create_test_tree_store("mysql_tree_finalize_reserved_new").await;
+    breez_sdk_spark::tree_store_tests::test_finalize_new_leaf_stays_reserved(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_update_reservation_change_stays_reserved() {
+    let store = create_test_tree_store("mysql_tree_update_reserved_change").await;
+    breez_sdk_spark::tree_store_tests::test_update_reservation_change_stays_reserved(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_update_reservation_takes_leaf_from_pool() {
+    let store = create_test_tree_store("mysql_tree_update_from_pool").await;
+    breez_sdk_spark::tree_store_tests::test_update_reservation_takes_leaf_from_pool(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_update_reservation_takes_leaf_from_reservation() {
+    let store = create_test_tree_store("mysql_tree_update_from_reservation").await;
+    breez_sdk_spark::tree_store_tests::test_update_reservation_takes_leaf_from_reservation(&store)
+        .await;
+}
+
+#[wasm_bindgen_test]
+async fn test_cancel_keeps_leaf_another_reservation_holds() {
+    let store = create_test_tree_store("mysql_tree_cancel_keeps_held_leaf").await;
+    breez_sdk_spark::tree_store_tests::test_cancel_keeps_leaf_another_reservation_holds(&store)
+        .await;
 }
 
 #[wasm_bindgen_test]
@@ -574,6 +612,24 @@ async fn test_leaves_missing_exit_chains() {
 }
 
 #[wasm_bindgen_test]
+async fn test_swap_completion_reservation_ids() {
+    let store = create_test_tree_store("mysql_tree_swap_ids").await;
+    breez_sdk_spark::tree_store_tests::test_swap_completion_reservation_ids(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_swap_completion_finalized_twice() {
+    let store = create_test_tree_store("mysql_tree_swap_twice").await;
+    breez_sdk_spark::tree_store_tests::test_swap_completion_finalized_twice(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_swap_completion_finalized_after_cancel() {
+    let store = create_test_tree_store("mysql_tree_swap_after_cancel").await;
+    breez_sdk_spark::tree_store_tests::test_swap_completion_finalized_after_cancel(&store).await;
+}
+
+#[wasm_bindgen_test]
 async fn test_stored_chain_survives_refresh() {
     let store = create_test_tree_store("mysql_tree_missing_chains").await;
     breez_sdk_spark::tree_store_tests::test_stored_chain_survives_refresh(&store).await;
@@ -583,4 +639,10 @@ async fn test_stored_chain_survives_refresh() {
 async fn test_reparented_leaf_needs_its_chain_again() {
     let store = create_test_tree_store("mysql_tree_missing_chains").await;
     breez_sdk_spark::tree_store_tests::test_reparented_leaf_needs_its_chain_again(&store).await;
+}
+
+#[wasm_bindgen_test]
+async fn test_model_traces() {
+    let store = create_test_tree_store("mysql_tree_model_traces").await;
+    breez_sdk_spark::tree_store_tests::test_model_traces(&store).await;
 }

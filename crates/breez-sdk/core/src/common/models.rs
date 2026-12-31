@@ -18,8 +18,15 @@ pub enum BitcoinNetwork {
 pub enum ParseError {
     #[error("empty input")]
     EmptyInput,
+    #[error(
+        "input is longer than {} bytes",
+        breez_sdk_common::input::MAX_INPUT_LENGTH
+    )]
+    InputTooLong,
     #[error("Bip-21 error: {0}")]
     Bip21Error(Bip21Error),
+    #[error("Cross-chain URI error: {0}")]
+    CrossChainUriError(CrossChainUriError),
     #[error("invalid input")]
     InvalidInput,
     #[error("Lnurl error: {0}")]
@@ -28,6 +35,18 @@ pub enum ParseError {
     ServiceConnectivity(ServiceConnectivityError),
     #[error("Invalid external input parser: {0}")]
     InvalidExternalInputParser(String),
+}
+
+/// Why a recognized cross-chain URI can't be paid.
+#[derive(Clone, Debug, Error)]
+#[macros::derive_from(breez_sdk_common::input::CrossChainUriError)]
+pub enum CrossChainUriError {
+    #[error("amount '{0}' is malformed")]
+    InvalidAmount(String),
+    /// A parameter the payment must carry, such as Solana Pay's `reference`,
+    /// which a cross-chain payment can't.
+    #[error("parameter '{0}' can't be carried by a cross-chain payment")]
+    UnsupportedParameter(String),
 }
 
 #[derive(Clone, Debug, Error)]
@@ -39,14 +58,17 @@ pub enum Bip21Error {
     InvalidAmount,
     #[error("bip21 contains invalid parameter value for '{0}'")]
     InvalidParameter(String),
-    #[error("bip21 parameter missing equals character")]
-    MissingEquals,
     #[error("bip21 contains parameter '{0}' multiple times")]
     MultipleParams(String),
     #[error("bip21 contains unknown required parameter '{0}'")]
     UnknownRequiredParameter(String),
     #[error("bip21 does not contain any payment methods")]
     NoPaymentMethods,
+    #[error(
+        "bip21 contains more than {} payment methods",
+        breez_sdk_common::input::MAX_PAYMENT_METHODS
+    )]
+    TooManyPaymentMethods,
 }
 
 #[derive(Clone, Debug, Error)]
@@ -268,7 +290,7 @@ pub enum InputType {
     Bolt12Offer(Bolt12OfferDetails),
     LightningAddress(LightningAddressDetails),
     LnurlPay(LnurlPayRequestDetails),
-    SilentPaymentAddress(SilentPaymentAddressDetails),
+    SilentPaymentAddress(BitcoinAddressDetails),
     LnurlAuth(LnurlAuthRequestDetails),
     Url(String),
     Bip21(Bip21Details),
@@ -288,6 +310,8 @@ pub enum CrossChainAddressFamily {
     Evm,
     Solana,
     Tron,
+    Xrp,
+    Zcash,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -299,7 +323,23 @@ pub struct CrossChainAddressDetails {
     pub address_family: CrossChainAddressFamily,
     pub contract_address: Option<String>,
     pub chain_id: Option<u64>,
-    pub amount: Option<u128>,
+    /// The amount the URI requests. To pay it, leave the amount unset when
+    /// preparing the payment or creating the bridge.
+    pub amount: Option<CrossChainAmount>,
+}
+
+/// An amount requested by a cross-chain URI, in the unit the URI gives it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[macros::derive_from(breez_sdk_common::input::CrossChainAmount)]
+#[macros::derive_into(breez_sdk_common::input::CrossChainAmount)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+pub enum CrossChainAmount {
+    /// In the asset's base units, as EIP-681 gives it.
+    BaseUnits { amount: u128 },
+    /// A decimal number of the asset itself (USDC, SOL), as the URI writes it:
+    /// `"5.50"`. Solana Pay and Tron URIs give it, as does an EVM URI's
+    /// `amount=`.
+    Decimal { amount: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -472,15 +512,6 @@ pub struct PaymentRequestSource {
     pub bip_353_address: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[macros::derive_from(breez_sdk_common::input::SilentPaymentAddressDetails)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct SilentPaymentAddressDetails {
-    pub address: String,
-    pub network: BitcoinNetwork,
-    pub source: PaymentRequestSource,
-}
-
 /// Configuration for an external input parser
 #[derive(Debug, Clone, Serialize)]
 #[macros::derive_from(breez_sdk_common::input::ExternalInputParser)]
@@ -613,24 +644,4 @@ pub struct UrlSuccessActionData {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::LnurlWithdrawRequestDetails;
-
-    /// Withdraw details stored by older SDK versions carry no `url`; they must
-    /// keep deserializing, with the empty url falling back to strict callback
-    /// rules.
-    #[test]
-    fn withdraw_details_deserialize_without_url() {
-        let details: LnurlWithdrawRequestDetails = serde_json::from_str(
-            r#"{
-                "callback": "https://service.com/cb",
-                "k1": "abc",
-                "defaultDescription": "d",
-                "minWithdrawable": 1000,
-                "maxWithdrawable": 2000
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(details.url, "");
-    }
-}
+mod tests;

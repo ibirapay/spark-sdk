@@ -16,8 +16,7 @@
 //!
 //! The pubkey maps are a performance memoization only. Each derivation's key is
 //! deterministic and immutable, so caching avoids repeat Turnkey round-trips
-//! (and re-issuing a `CREATE_WALLET_ACCOUNTS` activity for a path already
-//! materialized), and never needs invalidation. They are not persistence:
+//! and never needs invalidation. They are not persistence:
 //! in-memory, lost on restart, rebuilt from Turnkey on demand. Correctness does
 //! not depend on them.
 
@@ -114,6 +113,11 @@ fn transfer_leaf(leaf: &ExternalTransferLeafInput) -> Result<SparkTransferLeaf, 
 /// Converts a native FROST job into the request shape, hex-encoding the sighash,
 /// verifying key, per-operator commitments, and optional adaptor key.
 fn frost_job_to_request(job: &FrostJob) -> Result<SparkSignatureRequest, TurnkeyError> {
+    if job.adaptor.is_some_and(|a| a.v2) {
+        return Err(TurnkeyError::Serialize(
+            "Turnkey does not support version 2 adaptor signing".to_string(),
+        ));
+    }
     let mut operator_commitments = Vec::with_capacity(job.operator_commitments.len());
     for (identifier, commitment) in &job.operator_commitments {
         operator_commitments.push(SparkFrostCommitment {
@@ -137,7 +141,7 @@ fn frost_job_to_request(job: &FrostJob) -> Result<SparkSignatureRequest, Turnkey
         message: hex::encode(job.sighash),
         verifying_key: hex::encode(job.verifying_key.serialize()),
         operator_commitments,
-        adaptor_public_key: job.adaptor_public_key.map(|pk| hex::encode(pk.serialize())),
+        adaptor_public_key: job.adaptor.map(|a| hex::encode(a.public_key.serialize())),
     })
 }
 
@@ -355,10 +359,8 @@ impl TurnkeySparkSigner {
 
     fn leaf_index(leaf_id: &TreeNodeId) -> u32 {
         let hash = sha256::Hash::hash(leaf_id.to_string().as_bytes());
-        let bytes: [u8; 4] = hash.as_byte_array()[..4]
-            .try_into()
-            .expect("sha256 digest is 32 bytes");
-        u32::from_be_bytes(bytes) % (1 << 31)
+        let [b0, b1, b2, b3, ..] = *hash.as_byte_array();
+        u32::from_be_bytes([b0, b1, b2, b3]) % (1 << 31)
     }
 
     async fn pubkey_at_path(&self, path: String) -> Result<PublicKey, SignerError> {
@@ -603,6 +605,11 @@ impl ExternalSparkSigner for TurnkeySparkSigner {
         true
     }
 
+    // `SPARK_SIGN_FROST` takes no adaptor version, so Turnkey signs version 1.
+    fn supports_adaptor_v2(&self) -> bool {
+        false
+    }
+
     async fn get_static_deposit_public_key(
         &self,
         index: u32,
@@ -641,7 +648,7 @@ impl ExternalSparkSigner for TurnkeySparkSigner {
         let path = format!("{}/1'/{}'", self.base_path(), Self::leaf_index(&leaf_id));
         let sign_with = self
             .client
-            .create_account(path, bitcoin_p2tr_format(self.network))
+            .ensure_account(&path, bitcoin_p2tr_format(self.network))
             .await
             .map_err(to_spark_err)?;
         let result = self
@@ -884,7 +891,7 @@ impl ExternalSparkSigner for TurnkeySparkSigner {
                 verifying_key: &verifying_key,
                 self_nonce_commitment: &nonce_commitment,
                 statechain_commitments: statechain_commitments.clone(),
-                adaptor_public_key: None,
+                adaptor: None,
             })
             .await
             .map_err(to_spark_err)?;
@@ -897,7 +904,7 @@ impl ExternalSparkSigner for TurnkeySparkSigner {
             self_commitment: &nonce_commitment,
             public_key: &aggregating_public_key,
             self_signature: &user_signature,
-            adaptor_public_key: None,
+            adaptor: None,
         })
         .map_err(to_spark_err)?;
         ExternalFrostSignature::from_frost_signature(&signature).map_err(to_spark_err)
@@ -959,170 +966,4 @@ impl ExternalSparkSigner for TurnkeySparkSigner {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use platform_utils::{HttpClient, HttpError, HttpResponse};
-
-    use crate::Network;
-    use crate::error::SignerError;
-    use crate::signer::ExternalBreezSigner;
-    use crate::turnkey::breez_signer::TurnkeyBreezSigner;
-    use crate::turnkey::config::TurnkeyConfig;
-    use crate::turnkey::transport::TurnkeyClient;
-
-    /// `HttpClient` that denies every request with HTTP 403, simulating a
-    /// Turnkey policy that rejects `EXPORT_WALLET_ACCOUNT` (and any activity).
-    /// `post_calls` counts POSTs so a test can assert the export is attempted
-    /// only once (memoized) across repeated ECIES/HMAC calls.
-    #[derive(Default)]
-    struct Always403 {
-        post_calls: Arc<AtomicUsize>,
-    }
-
-    #[macros::async_trait]
-    impl HttpClient for Always403 {
-        async fn get(
-            &self,
-            _url: String,
-            _headers: Option<HashMap<String, String>>,
-        ) -> Result<HttpResponse, HttpError> {
-            Ok(forbidden())
-        }
-        async fn post(
-            &self,
-            _url: String,
-            _headers: Option<HashMap<String, String>>,
-            _body: Option<String>,
-        ) -> Result<HttpResponse, HttpError> {
-            self.post_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(forbidden())
-        }
-        async fn delete(
-            &self,
-            _url: String,
-            _headers: Option<HashMap<String, String>>,
-            _body: Option<String>,
-        ) -> Result<HttpResponse, HttpError> {
-            Ok(forbidden())
-        }
-    }
-
-    fn forbidden() -> HttpResponse {
-        HttpResponse {
-            status: 403,
-            body: "{\"message\":\"forbidden\"}".to_string(),
-            headers: HashMap::new(),
-        }
-    }
-
-    /// A Turnkey client backed by `http` whose every request is denied (403).
-    /// Uses a secp256k1 API keypair (supported without the `turnkey-p256`
-    /// feature).
-    fn deny_client(http: Arc<Always403>) -> Arc<TurnkeyClient> {
-        let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let pk = sk.public_key(&secp);
-        let config = TurnkeyConfig {
-            base_url: Some("https://turnkey.invalid".to_string()),
-            organization_id: "test-org".to_string(),
-            api_public_key: hex::encode(pk.serialize()),
-            api_private_key: hex::encode(sk.secret_bytes()),
-            wallet_id: "test-wallet".to_string(),
-            network: Network::Regtest,
-            account_number: Some(0),
-            identity_public_key: None,
-            retry: None,
-            max_rps: None,
-            proxy: None,
-        };
-        Arc::new(TurnkeyClient::new(&config, http).unwrap())
-    }
-
-    #[tokio::test]
-    async fn breez_signer_lazy_export_denied_reports_unavailable() {
-        let signer = TurnkeyBreezSigner::new(
-            deny_client(Arc::new(Always403::default())),
-            Network::Regtest,
-            0,
-        );
-        // The encryption key is exported lazily on first ECIES use. Under a
-        // deny-export policy that export is rejected (403), surfaced as
-        // EncryptionUnavailable rather than a panic or a generic error.
-        match signer
-            .encrypt_ecies(vec![1, 2, 3], "m/0'".to_string())
-            .await
-        {
-            Err(SignerError::EncryptionUnavailable(_)) => {}
-            other => panic!("expected EncryptionUnavailable, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn breez_signer_export_denial_is_memoized() {
-        let http = Arc::new(Always403::default());
-        let post_calls = http.post_calls.clone();
-        let signer = TurnkeyBreezSigner::new(deny_client(http), Network::Regtest, 0);
-
-        // First ECIES use attempts the export and is denied (403).
-        assert!(matches!(
-            signer
-                .encrypt_ecies(vec![1, 2, 3], "m/0'".to_string())
-                .await,
-            Err(SignerError::EncryptionUnavailable(_))
-        ));
-        let after_first = post_calls.load(Ordering::SeqCst);
-        assert!(after_first >= 1, "first ECIES use must attempt the export");
-
-        // The denial is memoized, so neither a second ECIES call nor an HMAC
-        // call re-exports: no further Turnkey requests are made.
-        assert!(matches!(
-            signer
-                .encrypt_ecies(vec![4, 5, 6], "m/0'".to_string())
-                .await,
-            Err(SignerError::EncryptionUnavailable(_))
-        ));
-        assert!(matches!(
-            signer.hmac_sha256(vec![7, 8, 9], "m/0'".to_string()).await,
-            Err(SignerError::EncryptionUnavailable(_))
-        ));
-        assert_eq!(
-            post_calls.load(Ordering::SeqCst),
-            after_first,
-            "a memoized denial must not trigger another export"
-        );
-    }
-
-    /// Turnkey is asked to tweak a sent leaf away from the key it is held under
-    /// and towards the key derived from its new leaf id, naming the leaf by its
-    /// node id.
-    #[test]
-    fn a_sent_leaf_goes_to_turnkey_under_the_key_it_is_held_under() {
-        use crate::signer::{
-            ExternalLeafSigningKey, ExternalTransferLeafInput, ExternalTreeNodeId,
-        };
-
-        let id = |id: &str| ExternalTreeNodeId { id: id.to_string() };
-        let leaf = ExternalTransferLeafInput {
-            node_id: id("leaf"),
-            new_leaf_id: id("new"),
-            signing_key: ExternalLeafSigningKey {
-                derived_from: id("held"),
-            },
-        };
-
-        let request = serde_json::to_value(super::transfer_leaf(&leaf).unwrap()).unwrap();
-
-        assert_eq!(
-            request,
-            serde_json::json!({
-                "leafId": "leaf",
-                "oldLeafDerivation": { "signingLeaf": { "leafId": "held" } },
-                "newLeafDerivation": { "signingLeaf": { "leafId": "new" } },
-            })
-        );
-    }
-}
+mod tests;

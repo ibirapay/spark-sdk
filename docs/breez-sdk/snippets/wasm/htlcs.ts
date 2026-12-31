@@ -1,5 +1,10 @@
 import { createHash } from 'crypto'
-import type { Payment, BreezSdk, PrepareSendPaymentResponse } from '@breeztech/breez-sdk-spark'
+import type {
+  Payment,
+  BreezSdk,
+  HtlcPayment,
+  PrepareSendPaymentResponse
+} from '@breeztech/breez-sdk-spark'
 
 const exampleSendHtlcPayment = async (sdk: BreezSdk): Promise<Payment> => {
   // ANCHOR: send-htlc-payment
@@ -49,11 +54,12 @@ const exampleReceiveHodlInvoicePayment = async (sdk: BreezSdk) => {
   const response = await sdk.receivePayment({
     paymentMethod: {
       type: 'bolt11Invoice',
-      description: 'HODL invoice',
+      description: { type: 'memo', memo: 'HODL invoice' },
       amountSats: 50_000,
       expirySecs: undefined,
       paymentHash,
-      receiverIdentityPublicKey: undefined
+      receiverIdentityPublicKey: undefined,
+      preimage: undefined
     }
   })
 
@@ -89,11 +95,32 @@ const exampleListClaimableHtlcPayments = async (sdk: BreezSdk): Promise<Payment[
   return payments
 }
 
+const exampleFetchHtlcPayments = async (sdk: BreezSdk): Promise<HtlcPayment[]> => {
+  // ANCHOR: fetch-htlc-payments
+  const paymentHash = '<payment hash hex>'
+  const response = await sdk.fetchHtlcPayments({
+    paymentHash
+  })
+  const payments = response.payments
+
+  for (const payment of payments) {
+    console.log(`HTLC payment ID: ${payment.id}`)
+  }
+  // ANCHOR_END: fetch-htlc-payments
+  return payments
+}
+
 const exampleClaimHtlcPayment = async (sdk: BreezSdk): Promise<Payment> => {
   // ANCHOR: claim-htlc-payment
   const preimage = '<preimage hex>'
+  // Optionally, set the ID of the payment to claim
+  const optionalTransferId = '<payment id>'
+  // Optionally, set the least you expect to receive
+  const optionalMinAmountSats = 50_000
   const response = await sdk.claimHtlcPayment({
-    preimage
+    preimage,
+    transferId: optionalTransferId,
+    minAmountSats: optionalMinAmountSats
   })
   const payment = response.payment
   // ANCHOR_END: claim-htlc-payment

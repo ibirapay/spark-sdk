@@ -73,6 +73,10 @@ pub struct ExternalFrostJob {
     pub operator_commitments: Vec<IdentifierCommitmentPair>,
     /// Optional adaptor public key (33 bytes compressed).
     pub adaptor_public_key: Option<Vec<u8>>,
+    /// Sign the adaptor signature with version 2 adaptor signing, whose FROST
+    /// binding factors include the adaptor point. Only set when the signer's
+    /// `supports_adaptor_v2` returns true.
+    pub adaptor_v2: bool,
 }
 
 impl ExternalFrostJob {
@@ -92,7 +96,8 @@ impl ExternalFrostJob {
             sighash: job.sighash.to_vec(),
             verifying_key: job.verifying_key.serialize().to_vec(),
             operator_commitments,
-            adaptor_public_key: job.adaptor_public_key.map(|pk| pk.serialize().to_vec()),
+            adaptor_public_key: job.adaptor.map(|a| a.public_key.serialize().to_vec()),
+            adaptor_v2: job.adaptor.is_some_and(|a| a.v2),
         })
     }
 
@@ -112,11 +117,15 @@ impl ExternalFrostJob {
                 ))
             })
             .collect::<Result<_, SdkError>>()?;
-        let adaptor_public_key = self
+        let adaptor = self
             .adaptor_public_key
             .as_ref()
             .map(|b| {
                 secp256k1::PublicKey::from_slice(b)
+                    .map(|public_key| spark_wallet::FrostAdaptor {
+                        public_key,
+                        v2: self.adaptor_v2,
+                    })
                     .map_err(|e| SdkError::Generic(format!("Invalid adaptor public key: {e}")))
             })
             .transpose()?;
@@ -125,7 +134,7 @@ impl ExternalFrostJob {
             sighash,
             verifying_key,
             operator_commitments,
-            adaptor_public_key,
+            adaptor,
         })
     }
 }
@@ -256,8 +265,8 @@ impl ExternalLeafSigningKey {
 }
 
 /// FFI-safe representation of `spark_wallet::TransferLeafInput`. Conveys the
-/// leaf id, the key the leaf is held under and the new (post-transfer) leaf id;
-/// the signer derives the keys from them.
+/// leaf id, the key the leaf is held under and a fresh per-send leaf id; the
+/// signer generates the new (post-transfer) leaf key.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ExternalTransferLeafInput {
@@ -922,59 +931,7 @@ impl ExternalPreparedStaticDepositClaim {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn leaf_ids_round_trip_from_request() {
-        let req = ExternalPrepareTransferRequest {
-            transfer_id: "11111111-1111-1111-1111-111111111111".to_string(),
-            receiver_public_key: vec![2u8; 33],
-            leaves: vec![ExternalTransferLeafInput {
-                node_id: ExternalTreeNodeId {
-                    id: "22222222-2222-2222-2222-222222222222".to_string(),
-                },
-                new_leaf_id: ExternalTreeNodeId {
-                    id: "33333333-3333-3333-3333-333333333333".to_string(),
-                },
-                signing_key: ExternalLeafSigningKey {
-                    derived_from: ExternalTreeNodeId {
-                        id: "22222222-2222-2222-2222-222222222222".to_string(),
-                    },
-                },
-            }],
-            operator_recipients: vec![],
-            threshold: 2,
-        };
-        let ids = req.leaf_ids().unwrap();
-        assert_eq!(ids.len(), 1);
-        assert_eq!(ids[0].to_string(), "22222222-2222-2222-2222-222222222222");
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod allowance_kind_tests {
-    use super::ExternalTokenTransactionKind;
-
-    #[test]
-    fn allowance_kinds_map_to_external_kinds() {
-        assert!(matches!(
-            ExternalTokenTransactionKind::from_kind(
-                &spark_wallet::TokenTransactionKind::AllowanceGrant
-            ),
-            ExternalTokenTransactionKind::AllowanceGrant
-        ));
-        assert!(matches!(
-            ExternalTokenTransactionKind::from_kind(
-                &spark_wallet::TokenTransactionKind::AllowanceRevoke
-            ),
-            ExternalTokenTransactionKind::AllowanceRevoke
-        ));
-        assert!(matches!(
-            ExternalTokenTransactionKind::from_kind(
-                &spark_wallet::TokenTransactionKind::AllowanceSpend
-            ),
-            ExternalTokenTransactionKind::AllowanceSpend
-        ));
-    }
-}
+mod allowance_kind_tests;

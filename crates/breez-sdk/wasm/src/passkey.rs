@@ -60,7 +60,8 @@ pub struct Wallet {
 }
 
 /// A passkey credential from `register` or `signIn`. `credentialId` is
-/// always set. The attestation fields (`userId`, `aaguid`,
+/// always set. `userId` is set on registration, and on sign-in when the
+/// provider surfaces it. The attestation fields (`aaguid`,
 /// `backupEligible`) are populated on registration and null on sign-in
 /// (an assertion carries no attestation). AAGUID is unverified: a
 /// display hint only, never a trust signal.
@@ -183,7 +184,7 @@ impl PasskeyClient {
         Ok(self.inner.check_availability().await?.into())
     }
 
-    /// Whether this browser advertises WebAuthn immediate mediation: the
+    /// Whether this browser advertises `WebAuthn` immediate mediation: the
     /// silent single-CTA probe (a no-credential sign-in fast-fails with no
     /// UI) works here, so a web host can pick single- vs two-button
     /// onboarding. Web-only and WASM-only: native does the silent probe

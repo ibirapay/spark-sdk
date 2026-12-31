@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+#[allow(clippy::wildcard_imports)]
 use bitcoin::{
     Address, Amount, OutPoint, ScriptBuf, Sequence, Transaction, XOnlyPublicKey,
     hashes::{Hash, sha256},
@@ -77,6 +78,7 @@ pub struct CreateLightningHtlcRefundTxsParams<'a> {
 ///   - `network`: The Bitcoin network to use
 ///   - `apply_fee`: Whether to subtract a fee from the value (using `DEFAULT_FEE_SATS`)
 ///   - `include_anchor`: Whether to include an ephemeral anchor output (for CPFP)
+#[expect(clippy::needless_pass_by_value)]
 fn create_lightning_htlc_tx(
     params: CreateLightningHtlcTxsParams<'_>,
 ) -> Result<Transaction, SignerError> {
@@ -147,6 +149,7 @@ fn create_lightning_htlc_tx(
 /// - `direct_tx`: Only present if `direct_tx` is provided
 /// - `direct_from_cpfp_tx`: Alternative transaction that spends from the CPFP outpoint
 ///   with the direct sequence number
+#[expect(clippy::needless_pass_by_value)]
 pub(crate) fn create_lightning_htlc_refund_txs(
     params: CreateLightningHtlcRefundTxsParams<'_>,
 ) -> Result<RefundTransactions, SignerError> {
@@ -270,15 +273,22 @@ pub fn create_htlc_taproot_address(
 
 /// Creates a hash lock script for an HTLC transaction
 ///
-/// This function builds a script that verifies a SHA256 hash and checks a signature:
-/// `SHA256 <hash> EQUALVERIFY <pubkey> CHECKSIG`
+/// This function builds a script that checks the preimage size, verifies a SHA256 hash and
+/// checks a signature:
+/// `SIZE 32 EQUALVERIFY SHA256 <hash> EQUALVERIFY <pubkey> CHECKSIG`
+///
+/// The size check is BOLT 3's: it limits the preimage to the 32 bytes a Lightning HTLC settles
+/// with, so a preimage revealed on chain can also settle a Lightning HTLC with the same hash.
 ///
 /// # Arguments
 ///
-/// * `hash` - The hash preimage to lock the funds with
+/// * `hash` - The hash the preimage must hash to
 /// * `hash_lock_pubkey` - The public key that can spend the output if the preimage is provided
 pub fn create_hash_lock_script(hash: &sha256::Hash, hash_lock_pubkey: &PublicKey) -> ScriptBuf {
     Builder::new()
+        .push_opcode(OP_SIZE)
+        .push_int(32)
+        .push_opcode(OP_EQUALVERIFY)
         .push_opcode(OP_SHA256)
         .push_slice(hash.to_byte_array())
         .push_opcode(OP_EQUALVERIFY)
@@ -301,10 +311,13 @@ pub fn create_sequence_lock_script(
     sequence_lock_pubkey: &PublicKey,
 ) -> ScriptBuf {
     Builder::new()
-        .push_int(sequence.to_consensus_u32() as i64)
+        .push_int(i64::from(sequence.to_consensus_u32()))
         .push_opcode(OP_CSV)
         .push_opcode(OP_DROP)
         .push_x_only_key(&sequence_lock_pubkey.x_only_public_key().0)
         .push_opcode(OP_CHECKSIG)
         .into_script()
 }
+
+#[cfg(test)]
+mod tests;

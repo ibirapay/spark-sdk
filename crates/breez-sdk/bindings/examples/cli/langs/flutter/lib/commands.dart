@@ -2,33 +2,36 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:args/args.dart';
-import 'package:breez_sdk_spark_flutter/breez_sdk_spark.dart';
+import 'package:breez_sdk_spark_flutter/breez_sdk_spark_dart.dart';
 import 'package:crypto/crypto.dart';
 
 import 'cli.dart';
 import 'serialization.dart';
+import 'token_allowances.dart';
+import 'u128.dart';
 
 /// All top-level command names (used for help text).
 const commandNames = [
   'get-info',
   'get-payment',
+  'fetch-lightning-send-status',
   'sync',
   'list-payments',
   'receive',
   'pay',
   'pay-batch',
+  'pull-payment',
   'lnurl-pay',
   'lnurl-withdraw',
   'lnurl-auth',
   'claim-htlc-payment',
+  'fetch-htlc-payments',
   'claim-deposit',
   'fetch-claim-deposit-quote',
   'parse',
   'refund-deposit',
   'list-unclaimed-deposits',
   'buy-bitcoin',
-  'bridge-from-cash-app',
-  'bridge-to-cash-app',
   'check-lightning-address-available',
   'get-lightning-address',
   'register-lightning-address',
@@ -58,15 +61,27 @@ Map<String, CommandEntry> buildCommandRegistry() {
   return {
     'get-info': CommandEntry('Get balance information', _handleGetInfo),
     'get-payment': CommandEntry('Get the payment with the given ID', _handleGetPayment),
+    'fetch-lightning-send-status': CommandEntry(
+      'Fetch the status of a Lightning payment of a Bolt11 invoice from the operators',
+      _handleFetchLightningSendStatus,
+    ),
     'sync': CommandEntry('Sync wallet state', _handleSync),
     'list-payments': CommandEntry('List payments', _handleListPayments),
     'receive': CommandEntry('Receive a payment', _handleReceive),
     'pay': CommandEntry('Pay the given payment request', _handlePay),
     'pay-batch': CommandEntry('Pay several recipients with one token transaction', _handlePayBatch),
+    'pull-payment': CommandEntry(
+      'Pull a payment from a wallet that granted an allowance',
+      _handlePullPayment,
+    ),
     'lnurl-pay': CommandEntry('Pay using LNURL', _handleLnurlPay),
     'lnurl-withdraw': CommandEntry('Withdraw using LNURL', _handleLnurlWithdraw),
     'lnurl-auth': CommandEntry('Authenticate using LNURL', _handleLnurlAuth),
     'claim-htlc-payment': CommandEntry('Claim an HTLC payment', _handleClaimHtlcPayment),
+    'fetch-htlc-payments': CommandEntry(
+      'Fetch the HTLC payments locked to a payment hash from the operators',
+      _handleFetchHtlcPayments,
+    ),
     'claim-deposit': CommandEntry('Claim an on-chain deposit', _handleClaimDeposit),
     'fetch-claim-deposit-quote': CommandEntry(
       'Quote both ways of claiming a deposit',
@@ -76,14 +91,6 @@ Map<String, CommandEntry> buildCommandRegistry() {
     'refund-deposit': CommandEntry('Refund an on-chain deposit', _handleRefundDeposit),
     'list-unclaimed-deposits': CommandEntry('List unclaimed on-chain deposits', _handleListUnclaimedDeposits),
     'buy-bitcoin': CommandEntry('Buy Bitcoin using an external provider', _handleBuyBitcoin),
-    'bridge-from-cash-app': CommandEntry(
-      'Bridge from Cash App to USDC/USDT on an external chain',
-      _handleBridgeFromCashApp,
-    ),
-    'bridge-to-cash-app': CommandEntry(
-      'Bridge USDC/USDT from an external chain to a Cash App user',
-      _handleBridgeToCashApp,
-    ),
     'check-lightning-address-available': CommandEntry(
       'Check if a lightning address username is available',
       _handleCheckLightningAddressAvailable,
@@ -174,6 +181,20 @@ Future<void> _handleGetPayment(BreezSdk sdk, TokenIssuer tokenIssuer, List<Strin
   printValue(result);
 }
 
+// --- fetch-lightning-send-status ---
+
+Future<void> _handleFetchLightningSendStatus(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
+  if (args.isEmpty || args.first == 'help' || args.first == '--help') {
+    print('Usage: fetch-lightning-send-status <invoice>');
+    return;
+  }
+  final invoice = args.first;
+  final result = await sdk.fetchLightningSendStatus(
+    request: FetchLightningSendStatusRequest(invoice: invoice),
+  );
+  printValue(result);
+}
+
 // --- sync ---
 
 Future<void> _handleSync(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
@@ -234,19 +255,18 @@ TokenTransactionType? _parseTxType(String s) {
 }
 
 Future<void> _handleListPayments(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('list-payments')
-        ..addMultiOption('type-filter', abbr: 't')
-        ..addMultiOption('status-filter', abbr: 's')
-        ..addOption('asset-filter', abbr: 'a')
-        ..addMultiOption('spark-htlc-status-filter')
-        ..addOption('tx-hash')
-        ..addOption('tx-type')
-        ..addOption('from-timestamp')
-        ..addOption('to-timestamp')
-        ..addOption('limit', abbr: 'l', defaultsTo: '10')
-        ..addOption('offset', abbr: 'o', defaultsTo: '0')
-        ..addOption('sort-ascending');
+  final parser = _parser('list-payments')
+    ..addMultiOption('type-filter', abbr: 't')
+    ..addMultiOption('status-filter', abbr: 's')
+    ..addOption('asset-filter', abbr: 'a')
+    ..addMultiOption('spark-htlc-status-filter')
+    ..addOption('tx-hash')
+    ..addOption('tx-type')
+    ..addOption('from-timestamp')
+    ..addOption('to-timestamp')
+    ..addOption('limit', abbr: 'l', defaultsTo: '10')
+    ..addOption('offset', abbr: 'o', defaultsTo: '0')
+    ..addOption('sort-ascending');
   final results = _parseArgs(parser, args, 'list-payments [options]');
   if (results == null) return;
 
@@ -266,9 +286,9 @@ Future<void> _handleListPayments(BreezSdk sdk, TokenIssuer tokenIssuer, List<Str
   final assetFilterStr = results.option('asset-filter');
   if (assetFilterStr != null) {
     if (assetFilterStr.toLowerCase() == 'bitcoin') {
-      assetFilter = AssetFilter.bitcoin();
+      assetFilter = BitcoinAssetFilter();
     } else {
-      assetFilter = AssetFilter.token(tokenIdentifier: assetFilterStr);
+      assetFilter = TokenAssetFilter(assetFilterStr);
     }
   }
 
@@ -277,18 +297,22 @@ Future<void> _handleListPayments(BreezSdk sdk, TokenIssuer tokenIssuer, List<Str
   if (htlcStatusValues.isNotEmpty) {
     final statuses = htlcStatusValues.map(_parseHtlcStatus).whereType<SparkHtlcStatus>().toList();
     if (statuses.isNotEmpty) {
-      paymentDetailsFilter.add(PaymentDetailsFilter.spark(htlcStatus: statuses));
+      paymentDetailsFilter.add(SparkPaymentDetailsFilter(htlcStatus: statuses, conversionRefundNeeded: null));
     }
   }
   final txHash = results.option('tx-hash');
   if (txHash != null) {
-    paymentDetailsFilter.add(PaymentDetailsFilter.token(txHash: txHash));
+    paymentDetailsFilter.add(
+      TokenPaymentDetailsFilter(conversionRefundNeeded: null, txHash: txHash, txType: null),
+    );
   }
   final txTypeStr = results.option('tx-type');
   if (txTypeStr != null) {
     final txType = _parseTxType(txTypeStr);
     if (txType != null) {
-      paymentDetailsFilter.add(PaymentDetailsFilter.token(txType: txType));
+      paymentDetailsFilter.add(
+        TokenPaymentDetailsFilter(conversionRefundNeeded: null, txHash: null, txType: txType),
+      );
     }
   }
 
@@ -314,32 +338,33 @@ Future<void> _handleListPayments(BreezSdk sdk, TokenIssuer tokenIssuer, List<Str
 // --- receive ---
 
 Future<void> _handleReceive(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('receive')
-        ..addOption(
-          'method',
-          abbr: 'm',
-          mandatory: true,
-          help: 'sparkaddress, sparkinvoice, bitcoin, bolt11, crosschain',
-        )
-        ..addOption('description', abbr: 'd')
-        ..addOption('amount', abbr: 'a')
-        ..addOption('token-identifier', abbr: 't')
-        ..addOption('expiry-secs', abbr: 'e')
-        ..addOption('sender-public-key', abbr: 's')
-        ..addFlag('hodl', defaultsTo: false)
-        ..addFlag('new-address', defaultsTo: false, help: 'Get a new bitcoin deposit address')
-        ..addOption(
-          'cross-chain-max-slippage-bps',
-          help: 'Max slippage in bps for cross-chain receives (10..500)',
-        )
-        ..addFlag('cross-chain-fees-included', defaultsTo: false, help: 'Deduct fees from the amount')
-        ..addOption('cross-chain-target-overpay-bps', help: 'Overpay buffer in bps (0..500)')
-        ..addFlag(
-          'cross-chain-to-bitcoin',
-          defaultsTo: false,
-          help: 'Deliver cross-chain receive as Bitcoin',
-        );
+  final parser = _parser('receive')
+    ..addOption(
+      'method',
+      abbr: 'm',
+      mandatory: true,
+      help: 'sparkaddress, sparkinvoice, bitcoin, bolt11, crosschain',
+    )
+    ..addOption('description', abbr: 'd')
+    ..addOption('amount', abbr: 'a')
+    ..addOption('token-identifier', abbr: 't')
+    ..addOption('expiry-secs', abbr: 'e')
+    ..addOption('sender-public-key', abbr: 's')
+    ..addFlag('hodl', defaultsTo: false)
+    ..addOption('preimage', help: 'Preimage (hex) for the bolt11 invoice (conflicts with --hodl)')
+    ..addOption(
+      'description-hash',
+      help: 'Description hash (hex SHA-256) for the bolt11 invoice (conflicts with -d)',
+    )
+    ..addFlag('new-address', defaultsTo: false, help: 'Get a new bitcoin deposit address')
+    ..addOption(
+      'cross-chain-max-slippage-bps',
+      help: 'Max slippage in bps for cross-chain receives (10..500)',
+    )
+    ..addFlag('cross-chain-fees-included', defaultsTo: false, help: 'Deduct fees from the amount')
+    ..addOption('cross-chain-target-overpay-bps', help: 'Overpay buffer in bps (0..500)')
+    ..addFlag('cross-chain-to-bitcoin', defaultsTo: false, help: 'Deliver cross-chain receive as Bitcoin')
+    ..addOption('cross-chain-refund-address', help: "Payer's address on the route's chain for refunds");
   final results = _parseArgs(parser, args, 'receive -m <method> [options]');
   if (results == null) return;
 
@@ -352,26 +377,36 @@ Future<void> _handleReceive(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> 
   final expirySecs = expirySecsStr != null ? int.parse(expirySecsStr) : null;
   final senderPublicKey = results.option('sender-public-key');
   final hodl = results.flag('hodl');
+  final callerPreimage = results.option('preimage');
+  if (hodl && callerPreimage != null) {
+    print('--hodl and --preimage conflict: use one or the other');
+    return;
+  }
+  final descriptionHash = results.option('description-hash');
+  if (description != null && descriptionHash != null) {
+    print('--description and --description-hash conflict: use one or the other');
+    return;
+  }
   final newAddress = results.flag('new-address');
 
   ReceivePaymentMethod paymentMethod;
   switch (method) {
     case 'sparkaddress':
-      paymentMethod = ReceivePaymentMethod.sparkAddress();
+      paymentMethod = SparkAddressReceivePaymentMethod();
     case 'sparkinvoice':
       BigInt? expiryTime;
       if (expirySecs != null) {
         expiryTime = BigInt.from(DateTime.now().millisecondsSinceEpoch ~/ 1000 + expirySecs);
       }
-      paymentMethod = ReceivePaymentMethod.sparkInvoice(
-        amount: amount,
+      paymentMethod = SparkInvoiceReceivePaymentMethod(
+        amount: amountStr != null ? parseU128(amountStr) : null,
         tokenIdentifier: tokenIdentifier,
         expiryTime: expiryTime,
         description: description,
         senderPublicKey: senderPublicKey,
       );
     case 'bitcoin':
-      paymentMethod = ReceivePaymentMethod.bitcoinAddress(newAddress: newAddress);
+      paymentMethod = BitcoinAddressReceivePaymentMethod(newAddress);
     case 'bolt11':
       String? paymentHash;
       if (hodl) {
@@ -386,12 +421,16 @@ Future<void> _handleReceive(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> 
         print('Payment hash: $paymentHash');
         print('Save the preimage! Use `claim-htlc-payment` with it to settle.');
       }
-      paymentMethod = ReceivePaymentMethod.bolt11Invoice(
-        description: description ?? '',
+      final Bolt11InvoiceDescription invoiceDescription = descriptionHash != null
+          ? HashBolt11InvoiceDescription(descriptionHash)
+          : MemoBolt11InvoiceDescription(description ?? '');
+      paymentMethod = Bolt11InvoiceReceivePaymentMethod(
+        description: invoiceDescription,
         amountSats: amount,
         expirySecs: expirySecs,
         paymentHash: paymentHash,
         receiverIdentityPublicKey: null,
+        preimage: callerPreimage,
       );
     case 'crosschain':
       if (amount == null) {
@@ -405,7 +444,7 @@ Future<void> _handleReceive(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> 
       }
       final route = await _selectCrossChainRoute(
         sdk,
-        CrossChainRouteFilter.receive(contractAddress: null, deliveryMethod: null),
+        ReceiveCrossChainRouteFilter(contractAddress: null, deliveryMethod: null),
       );
       if (route == null) return;
       final crossChainFeesIncluded = results.flag('cross-chain-fees-included');
@@ -414,19 +453,21 @@ Future<void> _handleReceive(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> 
       final maxSlippageBps = maxSlippageBpsStr != null ? int.parse(maxSlippageBpsStr) : null;
       final targetOverpayBpsStr = results.option('cross-chain-target-overpay-bps');
       final targetOverpayBps = targetOverpayBpsStr != null ? int.parse(targetOverpayBpsStr) : null;
+      final crossChainRefundAddress = results.option('cross-chain-refund-address');
       SparkAsset? destination;
       if (crossChainToBitcoin) {
-        destination = SparkAsset.bitcoin();
+        destination = BitcoinSparkAsset();
       } else if (tokenIdentifier != null) {
-        destination = SparkAsset.token(tokenIdentifier: tokenIdentifier);
+        destination = TokenSparkAsset(tokenIdentifier);
       }
-      paymentMethod = ReceivePaymentMethod.crossChain(
+      paymentMethod = CrossChainReceivePaymentMethod(
         route: route,
-        amount: amount,
+        amount: parseU128(amountStr!),
         destination: destination,
         feeMode: feeMode,
         maxSlippageBps: maxSlippageBps,
         targetOverpayBps: targetOverpayBps,
+        refundAddress: crossChainRefundAddress,
       );
     default:
       print('Invalid payment method: $method');
@@ -445,23 +486,22 @@ Future<void> _handleReceive(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> 
 // --- pay ---
 
 Future<void> _handlePay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('pay')
-        ..addOption('payment-request', abbr: 'r', mandatory: true, help: 'Invoice, address, or LNURL to pay')
-        ..addOption('amount', abbr: 'a')
-        ..addOption('token-identifier', abbr: 't')
-        ..addOption('idempotency-key', abbr: 'i')
-        ..addFlag('from-bitcoin', defaultsTo: false)
-        ..addOption('from-token')
-        ..addOption('convert-max-slippage-bps', abbr: 's')
-        ..addOption('cross-chain-max-slippage-bps')
-        ..addFlag('fees-included', defaultsTo: false);
+  final parser = _parser('pay')
+    ..addOption('payment-request', abbr: 'r', mandatory: true, help: 'Invoice, address, or LNURL to pay')
+    ..addOption('amount', abbr: 'a')
+    ..addOption('token-identifier', abbr: 't')
+    ..addOption('idempotency-key', abbr: 'i')
+    ..addFlag('from-bitcoin', defaultsTo: false)
+    ..addOption('from-token')
+    ..addOption('convert-max-slippage-bps', abbr: 's')
+    ..addOption('cross-chain-max-slippage-bps')
+    ..addFlag('fees-included', defaultsTo: false);
   final results = _parseArgs(parser, args, 'pay -r <request> [options]');
   if (results == null) return;
 
   final paymentRequestInput = results.option('payment-request')!;
   final amountStr = results.option('amount');
-  final amount = amountStr != null ? BigInt.parse(amountStr) : null;
+  final amount = amountStr != null ? parseU128(amountStr) : null;
   final tokenIdentifier = results.option('token-identifier');
   final idempotencyKey = results.option('idempotency-key');
   final fromBitcoin = results.flag('from-bitcoin');
@@ -475,13 +515,13 @@ Future<void> _handlePay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args
   ConversionOptions? conversionOptions;
   if (fromBitcoin) {
     conversionOptions = ConversionOptions(
-      conversionType: ConversionType.fromBitcoin(),
+      conversionType: FromBitcoinConversionType(),
       maxSlippageBps: slippage,
       completionTimeoutSecs: null,
     );
   } else if (fromToken != null) {
     conversionOptions = ConversionOptions(
-      conversionType: ConversionType.toBitcoin(fromTokenIdentifier: fromToken),
+      conversionType: ToBitcoinConversionType(fromToken),
       maxSlippageBps: slippage,
       completionTimeoutSecs: null,
     );
@@ -491,22 +531,22 @@ Future<void> _handlePay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args
 
   PaymentRequest paymentRequest;
   final parsed = await sdk.parse(input: paymentRequestInput);
-  if (parsed is InputType_CrossChainAddress) {
-    final addressDetails = parsed.field0;
+  if (parsed is CrossChainAddressInputType) {
+    final addressDetails = parsed.v0;
     final address = addressDetails.address;
     final route = await _selectCrossChainRoute(
       sdk,
-      CrossChainRouteFilter.send(addressDetails: addressDetails, deliveryMethod: null),
+      SendCrossChainRouteFilter(addressDetails: addressDetails, deliveryMethod: null),
     );
     if (route == null) return;
-    paymentRequest = PaymentRequest.crossChain(
+    paymentRequest = CrossChainPaymentRequest(
       address: address,
       route: route,
       maxSlippageBps: crossChainSlippage,
       targetOverpayBps: null,
     );
   } else {
-    paymentRequest = PaymentRequest.input(input: paymentRequestInput);
+    paymentRequest = InputPaymentRequest(paymentRequestInput);
   }
 
   final prepareResponse = await sdk.prepareSendPayment(
@@ -521,23 +561,26 @@ Future<void> _handlePay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args
 
   if (prepareResponse.conversionEstimate != null) {
     final est = prepareResponse.conversionEstimate!;
-    final inUnits = est.options.conversionType is ConversionType_FromBitcoin ? 'sats' : 'token base units';
-    final outUnits = est.options.conversionType is ConversionType_FromBitcoin ? 'token base units' : 'sats';
+    final inUnits = est.options.conversionType is FromBitcoinConversionType ? 'sats' : 'token base units';
+    final outUnits = est.options.conversionType is FromBitcoinConversionType ? 'token base units' : 'sats';
     print(
       'Estimated conversion from ${est.amountIn} $inUnits to ${est.amountOut} $outUnits '
       'with a ${est.fee} token base units fee',
     );
-    final answer = prompt('Do you want to continue (y/n): ', defaultValue: 'y');
+    final answer = await prompt('Do you want to continue (y/n): ', defaultValue: 'y');
     if (answer.toLowerCase() != 'y') {
       print('Payment cancelled');
       return;
     }
   }
 
-  if (prepareResponse.paymentMethod is SendPaymentMethod_CrossChainAddress) {
-    final cc = prepareResponse.paymentMethod as SendPaymentMethod_CrossChainAddress;
+  final paymentMethod = prepareResponse.paymentMethod;
+  if (paymentMethod is CrossChainAddressSendPaymentMethod) {
+    final cc = paymentMethod;
     final serviceFeeDenom = _serviceFeeDenomination(cc.serviceFeeAsset, cc.serviceFeeAssetDecimals);
-    final denomination = tokenIdentifier != null ? 'token base units' : 'sats';
+    final denomination = tokenIdentifier != null || prepareResponse.tokenIdentifier != null
+        ? 'token base units'
+        : 'sats';
     print(
       'Cross-chain send: ${cc.amountIn} $denomination '
       '(~${cc.assetAmountIn} ${cc.route.asset}) '
@@ -547,14 +590,14 @@ Future<void> _handlePay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args
     print('Fee (total, in ${cc.route.asset}): ${cc.feeAmount}');
     print('Service fee: ${cc.serviceFeeAmount} $serviceFeeDenom');
     print('Source transfer fee: ${cc.sourceTransferFeeSats} sats');
-    final answer = prompt('Do you want to continue (y/n): ', defaultValue: 'y');
+    final answer = await prompt('Do you want to continue (y/n): ', defaultValue: 'y');
     if (answer.toLowerCase() != 'y') {
       print('Payment cancelled');
       return;
     }
   }
 
-  final paymentOptions = _readPaymentOptions(prepareResponse.paymentMethod);
+  final paymentOptions = await _readPaymentOptions(paymentMethod);
 
   final sendResponse = await sdk.sendPayment(
     request: SendPaymentRequest(
@@ -576,9 +619,9 @@ BatchRecipient? _parseBatchRecipient(String s) {
     return null;
   }
 
-  BigInt? amount;
+  U128? amount;
   if (parts.length > 1 && parts[1].isNotEmpty) {
-    final parsed = BigInt.tryParse(parts[1]);
+    final parsed = tryParseU128(parts[1]);
     if (parsed == null) {
       print("Invalid amount '${parts[1]}': must be a valid number");
       return null;
@@ -626,7 +669,7 @@ Future<void> _handlePayBatch(BreezSdk sdk, TokenIssuer tokenIssuer, List<String>
     final asset = total.tokenIdentifier ?? 'sats';
     print('Sending ${total.amount} base units of $asset');
   }
-  final answer = prompt('Do you want to continue (y/n): ', defaultValue: 'y');
+  final answer = await prompt('Do you want to continue (y/n): ', defaultValue: 'y');
   if (answer.toLowerCase() != 'y') {
     print('Payment cancelled');
     return;
@@ -636,18 +679,94 @@ Future<void> _handlePayBatch(BreezSdk sdk, TokenIssuer tokenIssuer, List<String>
   printValue(response.payments);
 }
 
+// --- pull-payment ---
+
+PullReceiver? _parsePullReceiver(String s) {
+  final colonIdx = s.lastIndexOf(':');
+  if (colonIdx < 0) {
+    final amount = tryParseU128(s);
+    if (amount == null) {
+      print("Invalid receiver '$s': expected an amount or 'address:amount'");
+      return null;
+    }
+    return PullReceiver(receiverAddress: null, amount: amount);
+  }
+  final address = s.substring(0, colonIdx);
+  final amountStr = s.substring(colonIdx + 1);
+  final amount = tryParseU128(amountStr);
+  if (amount == null) {
+    print("Invalid amount in receiver '$s'");
+    return null;
+  }
+  return PullReceiver(receiverAddress: address.isNotEmpty ? address : null, amount: amount);
+}
+
+Future<void> _handlePullPayment(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
+  final parser = _parser('pull-payment')
+    ..addMultiOption('receiver', abbr: 'r', help: 'amount or address:amount (repeatable)');
+  final results = _parseArgs(
+    parser,
+    args,
+    'pull-payment <payer_address> <token_identifier> -r <receiver> [-r <receiver>...]',
+  );
+  if (results == null) return;
+
+  if (results.rest.length < 2) {
+    print('Usage: pull-payment <payer_address> <token_identifier> -r <receiver> [-r <receiver>...]');
+    return;
+  }
+  final payerAddress = results.rest[0];
+  final tokenIdentifier = results.rest[1];
+
+  final receiverStrs = results.multiOption('receiver');
+  if (receiverStrs.isEmpty) {
+    print('At least one --receiver (-r) is required');
+    return;
+  }
+
+  final receivers = <PullReceiver>[];
+  for (final s in receiverStrs) {
+    final r = _parsePullReceiver(s);
+    if (r == null) return;
+    receivers.add(r);
+  }
+
+  final prepareResponse = await sdk.preparePullPayment(
+    request: PreparePullPaymentRequest(
+      payerAddress: payerAddress,
+      tokenIdentifier: tokenIdentifier,
+      receivers: receivers,
+    ),
+  );
+
+  print(
+    'Pulling ${prepareResponse.amount} base units of ${prepareResponse.tokenIdentifier} '
+    'from ${prepareResponse.payerAddress}',
+  );
+  for (final receiver in prepareResponse.receivers) {
+    print('  ${receiver.amount} to ${receiver.receiverAddress ?? ''}');
+  }
+  final answer = await prompt('Do you want to continue (y/n): ', defaultValue: 'y');
+  if (answer.toLowerCase() != 'y') {
+    print('Pull cancelled');
+    return;
+  }
+
+  final response = await pullUntilSettled(sdk, prepareResponse);
+  printValue(response);
+}
+
 // --- lnurl-pay ---
 
 Future<void> _handleLnurlPay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('lnurl-pay')
-        ..addOption('comment', abbr: 'c')
-        ..addOption('validate', abbr: 'v')
-        ..addOption('idempotency-key', abbr: 'i')
-        ..addOption('token-identifier', abbr: 't')
-        ..addOption('from-token')
-        ..addOption('convert-max-slippage-bps', abbr: 's')
-        ..addFlag('fees-included', defaultsTo: false);
+  final parser = _parser('lnurl-pay')
+    ..addOption('comment', abbr: 'c')
+    ..addOption('validate', abbr: 'v')
+    ..addOption('idempotency-key', abbr: 'i')
+    ..addOption('token-identifier', abbr: 't')
+    ..addOption('from-token')
+    ..addOption('convert-max-slippage-bps', abbr: 's')
+    ..addFlag('fees-included', defaultsTo: false);
   final results = _parseArgs(parser, args, 'lnurl-pay <lnurl-or-address> [options]');
   if (results == null) return;
 
@@ -667,7 +786,7 @@ Future<void> _handleLnurlPay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String>
   ConversionOptions? conversionOptions;
   if (fromToken != null) {
     conversionOptions = ConversionOptions(
-      conversionType: ConversionType.toBitcoin(fromTokenIdentifier: fromToken),
+      conversionType: ToBitcoinConversionType(fromToken),
       maxSlippageBps: slippage,
       completionTimeoutSecs: null,
     );
@@ -678,10 +797,10 @@ Future<void> _handleLnurlPay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String>
   final parsed = await sdk.parse(input: lnurl);
 
   LnurlPayRequestDetails payRequest;
-  if (parsed is InputType_LightningAddress) {
-    payRequest = parsed.field0.payRequest;
-  } else if (parsed is InputType_LnurlPay) {
-    payRequest = parsed.field0;
+  if (parsed is LightningAddressInputType) {
+    payRequest = parsed.v0.payRequest;
+  } else if (parsed is LnurlPayInputType) {
+    payRequest = parsed.v0;
   } else {
     print('Invalid input: expected LNURL-pay or Lightning address');
     return;
@@ -690,16 +809,13 @@ Future<void> _handleLnurlPay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String>
   final k = BigInt.from(1000);
   final minSendable = (payRequest.minSendable + k - BigInt.one) ~/ k;
   final maxSendable = payRequest.maxSendable ~/ k;
-  final promptText =
-      tokenIdentifier == null
-          ? 'Amount to pay (min $minSendable sat, max $maxSendable sat): '
-          : 'Amount to pay (min $minSendable sat, max $maxSendable sat) in token base units: ';
-  final amountStr = prompt(promptText);
-  final amountSats = BigInt.parse(amountStr);
-
+  final promptText = tokenIdentifier == null
+      ? 'Amount to pay (min $minSendable sat, max $maxSendable sat): '
+      : 'Amount to pay (min $minSendable sat, max $maxSendable sat) in token base units: ';
+  final amountStr = await prompt(promptText);
   final prepareResponse = await sdk.prepareLnurlPay(
     request: PrepareLnurlPayRequest(
-      amount: amountSats,
+      amount: parseU128(amountStr),
       comment: results.option('comment'),
       payRequest: payRequest,
       validateSuccessActionUrl: _parseBool(results.option('validate')),
@@ -714,7 +830,7 @@ Future<void> _handleLnurlPay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String>
     print(
       'Estimated conversion of ${est.amountIn} token base units → ${est.amountOut} sats with a ${est.fee} token base units fee',
     );
-    final answer = prompt('Do you want to continue (y/n): ', defaultValue: 'y');
+    final answer = await prompt('Do you want to continue (y/n): ', defaultValue: 'y');
     if (answer.toLowerCase() != 'y') {
       print('Payment cancelled');
       return;
@@ -722,7 +838,7 @@ Future<void> _handleLnurlPay(BreezSdk sdk, TokenIssuer tokenIssuer, List<String>
   }
 
   printValue(prepareResponse);
-  final answer = prompt('Do you want to continue? (y/n): ', defaultValue: 'y');
+  final answer = await prompt('Do you want to continue? (y/n): ', defaultValue: 'y');
   if (answer.toLowerCase() != 'y') return;
 
   final result = await sdk.lnurlPay(
@@ -751,16 +867,16 @@ Future<void> _handleLnurlWithdraw(BreezSdk sdk, TokenIssuer tokenIssuer, List<St
 
   final parsed = await sdk.parse(input: lnurl);
 
-  if (parsed is! InputType_LnurlWithdraw) {
+  if (parsed is! LnurlWithdrawInputType) {
     print('Invalid input: expected LNURL-withdraw');
     return;
   }
 
-  final withdrawRequest = parsed.field0;
+  final withdrawRequest = parsed.v0;
   final k = BigInt.from(1000);
   final minWithdrawable = (withdrawRequest.minWithdrawable + k - BigInt.one) ~/ k;
   final maxWithdrawable = withdrawRequest.maxWithdrawable ~/ k;
-  final amountStr = prompt('Amount to withdraw (min $minWithdrawable sat, max $maxWithdrawable sat): ');
+  final amountStr = await prompt('Amount to withdraw (min $minWithdrawable sat, max $maxWithdrawable sat): ');
   final amountSats = BigInt.parse(amountStr);
 
   final result = await sdk.lnurlWithdraw(
@@ -784,14 +900,14 @@ Future<void> _handleLnurlAuth(BreezSdk sdk, TokenIssuer tokenIssuer, List<String
 
   final parsed = await sdk.parse(input: lnurl);
 
-  if (parsed is! InputType_LnurlAuth) {
+  if (parsed is! LnurlAuthInputType) {
     print('Invalid input: expected LNURL-auth');
     return;
   }
 
-  final authRequest = parsed.field0;
+  final authRequest = parsed.v0;
   final action = authRequest.action ?? 'auth';
-  final answer = prompt(
+  final answer = await prompt(
     'Authenticate with ${authRequest.domain} (action: $action)? (y/n): ',
     defaultValue: 'y',
   );
@@ -804,24 +920,54 @@ Future<void> _handleLnurlAuth(BreezSdk sdk, TokenIssuer tokenIssuer, List<String
 // --- claim-htlc-payment ---
 
 Future<void> _handleClaimHtlcPayment(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  if (args.isEmpty || args.first == 'help' || args.first == '--help') {
-    print('Usage: claim-htlc-payment <preimage>');
+  final parser = _parser('claim-htlc-payment')
+    ..addOption('transfer-id', help: 'The ID of the payment to claim')
+    ..addOption('min-amount-sats', help: 'The least the HTLC has to lock, in sats');
+  final results = _parseArgs(
+    parser,
+    args,
+    'claim-htlc-payment <preimage> [--transfer-id <id>] [--min-amount-sats <sats>]',
+  );
+  if (results == null) return;
+
+  if (results.rest.isEmpty) {
+    print('Usage: claim-htlc-payment <preimage> [--transfer-id <id>] [--min-amount-sats <sats>]');
     return;
   }
-  final preimage = args.first;
-  final result = await sdk.claimHtlcPayment(request: ClaimHtlcPaymentRequest(preimage: preimage));
+  final preimage = results.rest.first;
+  final transferId = results.option('transfer-id');
+  final minAmountStr = results.option('min-amount-sats');
+  final minAmountSats = minAmountStr != null ? BigInt.parse(minAmountStr) : null;
+  final result = await sdk.claimHtlcPayment(
+    request: ClaimHtlcPaymentRequest(
+      preimage: preimage,
+      transferId: transferId,
+      minAmountSats: minAmountSats,
+    ),
+  );
   printValue(result.payment);
+}
+
+// --- fetch-htlc-payments ---
+
+Future<void> _handleFetchHtlcPayments(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
+  if (args.isEmpty || args.first == 'help' || args.first == '--help') {
+    print('Usage: fetch-htlc-payments <payment_hash>');
+    return;
+  }
+  final paymentHash = args.first;
+  final result = await sdk.fetchHtlcPayments(request: FetchHtlcPaymentsRequest(paymentHash: paymentHash));
+  printValue(result);
 }
 
 // --- claim-deposit ---
 
 Future<void> _handleClaimDeposit(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('claim-deposit')
-        ..addOption('fee-sat')
-        ..addOption('sat-per-vbyte')
-        ..addOption('recommended-fee-leeway')
-        ..addOption('proportional-ppm');
+  final parser = _parser('claim-deposit')
+    ..addOption('fee-sat')
+    ..addOption('sat-per-vbyte')
+    ..addOption('recommended-fee-leeway')
+    ..addOption('proportional-ppm');
   final results = _parseArgs(parser, args, 'claim-deposit <txid> <vout> [options]');
   if (results == null) return;
 
@@ -838,31 +984,34 @@ Future<void> _handleClaimDeposit(BreezSdk sdk, TokenIssuer tokenIssuer, List<Str
   final proportionalPpmStr = results.option('proportional-ppm');
   final proportionalPpm = proportionalPpmStr != null ? int.parse(proportionalPpmStr) : null;
 
-  if (proportionalPpm != null && satPerVbyteStr == null && leewayStr == null) {
-    print('proportional_ppm requires sat_per_vbyte or recommended_fee_leeway');
+  MaxOnchainFee? onchain;
+  BigInt? fixedSats;
+  if (satPerVbyteStr != null && leewayStr != null) {
+    print('Cannot specify both sat_per_vbyte and recommended_fee_leeway');
+    return;
+  } else if (satPerVbyteStr != null) {
+    onchain = RateMaxOnchainFee(BigInt.parse(satPerVbyteStr));
+    fixedSats = feeSatStr != null ? BigInt.parse(feeSatStr) : null;
+  } else if (leewayStr != null) {
+    onchain = NetworkRecommendedMaxOnchainFee(BigInt.parse(leewayStr));
+    fixedSats = feeSatStr != null ? BigInt.parse(feeSatStr) : null;
+  } else if (feeSatStr != null) {
+    onchain = FixedMaxOnchainFee(BigInt.parse(feeSatStr));
+  }
+
+  if (onchain == null && proportionalPpm != null) {
+    print('proportional_ppm requires fee_sat, sat_per_vbyte or recommended_fee_leeway');
     return;
   }
 
   MaxFee? maxFee;
-  if (leewayStr != null) {
-    if (feeSatStr != null || satPerVbyteStr != null) {
-      print('Cannot specify fee_sat or sat_per_vbyte when using recommended fee');
-      return;
-    }
-    maxFee = MaxFee.networkRecommended(
-      leewaySatPerVbyte: BigInt.parse(leewayStr),
-      proportionalPpm: proportionalPpm,
-    );
-  } else if (feeSatStr != null && satPerVbyteStr != null) {
-    print('Cannot specify both fee_sat and sat_per_vbyte');
-    return;
-  } else if (feeSatStr != null) {
-    maxFee = MaxFee.fixed(amount: BigInt.parse(feeSatStr));
-  } else if (satPerVbyteStr != null) {
-    maxFee = MaxFee.rate(satPerVbyte: BigInt.parse(satPerVbyteStr), proportionalPpm: proportionalPpm);
+  if (onchain != null) {
+    maxFee = MaxFee(onchain: onchain, proportionalPpm: proportionalPpm, fixedSats: fixedSats);
   }
 
-  final result = await sdk.claimDeposit(request: ClaimDepositRequest(txid: txid, vout: vout, maxFee: maxFee));
+  final result = await sdk.claimDeposit(
+    request: ClaimDepositRequest(txid: txid, vout: vout, maxFee: maxFee),
+  );
   printValue(result);
 }
 
@@ -901,10 +1050,9 @@ Future<void> _handleParse(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> ar
 // --- refund-deposit ---
 
 Future<void> _handleRefundDeposit(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('refund-deposit')
-        ..addOption('fee-sat')
-        ..addOption('sat-per-vbyte');
+  final parser = _parser('refund-deposit')
+    ..addOption('fee-sat')
+    ..addOption('sat-per-vbyte');
   final results = _parseArgs(parser, args, 'refund-deposit <txid> <vout> <address> [options]');
   if (results == null) return;
 
@@ -926,9 +1074,9 @@ Future<void> _handleRefundDeposit(BreezSdk sdk, TokenIssuer tokenIssuer, List<St
 
   Fee fee;
   if (feeSatStr != null) {
-    fee = Fee.fixed(amount: BigInt.parse(feeSatStr));
+    fee = FixedFee(BigInt.parse(feeSatStr));
   } else if (satPerVbyteStr != null) {
-    fee = Fee.rate(satPerVbyte: BigInt.parse(satPerVbyteStr));
+    fee = RateFee(BigInt.parse(satPerVbyteStr));
   } else {
     print('Must specify either --fee-sat or --sat-per-vbyte');
     return;
@@ -950,17 +1098,14 @@ Future<void> _handleListUnclaimedDeposits(BreezSdk sdk, TokenIssuer tokenIssuer,
 // --- buy-bitcoin ---
 
 Future<void> _handleBuyBitcoin(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('buy-bitcoin')
-        ..addOption('provider', defaultsTo: 'moonpay', help: 'Provider: moonpay (default) or cashapp')
-        ..addOption('amount-sat', help: 'Amount in satoshis')
-        ..addOption('amount', help: 'USDC amount in 6-decimal base units (MoonPay cross-chain)')
-        ..addFlag(
-          'fees-included',
-          defaultsTo: false,
-          help: 'Deduct fee from --amount instead of adding on top',
-        )
-        ..addOption('redirect-url', help: 'Redirect URL after purchase (MoonPay only)');
+  final parser = _parser('buy-bitcoin')
+    ..addOption('provider', defaultsTo: 'moonpay', help: 'Provider: moonpay (default), cashapp or mtpelerin')
+    ..addOption('amount-sat', help: 'Amount in satoshis')
+    ..addOption('amount', help: 'USDC amount in 6-decimal base units (MoonPay cross-chain)')
+    ..addFlag('fees-included', defaultsTo: false, help: 'Deduct fee from --amount instead of adding on top')
+    ..addOption('source-amount', help: 'Fiat to spend, in whole units of --source-currency (Mt Pelerin only)')
+    ..addOption('source-currency', help: 'Currency of --source-amount, such as EUR (Mt Pelerin only)')
+    ..addOption('redirect-url', help: 'Redirect URL after purchase (MoonPay only)');
   final results = _parseArgs(parser, args, 'buy-bitcoin [options]');
   if (results == null) return;
 
@@ -968,8 +1113,11 @@ Future<void> _handleBuyBitcoin(BreezSdk sdk, TokenIssuer tokenIssuer, List<Strin
   final amountSatStr = results.option('amount-sat');
   final amountSat = amountSatStr != null ? BigInt.parse(amountSatStr) : null;
   final amountStr = results.option('amount');
-  final amount = amountStr != null ? BigInt.parse(amountStr) : null;
+  final amount = amountStr != null ? parseU128(amountStr) : null;
   final feesIncluded = results.flag('fees-included');
+  final sourceAmountStr = results.option('source-amount');
+  final sourceAmount = sourceAmountStr != null ? BigInt.parse(sourceAmountStr) : null;
+  final sourceCurrency = results.option('source-currency');
   final redirectUrl = results.option('redirect-url');
 
   if (amount != null && amountSat != null) {
@@ -980,6 +1128,14 @@ Future<void> _handleBuyBitcoin(BreezSdk sdk, TokenIssuer tokenIssuer, List<Strin
     print('--fees-included requires --amount');
     return;
   }
+  if ((sourceAmount != null) != (sourceCurrency != null)) {
+    print('--source-amount and --source-currency must be specified together');
+    return;
+  }
+  if (sourceAmount != null && (amountSat != null || amount != null)) {
+    print('--source-amount conflicts with --amount-sat and --amount');
+    return;
+  }
 
   BuyBitcoinRequest request;
   switch (provider) {
@@ -988,18 +1144,29 @@ Future<void> _handleBuyBitcoin(BreezSdk sdk, TokenIssuer tokenIssuer, List<Strin
         print('--amount-sat is required when --provider is cashapp');
         return;
       }
-      request = BuyBitcoinRequest_CashApp(amountSats: amountSat);
+      request = CashAppBuyBitcoinRequest(amountSat);
+    case 'mtpelerin' || 'mt_pelerin' || 'mt-pelerin':
+      MtPelerinAmount mtPelerinAmount;
+      if (amountSat != null) {
+        mtPelerinAmount = DestinationMtPelerinAmount(amountSat);
+      } else if (sourceAmount != null && sourceCurrency != null) {
+        mtPelerinAmount = SourceMtPelerinAmount(amount: sourceAmount, currency: sourceCurrency);
+      } else {
+        print('--amount-sat or --source-amount is required when --provider is mtpelerin');
+        return;
+      }
+      request = MtPelerinBuyBitcoinRequest(mtPelerinAmount);
     default:
       MoonpayDelivery? delivery;
       if (amount != null) {
-        delivery = MoonpayDelivery_CrossChain(
+        delivery = CrossChainMoonpayDelivery(
           amount: amount,
           feeMode: feesIncluded ? CrossChainFeeMode.feesIncluded : null,
         );
       } else if (amountSat != null) {
-        delivery = MoonpayDelivery_Bitcoin(amountSat: amountSat);
+        delivery = BitcoinMoonpayDelivery(amountSat);
       }
-      request = BuyBitcoinRequest_Moonpay(delivery: delivery, redirectUrl: redirectUrl);
+      request = MoonpayBuyBitcoinRequest(delivery: delivery, redirectUrl: redirectUrl);
   }
 
   final result = await sdk.buyBitcoin(request: request);
@@ -1007,127 +1174,9 @@ Future<void> _handleBuyBitcoin(BreezSdk sdk, TokenIssuer tokenIssuer, List<Strin
   print(result.url);
   final info = result.crossChainInfo;
   if (info != null) {
-    print('Delivered as USDC on Solana. Quote:');
+    print('Conversion quote:');
     printValue(info);
   }
-}
-
-// --- bridge-from-cash-app ---
-
-Future<void> _handleBridgeFromCashApp(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('bridge-from-cash-app')
-        ..addOption(
-          'amount',
-          mandatory: true,
-          help: 'Amount in stablecoin base units (6 decimals for USDC/USDT)',
-        )
-        ..addFlag('fees-included', defaultsTo: false, help: 'Deduct fees from the amount')
-        ..addOption('max-slippage-bps', help: 'Maximum slippage in basis points');
-  final results = _parseArgs(parser, args, 'bridge-from-cash-app <recipient> --amount <amount> [options]');
-  if (results == null) return;
-
-  if (results.rest.isEmpty) {
-    print('Usage: bridge-from-cash-app <recipient> --amount <amount> [options]');
-    return;
-  }
-  final recipient = results.rest.first;
-  final amount = BigInt.parse(results.option('amount')!);
-  final feesIncluded = results.flag('fees-included');
-  final maxSlippageBpsStr = results.option('max-slippage-bps');
-  final maxSlippageBps = maxSlippageBpsStr != null ? int.parse(maxSlippageBpsStr) : null;
-
-  final parsed = await sdk.parse(input: recipient);
-  if (parsed is! InputType_CrossChainAddress) {
-    print('Recipient must be a cross-chain (EVM/Solana/Tron) address');
-    return;
-  }
-  final addressDetails = parsed.field0;
-  final address = addressDetails.address;
-  final route = await _selectCrossChainRoute(
-    sdk,
-    CrossChainRouteFilter.send(addressDetails: addressDetails, deliveryMethod: DeliveryMethod.lightning),
-  );
-  if (route == null) return;
-
-  final feePolicy = feesIncluded ? FeePolicy.feesIncluded : null;
-
-  final response = await sdk.bridgeFromCashApp(
-    request: BridgeFromCashAppRequest(
-      address: address,
-      route: route,
-      amount: amount,
-      feePolicy: feePolicy,
-      maxSlippageBps: maxSlippageBps,
-    ),
-  );
-  print('Open this URL in a browser to complete the purchase:');
-  print(response.url);
-  print(
-    'Deposit ~${response.amountSats} sats; recipient receives ~${response.estimatedOut} '
-    '${response.asset}, service fee ${response.serviceFeeAmount} '
-    '${_serviceFeeDenomination(response.serviceFeeAsset, response.serviceFeeAssetDecimals)}, expires ${response.expiresAt}',
-  );
-}
-
-// --- bridge-to-cash-app ---
-
-Future<void> _handleBridgeToCashApp(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('bridge-to-cash-app')
-        ..addOption(
-          'amount',
-          mandatory: true,
-          help: 'Amount in stablecoin base units (6 decimals for USDC/USDT)',
-        )
-        ..addOption('refund-address', mandatory: true, help: 'Payer address on the source chain for refunds')
-        ..addFlag('fees-included', defaultsTo: false, help: 'Deduct fees from the amount')
-        ..addOption('max-slippage-bps', help: 'Maximum slippage in basis points');
-  final results = _parseArgs(
-    parser,
-    args,
-    'bridge-to-cash-app <recipient> --amount <amount> --refund-address <addr> [options]',
-  );
-  if (results == null) return;
-
-  if (results.rest.isEmpty) {
-    print('Usage: bridge-to-cash-app <recipient> --amount <amount> --refund-address <addr> [options]');
-    return;
-  }
-  final recipient = results.rest.first;
-  final amount = BigInt.parse(results.option('amount')!);
-  final refundAddress = results.option('refund-address')!;
-  final feesIncluded = results.flag('fees-included');
-  final maxSlippageBpsStr = results.option('max-slippage-bps');
-  final maxSlippageBps = maxSlippageBpsStr != null ? int.parse(maxSlippageBpsStr) : null;
-
-  final route = await _selectCrossChainRoute(
-    sdk,
-    CrossChainRouteFilter.receive(contractAddress: null, deliveryMethod: DeliveryMethod.lightning),
-  );
-  if (route == null) return;
-
-  final feePolicy = feesIncluded ? FeePolicy.feesIncluded : null;
-
-  final response = await sdk.bridgeToCashApp(
-    request: BridgeToCashAppRequest(
-      recipient: recipient,
-      route: route,
-      amount: amount,
-      feePolicy: feePolicy,
-      refundAddress: refundAddress,
-      maxSlippageBps: maxSlippageBps,
-    ),
-  );
-  final info = response.info;
-  print('Ask the payer to pay:');
-  print(response.paymentRequest);
-  print(
-    'Deposit ${info.depositAmount} ${route.asset} on ${route.chain} to ${info.depositAddress}. '
-    'Recipient receives ~${info.expectedReceivedAmount} sats, service fee ${info.serviceFeeAmount} '
-    '${_serviceFeeDenomination(info.serviceFeeAsset, info.serviceFeeAssetDecimals)}, '
-    'expires at ${info.expiresAt}',
-  );
 }
 
 // --- check-lightning-address-available ---
@@ -1195,16 +1244,15 @@ Future<void> _handleClaimLightningAddressTransfer(
   TokenIssuer tokenIssuer,
   List<String> args,
 ) async {
-  final parser =
-      _parser('claim-lightning-address-transfer')
-        ..addOption('from-pubkey', mandatory: true, help: 'Current owner identity pubkey (hex)')
-        ..addOption('from-signature', mandatory: true, help: 'Current owner authorization signature (hex)')
-        ..addOption('from-domain', mandatory: true, help: 'Lightning address domain the authorization is for')
-        ..addOption(
-          'from-timestamp',
-          mandatory: true,
-          help: 'When the authorization was produced (seconds since the Unix epoch)',
-        );
+  final parser = _parser('claim-lightning-address-transfer')
+    ..addOption('from-pubkey', mandatory: true, help: 'Current owner identity pubkey (hex)')
+    ..addOption('from-signature', mandatory: true, help: 'Current owner authorization signature (hex)')
+    ..addOption('from-domain', mandatory: true, help: 'Lightning address domain the authorization is for')
+    ..addOption(
+      'from-timestamp',
+      mandatory: true,
+      help: 'When the authorization was produced (seconds since the Unix epoch)',
+    );
   final results = _parseArgs(
     parser,
     args,
@@ -1298,12 +1346,12 @@ Future<void> _handleFetchConversionLimits(BreezSdk sdk, TokenIssuer tokenIssuer,
   FetchConversionLimitsRequest request;
   if (fromBitcoin) {
     request = FetchConversionLimitsRequest(
-      conversionType: ConversionType.fromBitcoin(),
+      conversionType: FromBitcoinConversionType(),
       tokenIdentifier: tokenIdentifier,
     );
   } else {
     request = FetchConversionLimitsRequest(
-      conversionType: ConversionType.toBitcoin(fromTokenIdentifier: tokenIdentifier),
+      conversionType: ToBitcoinConversionType(tokenIdentifier),
       tokenIdentifier: null,
     );
   }
@@ -1322,11 +1370,10 @@ Future<void> _handleGetUserSettings(BreezSdk sdk, TokenIssuer tokenIssuer, List<
 // --- set-user-settings ---
 
 Future<void> _handleSetUserSettings(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final parser =
-      _parser('set-user-settings')
-        ..addOption('private', abbr: 'p')
-        ..addOption('master-key', abbr: 'm', help: 'Hex encoded public key for master identity')
-        ..addFlag('clear-master-key', defaultsTo: false, help: 'Remove the master identity');
+  final parser = _parser('set-user-settings')
+    ..addOption('private', abbr: 'p')
+    ..addOption('master-key', abbr: 'm', help: 'Hex encoded public key for master identity')
+    ..addFlag('clear-master-key', defaultsTo: false, help: 'Remove the master identity');
   final results = _parseArgs(parser, args, 'set-user-settings [options]');
   if (results == null) return;
 
@@ -1341,9 +1388,9 @@ Future<void> _handleSetUserSettings(BreezSdk sdk, TokenIssuer tokenIssuer, List<
 
   SparkMasterIdentityPublicKey? sparkMasterIdentityPublicKey;
   if (masterKey != null) {
-    sparkMasterIdentityPublicKey = SparkMasterIdentityPublicKey_Set(publicKey: masterKey);
+    sparkMasterIdentityPublicKey = SetSparkMasterIdentityPublicKey(masterKey);
   } else if (clearMasterKey) {
-    sparkMasterIdentityPublicKey = SparkMasterIdentityPublicKey_Unset();
+    sparkMasterIdentityPublicKey = UnsetSparkMasterIdentityPublicKey();
   }
 
   await sdk.updateUserSettings(
@@ -1358,7 +1405,7 @@ Future<void> _handleSetUserSettings(BreezSdk sdk, TokenIssuer tokenIssuer, List<
 // --- get-spark-status ---
 
 Future<void> _handleGetSparkStatus(BreezSdk sdk, TokenIssuer tokenIssuer, List<String> args) async {
-  final result = await getSparkStatus(request: const GetSparkStatusRequest());
+  final result = await getSparkStatus(request: GetSparkStatusRequest());
   printValue(result);
 }
 
@@ -1366,8 +1413,8 @@ Future<void> _handleGetSparkStatus(BreezSdk sdk, TokenIssuer tokenIssuer, List<S
 // read_payment_options — interactive fee/option selection
 // ---------------------------------------------------------------------------
 
-SendPaymentOptions? _readPaymentOptions(SendPaymentMethod paymentMethod) {
-  if (paymentMethod is SendPaymentMethod_BitcoinAddress) {
+Future<SendPaymentOptions?> _readPaymentOptions(SendPaymentMethod paymentMethod) async {
+  if (paymentMethod is BitcoinAddressSendPaymentMethod) {
     final feeQuote = paymentMethod.feeQuote;
     final fastFee = feeQuote.speedFast.userFeeSat + feeQuote.speedFast.l1BroadcastFeeSat;
     final mediumFee = feeQuote.speedMedium.userFeeSat + feeQuote.speedMedium.l1BroadcastFeeSat;
@@ -1376,7 +1423,7 @@ SendPaymentOptions? _readPaymentOptions(SendPaymentMethod paymentMethod) {
     print('1. Fast: $fastFee');
     print('2. Medium: $mediumFee');
     print('3. Slow: $slowFee');
-    final line = prompt('', defaultValue: '1');
+    final line = await prompt('', defaultValue: '1');
     OnchainConfirmationSpeed speed;
     switch (line) {
       case '2':
@@ -1386,30 +1433,32 @@ SendPaymentOptions? _readPaymentOptions(SendPaymentMethod paymentMethod) {
       default:
         speed = OnchainConfirmationSpeed.fast;
     }
-    return SendPaymentOptions.bitcoinAddress(confirmationSpeed: speed);
+    return BitcoinAddressSendPaymentOptions(speed);
   }
 
-  if (paymentMethod is SendPaymentMethod_Bolt11Invoice) {
+  if (paymentMethod is Bolt11InvoiceSendPaymentMethod) {
     if (paymentMethod.sparkTransferFeeSats != null) {
       print('Choose payment option:');
       print('1. Spark transfer fee: ${paymentMethod.sparkTransferFeeSats} sats');
       print('2. Lightning fee: ${paymentMethod.lightningFeeSats} sats');
-      final line = prompt('', defaultValue: '1');
+      final line = await prompt('', defaultValue: '1');
       if (line == '1') {
-        return SendPaymentOptions.bolt11Invoice(preferSpark: true, completionTimeoutSecs: 0);
+        return Bolt11InvoiceSendPaymentOptions(preferSpark: true, completionTimeoutSecs: 0);
       }
     }
-    return SendPaymentOptions.bolt11Invoice(preferSpark: false, completionTimeoutSecs: 0);
+    return Bolt11InvoiceSendPaymentOptions(preferSpark: false, completionTimeoutSecs: 0);
   }
 
-  if (paymentMethod is SendPaymentMethod_SparkAddress) {
+  if (paymentMethod is SparkAddressSendPaymentMethod) {
     // HTLC options are only valid for Bitcoin payments, not token payments
     if (paymentMethod.tokenIdentifier != null) return null;
 
-    final answer = prompt('Do you want to create an HTLC transfer? (y/n)', defaultValue: 'n');
+    final answer = await prompt('Do you want to create an HTLC transfer? (y/n)', defaultValue: 'n');
     if (answer.toLowerCase() != 'y') return null;
 
-    var paymentHash = prompt('Please enter the HTLC payment hash (hex string) or leave empty to generate: ');
+    var paymentHash = await prompt(
+      'Please enter the HTLC payment hash (hex string) or leave empty to generate: ',
+    );
     if (paymentHash.isEmpty) {
       final random = Random.secure();
       final preimageBytes = Uint8List(32);
@@ -1422,15 +1471,15 @@ SendPaymentOptions? _readPaymentOptions(SendPaymentMethod paymentMethod) {
       print('Associated payment hash: $paymentHash');
     }
 
-    final expiryStr = prompt('Please enter the HTLC expiry duration in seconds: ');
+    final expiryStr = await prompt('Please enter the HTLC expiry duration in seconds: ');
     final expiryDurationSecs = BigInt.parse(expiryStr);
 
-    return SendPaymentOptions.sparkAddress(
-      htlcOptions: SparkHtlcOptions(paymentHash: paymentHash, expiryDurationSecs: expiryDurationSecs),
+    return SparkAddressSendPaymentOptions(
+      SparkHtlcOptions(paymentHash: paymentHash, expiryDurationSecs: expiryDurationSecs),
     );
   }
 
-  // SendPaymentMethod_SparkInvoice, SendPaymentMethod_CrossChainAddress
+  // SparkInvoiceSendPaymentMethod, CrossChainAddressSendPaymentMethod
   return null;
 }
 
@@ -1449,7 +1498,8 @@ Future<CrossChainRoutePair?> _selectCrossChainRoute(BreezSdk sdk, CrossChainRout
     final route = routes.first;
     print(
       'Auto-selected route: ${route.asset} on ${route.chain}'
-      '${_maybeTruncateAddress(route.contractAddress)} [${route.provider}]',
+      '${_maybeTruncateAddress(route.contractAddress)} [${route.provider}]'
+      '${_requestedAmountLabel(route)}',
     );
     return route;
   }
@@ -1459,17 +1509,24 @@ Future<CrossChainRoutePair?> _selectCrossChainRoute(BreezSdk sdk, CrossChainRout
     final route = routes[i];
     print(
       '  ${i + 1}. ${route.asset} on ${route.chain}'
-      '${_maybeTruncateAddress(route.contractAddress)} [${route.provider}]',
+      '${_maybeTruncateAddress(route.contractAddress)} [${route.provider}]'
+      '${_requestedAmountLabel(route)}',
     );
   }
 
-  final line = prompt('Select route: ');
+  final line = await prompt('Select route: ');
   final choice = int.tryParse(line.trim());
   if (choice == null || choice < 1 || choice > routes.length) {
     print('Invalid selection');
     return null;
   }
   return routes[choice - 1];
+}
+
+String _requestedAmountLabel(CrossChainRoutePair route) {
+  final requested = route.requestedAmount;
+  if (requested == null) return '';
+  return ', requests $requested base units';
 }
 
 String _maybeTruncateAddress(String? addr) {

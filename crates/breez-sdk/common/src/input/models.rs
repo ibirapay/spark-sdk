@@ -142,7 +142,7 @@ pub enum InputType {
     Bolt12Offer(Bolt12OfferDetails),
     LightningAddress(LightningAddressDetails),
     LnurlPay(LnurlPayRequestDetails),
-    SilentPaymentAddress(SilentPaymentAddressDetails),
+    SilentPaymentAddress(BitcoinAddressDetails),
     LnurlAuth(LnurlAuthRequestDetails),
     Url(String),
     Bip21(Bip21Details),
@@ -154,7 +154,8 @@ pub enum InputType {
 }
 
 /// Cross-chain recipient details returned by `parse()` when the input is
-/// recognized as an EVM / Solana / Tron address or URI.
+/// recognized as an EVM, Solana or Tron address or URI, or a bare XRP or
+/// Zcash transparent address.
 ///
 /// The UI passes these details to `get_cross_chain_routes()` to discover
 /// available routes, then selects one and calls `prepare_send_payment`
@@ -163,15 +164,27 @@ pub enum InputType {
 pub struct CrossChainAddressDetails {
     /// The raw recipient address (e.g. `0xabc...`).
     pub address: String,
-    /// Which address family this belongs to (EVM / Solana / Tron).
+    /// Which address family this belongs to.
     pub address_family: CrossChainAddressFamily,
     /// Token contract / mint address parsed from the URI.
     /// Used to filter routes by matching against `CrossChainRoutePair.contract_address`.
     pub contract_address: Option<String>,
     /// EIP-681 chain ID parsed from `@<chain_id>` suffix.
     pub chain_id: Option<u64>,
-    /// Optional amount parsed from the URI.
-    pub amount: Option<u128>,
+    /// The amount the URI requests. To pay it, leave the amount unset when
+    /// preparing the payment or creating the bridge.
+    pub amount: Option<CrossChainAmount>,
+}
+
+/// An amount requested by a cross-chain URI, in the unit the URI gives it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum CrossChainAmount {
+    /// In the asset's base units, as EIP-681 gives it.
+    BaseUnits { amount: u128 },
+    /// A decimal number of the asset itself (USDC, SOL), as the URI writes it:
+    /// `"5.50"`. Solana Pay and Tron URIs give it, as does an EVM URI's
+    /// `amount=`.
+    Decimal { amount: String },
 }
 
 impl TryFrom<LnurlRequestDetails> for InputType {
@@ -231,13 +244,6 @@ pub struct LightningAddressDetails {
 pub struct PaymentRequestSource {
     pub bip_21_uri: Option<String>,
     pub bip_353_address: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SilentPaymentAddressDetails {
-    pub address: String,
-    pub network: BitcoinNetwork,
-    pub source: PaymentRequestSource,
 }
 
 #[derive(Deserialize, Debug)]

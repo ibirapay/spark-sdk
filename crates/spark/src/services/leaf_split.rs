@@ -466,7 +466,7 @@ impl LeafSplitService {
                 sighash: sighash.to_raw_hash().to_byte_array(),
                 verifying_key,
                 operator_commitments: parsed_result.signing_commitments,
-                adaptor_public_key: None,
+                adaptor: None,
             });
         }
         let shares = self
@@ -511,7 +511,7 @@ impl LeafSplitService {
                     self_commitment: &share.commitment,
                     public_key: &signing_public_key,
                     self_signature: &share.signature_share,
-                    adaptor_public_key: None,
+                    adaptor: None,
                 })?
                 .serialize()
                 .map_err(|_| ServiceError::InvalidSignatureShare)?

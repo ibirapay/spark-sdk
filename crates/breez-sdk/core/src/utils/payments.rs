@@ -37,11 +37,51 @@ pub(crate) async fn record_payment_update(
         }
     };
 
+    if should_emit {
+        fill_success_action_if_completed(storage, &payment).await;
+    }
+
     if emit_event && should_emit {
         get_payment_and_emit_event(storage, event_emitter, payment).await;
         true
     } else {
         false
+    }
+}
+
+/// Fills in the success action of a Lightning send that just reached
+/// completed in storage, wherever it got there from.
+async fn fill_success_action_if_completed(storage: &Arc<dyn Storage>, payment: &Payment) {
+    if is_completed_lightning_send(payment)
+        && let Err(e) = crate::sdk::fill_lnurl_success_action(storage, &payment.id).await
+    {
+        warn!(
+            "Failed to fill the success action of payment {}: {e:?}",
+            payment.id
+        );
+    }
+}
+
+fn is_completed_lightning_send(payment: &Payment) -> bool {
+    payment.payment_type == PaymentType::Send
+        && payment.status == PaymentStatus::Completed
+        && matches!(
+            payment.details,
+            Some(crate::PaymentDetails::Lightning { .. })
+        )
+}
+
+/// Stores a payment the wallet has already sent. A storage failure is logged,
+/// not returned: the funds have moved, and an error would show the caller a
+/// paid send as failed, which a send without an idempotency key would pay
+/// again on retry. The next sync stores the row.
+pub(crate) async fn store_sent_payment(storage: &Arc<dyn Storage>, payment: &Payment) {
+    match storage.apply_payment_update(payment.clone()).await {
+        // A resumed send the provider already paid is stored as completed
+        // here, so a later poll or sync sees no change and never fills it.
+        Ok(true) => fill_success_action_if_completed(storage, payment).await,
+        Ok(false) => {}
+        Err(e) => warn!("Failed to store sent payment {}: {e:?}", payment.id),
     }
 }
 
@@ -319,7 +359,7 @@ pub(crate) async fn update_balances(
 /// and the payment's own conversion info.
 ///
 /// Builds conversions when either:
-/// - `conversion_details` is already set (AMM conversions via stable balance), or
+/// - the payment may have AMM legs linked to it (see [`may_have_amm_children`]), or
 /// - the payment carries cross-chain `ConversionInfo` (Orchestra/Boltz sends)
 pub async fn get_payment_with_conversion_details(
     id: String,
@@ -330,21 +370,33 @@ pub async fn get_payment_with_conversion_details(
     Ok(payment)
 }
 
+/// Whether AMM conversion legs may be linked to this payment as children: it
+/// has a stored conversion status, or it is a receive that is itself the
+/// delivered leg of a conversion (a self-transfer or a stable balance sweep).
+/// The latter takes its status from its own `ConversionInfo::Amm`.
+pub(crate) fn may_have_amm_children(payment: &Payment) -> bool {
+    payment.conversion_details.is_some()
+        || (payment.payment_type == PaymentType::Receive
+            && matches!(
+                extract_conversion_info(payment.details.clone()),
+                Some(ConversionInfo::Amm { .. })
+            ))
+}
+
 /// Enriches a single payment with its conversion details if applicable.
 pub(crate) async fn enrich_payment_conversions(
     payment: &mut Payment,
     storage: &Arc<dyn Storage>,
 ) -> Result<(), SdkError> {
-    let has_conversion_details = payment.conversion_details.is_some();
+    let has_amm_children = may_have_amm_children(payment);
     let has_crosschain_info = extract_conversion_info(payment.details.clone())
         .is_some_and(|info| !matches!(info, ConversionInfo::Amm { .. }));
 
-    if !has_conversion_details && !has_crosschain_info {
+    if !has_amm_children && !has_crosschain_info {
         return Ok(());
     }
 
-    // Fetch child payments if conversion_details is set (AMM case)
-    let child_payments = if has_conversion_details {
+    let child_payments = if has_amm_children {
         let map = storage
             .get_payments_by_parent_ids(vec![payment.id.clone()])
             .await?;
@@ -353,23 +405,45 @@ pub(crate) async fn enrich_payment_conversions(
         None
     };
 
-    let conversions = build_conversions(payment, child_payments.as_deref());
+    apply_conversion_details(payment, child_payments.as_deref());
+    Ok(())
+}
 
-    if !conversions.is_empty() {
-        if let Some(ref mut cd) = payment.conversion_details {
-            cd.conversions = conversions;
-        } else {
-            // Cross-chain send without pre-set conversion_details — derive status from info
-            let status = extract_conversion_info(payment.details.clone())
-                .map_or(ConversionStatus::Completed, |info| info.status().clone());
-            payment.conversion_details = Some(crate::models::ConversionDetails {
-                status,
-                conversions,
-            });
-        }
+/// Sets `payment.conversion_details` from the conversions built for it.
+/// `child_payments` are the AMM legs linked to the payment.
+///
+/// A payment without a stored status takes it from its own conversion info.
+/// A send whose stored status is `Completed` takes the status of a
+/// cross-chain leg that has not completed, since the stored status only
+/// covers the AMM leg that funded it.
+pub(crate) fn apply_conversion_details(payment: &mut Payment, child_payments: Option<&[Payment]>) {
+    let conversions = build_conversions(payment, child_payments);
+    if conversions.is_empty() {
+        return;
     }
 
-    Ok(())
+    let crosschain_status = conversions
+        .iter()
+        .find(|c| c.provider != crate::models::ConversionProvider::Amm)
+        .map(|c| c.status.clone());
+    let is_send = payment.payment_type == PaymentType::Send;
+
+    if let Some(ref mut cd) = payment.conversion_details {
+        cd.conversions = conversions;
+        if is_send
+            && cd.status == ConversionStatus::Completed
+            && let Some(status) = crosschain_status
+        {
+            cd.status = status;
+        }
+    } else {
+        let status = extract_conversion_info(payment.details.clone())
+            .map_or(ConversionStatus::Completed, |info| info.status().clone());
+        payment.conversion_details = Some(crate::models::ConversionDetails {
+            status,
+            conversions,
+        });
+    }
 }
 
 /// Builds the ordered list of conversions for a payment from its child payments
@@ -396,13 +470,25 @@ pub(crate) fn build_conversions(
             .iter()
             .find(|p| p.payment_type == PaymentType::Receive);
 
+        // A lone child still running is a sent leg nested before its
+        // conversion delivered, so there is no other side to pair it with yet.
+        let settled = |child: &Payment| {
+            extract_conversion_info(child.details.clone())
+                .is_none_or(|info| *info.status() != ConversionStatus::Pending)
+        };
+        // A receive nests the sent leg of its own conversion before it runs,
+        // so only a parent carrying the swap is its other side.
+        let parent_is_amm_leg = matches!(
+            extract_conversion_info(payment.details.clone()),
+            Some(crate::ConversionInfo::Amm { .. })
+        );
         let pair = match (send, recv) {
             (Some(s), Some(r)) => Some((s, r)),
             // Only send child exists: parent is the receive side (auto-conversion, self-transfer)
-            (Some(s), None) => Some((s, payment)),
+            (Some(s), None) if settled(s) && parent_is_amm_leg => Some((s, payment)),
             // Only receive child exists: parent is the send side
-            (None, Some(r)) => Some((payment, r)),
-            (None, None) => None,
+            (None, Some(r)) if settled(r) => Some((payment, r)),
+            _ => None,
         };
 
         if let Some((s, r)) = pair {
@@ -439,7 +525,7 @@ pub(crate) fn build_conversions(
 /// transfers use the transfer ID as the payment ID). Otherwise we look up
 /// the token transaction by hash and extract the payment ID from it.
 ///
-/// Used by both `FlashnetTokenConverter` (AMM conversions) and
+/// Used by both `OrchestraTokenConverter` (conversions) and
 /// `OrchestraService` (cross-chain sends) when attaching metadata to the
 /// outgoing Spark payment.
 pub(crate) async fn resolve_payment_id(
@@ -553,405 +639,4 @@ pub(crate) async fn resolve_and_insert_payment_metadata(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ConversionInfo, ConversionStatus, SparkHtlcDetails, SparkHtlcStatus,
-        models::{
-            ConversionDetails, ConversionProvider, Payment, PaymentDetails, PaymentMethod,
-            PaymentStatus, PaymentType, TokenMetadata, TokenTransactionType,
-        },
-    };
-
-    fn test_token_metadata() -> TokenMetadata {
-        TokenMetadata {
-            identifier: "token123".to_string(),
-            issuer_public_key: "02abcdef".to_string(),
-            name: "USD Balance".to_string(),
-            ticker: "USDB".to_string(),
-            decimals: 6,
-            max_supply: 21_000_000,
-            is_freezable: false,
-        }
-    }
-
-    fn amm_info() -> ConversionInfo {
-        ConversionInfo::Amm {
-            pool_id: "pool_1".to_string(),
-            conversion_id: "conv_1".to_string(),
-            status: ConversionStatus::Completed,
-            fee: Some(10),
-            purpose: None,
-            amount_adjustment: None,
-            degradation: None,
-        }
-    }
-
-    fn test_htlc_details() -> SparkHtlcDetails {
-        SparkHtlcDetails {
-            payment_hash: "hash123".to_string(),
-            preimage: None,
-            expiry_time: 0,
-            status: SparkHtlcStatus::PreimageShared,
-        }
-    }
-
-    fn token_child(id: &str, ptype: PaymentType) -> Payment {
-        Payment {
-            id: id.to_string(),
-            payment_type: ptype,
-            status: PaymentStatus::Completed,
-            amount: 1_500_000,
-            fees: 0,
-            timestamp: 1000,
-            method: PaymentMethod::Token,
-            details: Some(PaymentDetails::Token {
-                metadata: test_token_metadata(),
-                tx_hash: "tx_1".to_string(),
-                tx_type: TokenTransactionType::Transfer,
-                invoice_details: None,
-                conversion_info: Some(amm_info()),
-            }),
-            conversion_details: None,
-        }
-    }
-
-    fn spark_child(id: &str, ptype: PaymentType) -> Payment {
-        Payment {
-            id: id.to_string(),
-            payment_type: ptype,
-            status: PaymentStatus::Completed,
-            amount: 1_500,
-            fees: 0,
-            timestamp: 1000,
-            method: PaymentMethod::Spark,
-            details: Some(PaymentDetails::Spark {
-                invoice_details: None,
-                htlc_details: None,
-                conversion_info: Some(amm_info()),
-            }),
-            conversion_details: None,
-        }
-    }
-
-    fn boltz_info() -> ConversionInfo {
-        ConversionInfo::Boltz {
-            swap_id: "swap_1".to_string(),
-            chain: "solana".to_string(),
-            chain_id: None,
-            asset: "USDT".to_string(),
-            asset_contract: None,
-            recipient_address: "So1ana".to_string(),
-            invoice: "lnbc1000n1p".to_string(),
-            invoice_amount_sats: 100_000,
-            asset_amount_in: Some(1_500_000),
-            estimated_out: 1_450_000,
-            delivered_amount: None,
-            bridge_ref: None,
-            status: ConversionStatus::Completed,
-            fee_amount: Some(50_000),
-            service_fee_amount: Some(1_500),
-            service_fee_asset: None,
-            max_slippage_bps: 100,
-            quote_degraded: false,
-            asset_decimals: 6,
-        }
-    }
-
-    fn orchestra_info() -> ConversionInfo {
-        ConversionInfo::Orchestra {
-            order_id: "ord_1".to_string(),
-            quote_id: "q_1".to_string(),
-            chain: "base".to_string(),
-            chain_id: None,
-            asset: "USDC".to_string(),
-            asset_contract: None,
-            recipient_address: "0x1234".to_string(),
-            asset_amount_in: Some(100_000_000),
-            estimated_out: 99_500_000,
-            delivered_amount: None,
-            external_tx_hash: None,
-            status: ConversionStatus::Pending,
-            fee_amount: Some(500_000),
-            service_fee_amount: Some(500),
-            service_fee_asset: Some("USDC".to_string()),
-            service_fee_asset_decimals: Some(6),
-            read_token: None,
-            asset_decimals: 6,
-        }
-    }
-
-    fn parent_send_lightning(info: ConversionInfo) -> Payment {
-        Payment {
-            id: "parent_1".to_string(),
-            payment_type: PaymentType::Send,
-            status: PaymentStatus::Completed,
-            amount: 100_000,
-            fees: 3,
-            timestamp: 1000,
-            method: PaymentMethod::Lightning,
-            details: Some(PaymentDetails::Lightning {
-                description: None,
-                invoice: "lnbc1000n1p".to_string(),
-                destination_pubkey: "02abc".to_string(),
-                htlc_details: test_htlc_details(),
-                lnurl_pay_info: None,
-                lnurl_withdraw_info: None,
-                lnurl_receive_metadata: None,
-                conversion_info: Some(info),
-            }),
-            conversion_details: Some(ConversionDetails {
-                status: ConversionStatus::Completed,
-                conversions: vec![],
-            }),
-        }
-    }
-
-    fn parent_send_no_crosschain() -> Payment {
-        Payment {
-            id: "parent_1".to_string(),
-            payment_type: PaymentType::Send,
-            status: PaymentStatus::Completed,
-            amount: 1_500,
-            fees: 3,
-            timestamp: 1000,
-            method: PaymentMethod::Lightning,
-            details: Some(PaymentDetails::Lightning {
-                description: None,
-                invoice: "lnbc1000n1p".to_string(),
-                destination_pubkey: "02abc".to_string(),
-                htlc_details: test_htlc_details(),
-                lnurl_pay_info: None,
-                lnurl_withdraw_info: None,
-                lnurl_receive_metadata: None,
-                conversion_info: None,
-            }),
-            conversion_details: Some(ConversionDetails {
-                status: ConversionStatus::Completed,
-                conversions: vec![],
-            }),
-        }
-    }
-
-    fn parent_receive_no_crosschain() -> Payment {
-        Payment {
-            id: "parent_1".to_string(),
-            payment_type: PaymentType::Receive,
-            status: PaymentStatus::Completed,
-            amount: 1_500,
-            fees: 0,
-            timestamp: 1000,
-            method: PaymentMethod::Spark,
-            details: Some(PaymentDetails::Spark {
-                invoice_details: None,
-                htlc_details: None,
-                conversion_info: None,
-            }),
-            conversion_details: Some(ConversionDetails {
-                status: ConversionStatus::Completed,
-                conversions: vec![],
-            }),
-        }
-    }
-
-    // --- build_conversions ordering tests ---
-
-    #[test]
-    fn send_amm_only() {
-        let parent = parent_send_no_crosschain();
-        let children = vec![
-            token_child("c_send", PaymentType::Send),
-            spark_child("c_recv", PaymentType::Receive),
-        ];
-
-        let conversions = build_conversions(&parent, Some(&children));
-        assert_eq!(conversions.len(), 1);
-        assert_eq!(conversions[0].provider, ConversionProvider::Amm);
-    }
-
-    #[test]
-    fn send_crosschain_only() {
-        let parent = parent_send_lightning(orchestra_info());
-        let conversions = build_conversions(&parent, None);
-        assert_eq!(conversions.len(), 1);
-        assert_eq!(conversions[0].provider, ConversionProvider::Orchestra);
-    }
-
-    #[test]
-    fn send_combined_amm_then_crosschain() {
-        let parent = parent_send_lightning(boltz_info());
-        let children = vec![
-            token_child("c_send", PaymentType::Send),
-            spark_child("c_recv", PaymentType::Receive),
-        ];
-
-        let conversions = build_conversions(&parent, Some(&children));
-        assert_eq!(conversions.len(), 2);
-        assert_eq!(
-            conversions[0].provider,
-            ConversionProvider::Amm,
-            "AMM should be first for sends"
-        );
-        assert_eq!(
-            conversions[1].provider,
-            ConversionProvider::Boltz,
-            "Cross-chain should be second for sends"
-        );
-    }
-
-    #[test]
-    fn receive_amm_only() {
-        let parent = parent_receive_no_crosschain();
-        let children = vec![
-            spark_child("c_send", PaymentType::Send),
-            token_child("c_recv", PaymentType::Receive),
-        ];
-
-        let conversions = build_conversions(&parent, Some(&children));
-        assert_eq!(conversions.len(), 1);
-        assert_eq!(conversions[0].provider, ConversionProvider::Amm);
-    }
-
-    #[test]
-    fn receive_combined_crosschain_then_amm() {
-        let mut parent = parent_receive_no_crosschain();
-        // Add orchestra info to the receive parent
-        parent.details = Some(PaymentDetails::Spark {
-            invoice_details: None,
-            htlc_details: None,
-            conversion_info: Some(orchestra_info()),
-        });
-        let children = vec![
-            spark_child("c_send", PaymentType::Send),
-            token_child("c_recv", PaymentType::Receive),
-        ];
-
-        let conversions = build_conversions(&parent, Some(&children));
-        assert_eq!(conversions.len(), 2);
-        assert_eq!(
-            conversions[0].provider,
-            ConversionProvider::Orchestra,
-            "Cross-chain should be first for receives"
-        );
-        assert_eq!(
-            conversions[1].provider,
-            ConversionProvider::Amm,
-            "AMM should be second for receives"
-        );
-    }
-
-    #[test]
-    fn pending_no_children() {
-        let mut parent = parent_send_no_crosschain();
-        parent.conversion_details = Some(ConversionDetails {
-            status: ConversionStatus::Pending,
-            conversions: vec![],
-        });
-
-        let conversions = build_conversions(&parent, None);
-        assert!(conversions.is_empty());
-    }
-
-    /// Storage is required by the signature but unreachable on this path: with
-    /// `conversion_details` unset the child lookup is skipped, which is what
-    /// makes the send and idempotent-replay call sites safe to run inline.
-    #[cfg(feature = "sqlite")]
-    fn test_storage() -> Arc<dyn Storage> {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("breez-enrich-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Arc::new(crate::SqliteStorage::new(&dir).unwrap())
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn enrich_derives_conversion_details_for_a_crosschain_send() {
-        let mut payment = spark_child("p1", PaymentType::Send);
-        payment.details = Some(PaymentDetails::Spark {
-            invoice_details: None,
-            htlc_details: None,
-            conversion_info: Some(orchestra_info()),
-        });
-        payment.conversion_details = None;
-
-        enrich_payment_conversions(&mut payment, &test_storage())
-            .await
-            .unwrap();
-
-        let details = payment
-            .conversion_details
-            .expect("cross-chain info should derive conversion details");
-        assert_eq!(details.conversions.len(), 1);
-        assert_eq!(
-            details.conversions[0].provider,
-            crate::models::ConversionProvider::Orchestra
-        );
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn enrich_is_a_noop_without_conversion_info() {
-        let mut payment = spark_child("p1", PaymentType::Send);
-        payment.conversion_details = None;
-
-        enrich_payment_conversions(&mut payment, &test_storage())
-            .await
-            .unwrap();
-
-        assert!(payment.conversion_details.is_none());
-    }
-
-    #[cfg(feature = "sqlite")]
-    struct CapturingListener {
-        events: Arc<std::sync::Mutex<Vec<SdkEvent>>>,
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[macros::async_trait]
-    impl crate::events::EventListener for CapturingListener {
-        async fn on_event(&self, event: SdkEvent) {
-            self.events.lock().unwrap().push(event);
-        }
-    }
-
-    #[cfg(feature = "sqlite")]
-    async fn emitter_with_capture() -> (EventEmitter, Arc<std::sync::Mutex<Vec<SdkEvent>>>) {
-        let emitter = EventEmitter::new(false);
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        emitter
-            .add_external_listener(Box::new(CapturingListener {
-                events: Arc::clone(&events),
-            }))
-            .await;
-        (emitter, events)
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn metadata_updated_carries_the_stored_payment() {
-        let storage = test_storage();
-        let payment = parent_send_no_crosschain();
-        storage.apply_payment_update(payment.clone()).await.unwrap();
-        let (emitter, events) = emitter_with_capture().await;
-
-        emit_payment_metadata_updated(&storage, &emitter, &payment.id).await;
-
-        let events = events.lock().unwrap();
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            &events[0],
-            SdkEvent::PaymentMetadataUpdated { payment: p } if p.id == payment.id
-        ));
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn metadata_updated_is_silent_for_an_unknown_payment() {
-        let storage = test_storage();
-        let (emitter, events) = emitter_with_capture().await;
-
-        emit_payment_metadata_updated(&storage, &emitter, "missing").await;
-
-        assert!(events.lock().unwrap().is_empty());
-    }
-}
+mod tests;

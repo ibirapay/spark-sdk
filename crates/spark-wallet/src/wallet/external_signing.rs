@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    CoopExitFeeQuote, CoopExitParams, ExitSpeed, LeafSelection, LightningSendAmounts,
+    PayLightningInvoiceResult, PreparedTransfer, PublicKey, ReservationPurpose,
+    SendPackagePreparation, SparkAddress, SparkWallet, SparkWalletError, TargetAmounts, TransferId,
+    TreeNode, TreeNodeId, WalletTransfer, create_transfer, debug, error,
+    select_leaves_by_target_amounts, with_node_id_keys, with_reserved_leaves,
+};
 
 impl SparkWallet {
     /// Like the normal send path's selection, cancels an in-progress leaf
@@ -68,9 +74,11 @@ impl SparkWallet {
             }
             LeafSelection::SwapNeeded(leaves) => {
                 let swap_targets = vec![amount_sat];
-                let prepare_transfer = self
-                    .swap_service
-                    .prepare_swap(&with_node_id_keys(leaves), Some(swap_targets.clone()))?;
+                let prepare_transfer = self.swap_service.prepare_swap(
+                    &with_node_id_keys(leaves),
+                    Some(swap_targets.clone()),
+                    None,
+                )?;
                 Ok(SendPackagePreparation::SwapRequired {
                     prepare_transfer,
                     target_amounts: swap_targets,
@@ -110,7 +118,7 @@ impl SparkWallet {
         )
         .await?;
 
-        self.on_leaves_changed().await;
+        self.on_leaves_changed();
 
         Ok(WalletTransfer::from_transfer(
             transfer,
@@ -194,20 +202,19 @@ impl SparkWallet {
         {
             error!("Failed to finalize reservation: {e:?}");
         }
-        self.on_leaves_changed().await;
+        self.on_leaves_changed();
         Ok(())
     }
 
     pub async fn prepare_lightning_send_package(
         &self,
         invoice: &str,
-        amount_to_send: Option<u64>,
-        max_fee_sat: Option<u64>,
+        amounts: LightningSendAmounts,
         transfer_id: Option<TransferId>,
     ) -> Result<SendPackagePreparation, SparkWalletError> {
         let (total_amount_sat, _) = self
             .lightning_service
-            .validate_payment(invoice, max_fee_sat, amount_to_send, false)
+            .validate_payment(invoice, amounts, false)
             .await?;
 
         let target_amounts = TargetAmounts::new_amount_and_fee(total_amount_sat, None);
@@ -223,9 +230,11 @@ impl SparkWallet {
             }
             LeafSelection::SwapNeeded(leaves) => {
                 let swap_targets = vec![total_amount_sat];
-                let prepare_transfer = self
-                    .swap_service
-                    .prepare_swap(&with_node_id_keys(leaves), Some(swap_targets.clone()))?;
+                let prepare_transfer = self.swap_service.prepare_swap(
+                    &with_node_id_keys(leaves),
+                    Some(swap_targets.clone()),
+                    None,
+                )?;
                 Ok(SendPackagePreparation::SwapRequired {
                     prepare_transfer,
                     target_amounts: swap_targets,
@@ -248,7 +257,7 @@ impl SparkWallet {
             .await?;
 
         let leaves = with_node_id_keys(reservation.leaves.clone());
-        let lightning_payment = with_reserved_leaves(
+        let lightning_payment = Box::pin(with_reserved_leaves(
             self.tree_service.as_ref(),
             self.lightning_service.submit_lightning_send(
                 transfer_id,
@@ -258,10 +267,10 @@ impl SparkWallet {
                 approved_transfer,
             ),
             &reservation,
-        )
+        ))
         .await?;
 
-        self.finalize_pay_lightning(lightning_payment).await
+        self.finalize_pay_lightning(lightning_payment)
     }
 
     pub async fn prepare_coop_exit_package(
@@ -272,15 +281,7 @@ impl SparkWallet {
         fee_quote: CoopExitFeeQuote,
         transfer_id: Option<TransferId>,
     ) -> Result<SendPackagePreparation, SparkWalletError> {
-        withdrawal_address
-            .parse::<Address<NetworkUnchecked>>()
-            .map_err(|_| {
-                SparkWalletError::InvalidAddress(format!(
-                    "Invalid withdrawal address: {withdrawal_address}"
-                ))
-            })?
-            .require_network(self.config.network.into())
-            .map_err(|_| SparkWalletError::InvalidNetwork)?;
+        self.parse_withdrawal_address(withdrawal_address)?;
 
         let fee_sats = fee_quote.fee_sats(&exit_speed);
         let target_amounts = TargetAmounts::new_amount_and_fee(amount_sats, Some(fee_sats));
@@ -303,9 +304,11 @@ impl SparkWallet {
             }
             LeafSelection::SwapNeeded(leaves) => {
                 let swap_targets = vec![amount_sats, fee_sats];
-                let prepare_transfer = self
-                    .swap_service
-                    .prepare_swap(&with_node_id_keys(leaves), Some(swap_targets.clone()))?;
+                let prepare_transfer = self.swap_service.prepare_swap(
+                    &with_node_id_keys(leaves),
+                    Some(swap_targets.clone()),
+                    None,
+                )?;
                 Ok(SendPackagePreparation::SwapRequired {
                     prepare_transfer,
                     target_amounts: swap_targets,
@@ -325,15 +328,7 @@ impl SparkWallet {
         fee_quote: CoopExitFeeQuote,
         approved_transfer: PreparedTransfer,
     ) -> Result<WalletTransfer, SparkWalletError> {
-        let withdrawal_address = withdrawal_address
-            .parse::<Address<NetworkUnchecked>>()
-            .map_err(|_| {
-                SparkWalletError::InvalidAddress(format!(
-                    "Invalid withdrawal address: {withdrawal_address}"
-                ))
-            })?
-            .require_network(self.config.network.into())
-            .map_err(|_| SparkWalletError::InvalidNetwork)?;
+        let withdrawal_address = self.parse_withdrawal_address(withdrawal_address)?;
 
         let reservation = self
             .tree_service
@@ -395,7 +390,7 @@ impl SparkWallet {
         {
             error!("Failed to finalize reservation: {e:?}");
         }
-        self.on_leaves_changed().await;
+        self.on_leaves_changed();
 
         create_transfer(
             transfer,
@@ -405,46 +400,5 @@ impl SparkWallet {
             self.config.service_provider_config.identity_public_key,
         )
         .await
-    }
-
-    /// Prepares a single package paying the given recipients, for external signing.
-    ///
-    /// The recipients may mix Spark addresses with Spark invoices and span
-    /// several token ids. Sats invoices are not accepted: a sats payment moves
-    /// leaves rather than token outputs and cannot share a transaction.
-    pub async fn prepare_token_package(
-        &self,
-        recipients: Vec<TokenRecipient>,
-        selected_outputs: Option<Vec<TokenOutputWithPrevOut>>,
-        selection_strategy: Option<SelectionStrategy>,
-    ) -> Result<PreparedTokenPackage, SparkWalletError> {
-        let (outputs, execute_before_unix_micros) = self.resolve_recipients(recipients)?;
-        let prepared = self
-            .token_service
-            .prepare_token_transfer(
-                outputs,
-                selected_outputs,
-                selection_strategy,
-                execute_before_unix_micros,
-            )
-            .await?;
-        Ok(prepared)
-    }
-
-    pub async fn publish_token_package(
-        &self,
-        prepared: PreparedTokenTransfer,
-        signature: Vec<u8>,
-    ) -> Result<TokenTransaction, SparkWalletError> {
-        for output in &prepared.receiver_outputs {
-            if let Some(invoice) = &output.spark_invoice {
-                self.parse_and_validate_spark_invoice(invoice)?;
-            }
-        }
-        let tx = self
-            .token_service
-            .submit_token_transfer(prepared, signature)
-            .await?;
-        Ok(tx)
     }
 }

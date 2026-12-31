@@ -17,7 +17,7 @@ use crate::ssp::{
     ServiceProvider,
 };
 use crate::utils::preimage_swap::{SwapNodesForPreimageRequest, swap_nodes_for_preimage};
-use crate::signer::secret_sharing;
+use crate::utils::secret_sharing;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::secp256k1::PublicKey;
 use hex::ToHex;

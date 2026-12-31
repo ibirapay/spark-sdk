@@ -109,10 +109,52 @@ debug = false
 [profile.release.package.nip65-publisher]
 debug = "line-tables-only"
 
+# The profile `.cargo/mutants.toml` builds each mutant with. Without debug info,
+# rebuilding `spark` for a mutant takes about half as long.
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
+# For the itests: their test process signs, verifies, hashes, encrypts and parses
+# in these dependencies, which run far slower unoptimized. A list rather than
+# "*", which would also optimize the crates that only run while compiling: that
+# costs far more compile time and saves no test time. The workspace crates stay
+# unoptimized, with their debug assertions.
+[profile.itest]
+inherits = "test"
+
+[profile.itest.package]
+bitcoin = { opt-level = 2 }
+bitcoin_hashes = { opt-level = 2 }
+bytes = { opt-level = 2 }
+crypto-bigint = { opt-level = 2 }
+ecdsa = { opt-level = 2 }
+elliptic-curve = { opt-level = 2 }
+frost-core = { opt-level = 2 }
+frost-rerandomized = { opt-level = 2 }
+frost-secp256k1-tr = { opt-level = 2 }
+h2 = { opt-level = 2 }
+hmac = { opt-level = 2 }
+http = { opt-level = 2 }
+hyper = { opt-level = 2 }
+k256 = { opt-level = 2 }
+libsqlite3-sys = { opt-level = 2 }
+prost = { opt-level = 2 }
+ring = { opt-level = 2 }
+rusqlite = { opt-level = 2 }
+rustls = { opt-level = 2 }
+secp256k1 = { opt-level = 2 }
+secp256k1-sys = { opt-level = 2 }
+serde_json = { opt-level = 2 }
+sha2 = { opt-level = 2 }
+tokio = { opt-level = 2 }
+tonic = { opt-level = 2 }
+
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
   "crates/breez-sdk/bindings",
+  "crates/breez-sdk/uniffi-bindgen",
   "crates/breez-sdk/cli",
   "crates/breez-sdk/common",
   "crates/breez-sdk/core",
@@ -128,10 +170,12 @@ members = [
   "crates/utils",
   "crates/spark",
   "crates/spark-itest",
+  "crates/spark-itest-images",
   "crates/spark-mysql",
   "crates/spark-postgres",
   "crates/spark-sqlite",
   "crates/spark-wallet",
+  "crates/test-databases",
   "crates/xtask",
   "crates/internal",
   "crates/nip65-publisher",
@@ -147,6 +191,15 @@ exclude = ["crates/spark-compat-itest"]
 version = "0.1.0"
 rust-version = "1.88"
 
+# `macros::async_trait` expands to `async_trait::async_trait`, so the crates
+# that use it need async-trait although they never name it.
+[workspace.metadata.cargo-machete]
+ignored = ["async-trait"]
+
+# sspd's library is named `sspd_lib`, the name the crates that use it import.
+[workspace.metadata.cargo-machete.renamed]
+sspd = "sspd_lib"
+
 [workspace.lints.clippy]
 suspicious = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
@@ -158,11 +211,33 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 struct_field_names = "allow"
 arithmetic_side_effects = "warn"
+# Debugging leftovers, what a library must not do to the app that embeds it, and
+# code that hides a panic, a leak or a lossy value.
+dbg_macro = "warn"
+exit = "warn"
+fallible_impl_from = "warn"
+lossy_float_literal = "warn"
+mem_forget = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+rc_mutex = "warn"
+# A panic in a shipped crate aborts the app that embeds it: release builds set
+# `panic = "abort"`, and data from operators, the SSP and the integrator reaches
+# most of this code. clippy.toml relaxes the common ones in tests.
+expect_used = "warn"
+get_unwrap = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+string_slice = "warn"
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
 
 [workspace.dependencies]
 aes = "0.8.4"
 anyhow = "1.0.98"
-async-graphql = { version = "7", features = ["chrono", "uuid"] }
+async-graphql = { version = "7.2", features = ["chrono", "uuid"] }
 async-trait = "0.1.88"
 axum = "0.8"
 base64 = "0.22.1"
@@ -170,10 +245,8 @@ bech32 = "0.11.0"
 bip39 = "2.2.0"
 bitcoin = { version = "0.32.6", features = ["serde"] }
 bitflags = "2.10.0"
-boltz-client = { git = "https://github.com/breez/boltz-client", rev = "aea35af1628d1fb259ebf85266f96215cfdabcb5" }
 breez-sdk-common = { path = "crates/breez-sdk/common", default-features = false }
 breez-sdk-spark = { path = "crates/breez-sdk/core" }
-built = { version = "0.8.0", features = ["git2"] }
 bytes = "1.10.1"
 cargo_metadata = "0.18"
 cbc = "0.1.2"
@@ -186,20 +259,22 @@ hkdf = "0.12"
 sha2 = "0.10"
 figment = "0.10.19"
 flashnet = { path = "crates/flashnet", default-features = false }
-# nested-signing branch
-frost-core = { git = "https://github.com/lightsparkdev/frost", rev = "9aaf1b6b9fa3c2c3c2c7c70da83061deda1a9180" }
-frost-secp256k1-tr = { git = "https://github.com/lightsparkdev/frost", rev = "9aaf1b6b9fa3c2c3c2c7c70da83061deda1a9180" }
+# main branch
+frost-core = { git = "https://github.com/lightsparkdev/frost", rev = "0248c4be09f878cac5c284244da36ef3a185b001" }
+frost-secp256k1-tr = { git = "https://github.com/lightsparkdev/frost", rev = "0248c4be09f878cac5c284244da36ef3a185b001" }
 futures = { version = "0.3", default-features = false }
 glob = "0.3.1"
 graphql_client = { version = "0.16.0" }
+h2 = "0.4"
 hex = "0.4.3"
-dnssec-prover = { version = "0.6.7", default-features = false }
+dnssec-prover = { version = "0.6.10", default-features = false }
 http = "1.3.1"
 http-body = "1.0.1"
 http-body-util = "0.1.3"
 js-sys = "0.3.77"
 k256 = { version = "0.13.0", features = ["arithmetic"] }
 p256 = { version = "0.13.2", features = ["ecdsa"] }
+libc = "0.2"
 lightning = "0.1.3"
 lightning-invoice = "0.33.1"
 lnurl-models = { path = "crates/breez-sdk/lnurl-models" }
@@ -214,6 +289,7 @@ tempfile = "3"
 tokio-util = "0.7.13"
 utils = { path = "crates/utils" }
 proc-macro2 = "1.0.97"
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 prost = "0.13.4"
 prost-types = "0.13.4"
 quote = "1.0.40"
@@ -227,7 +303,8 @@ rstest_reuse = "0.7.0"
 # We want to match the rusqlite version used by ldk-node and the rest of the ecosystem
 rusqlite = { version = "0.32.1", features = ["backup", "bundled"] }
 rusqlite_migration = { version = "1.3.1" }
-rustls = { version = "0.23.37", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+rustls-webpki = { version = "0.103.16", default-features = false }
 rustyline = "16.0.0"
 serde = "1.0.219"
 serde_bytes = "0.11"
@@ -237,13 +314,15 @@ serde_with = "3.13.0"
 shlex = "1.3.0"
 spark = { path = "crates/spark", default-features = false }
 spark-itest = { path = "crates/spark-itest" }
+spark-itest-images = { path = "crates/spark-itest-images" }
 spark-mysql = { path = "crates/spark-mysql" }
 spark-postgres = { path = "crates/spark-postgres" }
 spark-sqlite = { path = "crates/spark-sqlite" }
-spark-primitives = "0.2.0"
-spark-wallet = { path = "crates/spark-wallet", default-features = false }
+spark-primitives = "=0.2.0"
+spark-wallet = { path = "crates/spark-wallet", default-features = false, features = ["tokens"] }
 syn = "2.0.105"
 test-log = { version = "0.2.18", default-features = false }
+test-databases = { path = "crates/test-databases" }
 testcontainers = { version = "0.24.0", features = ["http_wait"] }
 testcontainers-modules = "0.12.1"
 testdir = "0.9.3"
@@ -263,11 +342,13 @@ tonic-build = { version = "0.12.3", features = ["prost"] }
 tonic-types = "0.12.3"
 tonic-web-wasm-client = "0.6"
 tower-service = "0.3.3"
+hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 tokio-socks = "0.5.2"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tokio-tungstenite-wasm = { version = "0.8", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1.41"
+tracing-log = "0.2.0"
 tracing-subscriber = "0.3.19"
 tsify-next = {version = "0.5.5", default-features = false}
 # Fork of uniffi 0.29.5 with two fixes:
@@ -282,5 +363,5 @@ wasm-bindgen = "0.2.100"
 wasm-bindgen-futures = "0.4.50"
 wasm-bindgen-test = "0.3.50"
 web-sys = { version = "0.3.77", features = ["console", "DomException"] }
-webpki-roots = "1.0"
+webpki-roots = "1.0.11"
 xshell = "0.2"

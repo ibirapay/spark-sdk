@@ -1,13 +1,18 @@
 use std::str::FromStr;
+use std::sync::Arc;
 
 use bitcoin::hex::DisplayHex;
 use lnurl_models::{sanitize_username, signed_message};
+use tracing::info;
 
 use crate::utils::time::try_now_secs;
 use crate::{
     AuthorizeTransferRequest, CheckLightningAddressRequest, ClaimTransferRequest,
-    LightningAddressInfo, LnurlInfo, RegisterLightningAddressRequest, TransferAuthorization,
-    error::SdkError, lnurl::LnurlServerError, persist::ObjectCacheRepository,
+    LightningAddressInfo, LnurlInfo, RegisterLightningAddressRequest, Storage,
+    TransferAuthorization,
+    error::SdkError,
+    lnurl::LnurlServerError,
+    persist::{LIGHTNING_ADDRESS_KEY, ObjectCacheRepository},
 };
 
 use super::BreezSdk;
@@ -58,14 +63,34 @@ fn require_configured_domain(
     Ok(())
 }
 
-/// Names the address as a payer would type it, so the configured domain is
-/// reduced to the authority the server registers the address under rather than
-/// interpolated whole.
-fn default_description(username: &str, configured_domain: &str) -> String {
-    format!(
-        "Pay to {username}@{}",
-        crate::lnurl::signed_domain(configured_domain)
-    )
+/// Clears a cached address that is not on the configured domain, so that the
+/// SDK recovers the address from that domain.
+async fn clear_address_on_other_domain(
+    storage: &Arc<dyn Storage>,
+    configured_domain: &str,
+) -> Result<(), SdkError> {
+    let cache = ObjectCacheRepository::new(Arc::clone(storage));
+    let Some(Some(address_info)) = cache.fetch_lightning_address().await? else {
+        return Ok(());
+    };
+    let configured = crate::lnurl::signed_domain(configured_domain);
+    if address_domain(&address_info.lightning_address).is_ok_and(|domain| domain == configured) {
+        return Ok(());
+    }
+    storage
+        .delete_cached_item(LIGHTNING_ADDRESS_KEY.to_string())
+        .await?;
+    info!(
+        "Cleared the cached lightning address {}, which is not on {configured}",
+        address_info.lightning_address
+    );
+    Ok(())
+}
+
+/// The description the LNURL server shows for an address. A server that does
+/// not return it shows the description it was sent.
+fn shown_description(returned: Option<String>, sent: Option<String>) -> String {
+    returned.or(sent).unwrap_or_default()
 }
 
 #[macros::instance_span]
@@ -79,7 +104,7 @@ impl BreezSdk {
     /// finishes typing, not on every keystroke.
     pub async fn check_lightning_address_available(
         &self,
-        req: CheckLightningAddressRequest,
+        request: CheckLightningAddressRequest,
     ) -> Result<bool, SdkError> {
         let Some(client) = &self.lnurl_server_client else {
             return Err(SdkError::Generic(
@@ -87,7 +112,7 @@ impl BreezSdk {
             ));
         };
 
-        let username = sanitize_username(&req.username);
+        let username = sanitize_username(&request.username);
         let available = client.check_username_available(&username).await?;
         Ok(available)
     }
@@ -114,20 +139,15 @@ impl BreezSdk {
 
         let username = sanitize_username(&request.username);
 
-        let description = match request.description {
-            Some(description) => description,
-            None => default_description(&username, client.domain()),
-        };
-
         let params = crate::lnurl::RegisterLightningAddressRequest {
             username: username.clone(),
-            description: description.clone(),
+            description: request.description,
         };
 
         let response = client.register_lightning_address(&params).await?;
         let address_info = LightningAddressInfo {
             lightning_address: response.lightning_address,
-            description,
+            description: shown_description(response.description, params.description),
             lnurl: LnurlInfo::new(response.lnurl),
             username,
         };
@@ -217,14 +237,10 @@ impl BreezSdk {
         }
 
         let username = sanitize_username(&request.authorization.username);
-        let description = match request.description {
-            Some(description) => description,
-            None => default_description(&username, client.domain()),
-        };
 
         let params = crate::lnurl::TransferLightningAddressRequest {
             username: username.clone(),
-            description: description.clone(),
+            description: request.description,
             from_pubkey: normalized_pubkey(&request.authorization.pubkey)?,
             from_signature: request.authorization.signature,
             timestamp: request.authorization.timestamp,
@@ -233,7 +249,7 @@ impl BreezSdk {
         let response = client.transfer_lightning_address(&params).await?;
         let address_info = LightningAddressInfo {
             lightning_address: response.lightning_address,
-            description,
+            description: shown_description(response.description, params.description),
             lnurl: LnurlInfo::new(response.lnurl),
             username,
         };
@@ -288,6 +304,13 @@ impl BreezSdk {
 
 // Private lightning address methods
 impl BreezSdk {
+    pub(super) async fn clear_lightning_address_on_other_domain(&self) -> Result<(), SdkError> {
+        let Some(client) = &self.lnurl_server_client else {
+            return Ok(());
+        };
+        clear_address_on_other_domain(&self.storage, client.domain()).await
+    }
+
     /// Attempts to recover a lightning address from the lnurl server.
     pub(super) async fn recover_lightning_address(
         &self,
@@ -316,134 +339,7 @@ impl BreezSdk {
 
 #[cfg(test)]
 #[cfg(feature = "sqlite")]
-mod tests {
-    use std::{path::PathBuf, sync::Arc};
-
-    use crate::{LightningAddressInfo, LnurlInfo, persist::sqlite::SqliteStorage};
-
-    use crate::persist::ObjectCacheRepository;
-
-    fn create_temp_dir(name: &str) -> PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(format!("breez-test-{}-{}", name, uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    fn create_temp_storage(name: &str) -> (Arc<SqliteStorage>, PathBuf) {
-        let dir = create_temp_dir(name);
-        let storage = SqliteStorage::new(&dir).expect("Failed to create storage");
-        (Arc::new(storage), dir)
-    }
-
-    fn sample_address_info() -> LightningAddressInfo {
-        LightningAddressInfo {
-            lightning_address: "test@example.com".to_string(),
-            username: "test".to_string(),
-            description: "Test address".to_string(),
-            lnurl: LnurlInfo::new("https://example.com/.well-known/lnurlp/test".to_string()),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_fetch_returns_none_when_never_recovered() {
-        let (storage, _dir) = create_temp_storage("never_recovered");
-        let cache = ObjectCacheRepository::new(storage as Arc<_>);
-
-        // Key absent -> None (never recovered)
-        let result = cache.fetch_lightning_address().await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_fetch_returns_some_none_after_delete() {
-        let (storage, _dir) = create_temp_storage("after_delete");
-        let cache = ObjectCacheRepository::new(storage as Arc<_>);
-
-        // Save an address, then delete it
-        cache
-            .save_lightning_address(&sample_address_info(), false)
-            .await
-            .unwrap();
-        cache.delete_lightning_address(false).await.unwrap();
-
-        // Key present, value null -> Some(None) (recovered, no address)
-        let result = cache.fetch_lightning_address().await.unwrap();
-        assert!(
-            matches!(result, Some(None)),
-            "Expected Some(None) after delete"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_fetch_returns_some_some_after_save() {
-        let (storage, _dir) = create_temp_storage("after_save");
-        let cache = ObjectCacheRepository::new(storage as Arc<_>);
-
-        cache
-            .save_lightning_address(&sample_address_info(), false)
-            .await
-            .unwrap();
-
-        // Key present, value non-null -> Some(Some(info))
-        let result = cache.fetch_lightning_address().await.unwrap();
-        let info = result
-            .flatten()
-            .expect("Expected Some(Some(info)) after save");
-        assert_eq!(info.lightning_address, "test@example.com");
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod domain_tests {
-    use super::{address_domain, require_configured_domain};
-
-    /// Read from the address itself, so it names the domain the address is
-    /// actually registered on rather than whatever the SDK is configured with.
-    #[test]
-    fn the_domain_comes_from_the_cached_address() {
-        assert_eq!(address_domain("alice@example.com").unwrap(), "example.com");
-        // Lowercased to match what the server resolves and lowercases.
-        assert_eq!(address_domain("alice@Example.COM").unwrap(), "example.com");
-        // A username may itself contain '@' in principle, so the split takes
-        // the last one.
-        assert_eq!(address_domain("a@b@example.com").unwrap(), "example.com");
-        assert!(address_domain("not-an-address").is_err());
-    }
-
-    /// Compared against the same normalization the signed message uses, so a
-    /// scheme, a mount path or a trailing slash on the configured value is not
-    /// a mismatch.
-    #[test]
-    fn a_configured_domain_matches_however_it_was_written() {
-        for configured in [
-            "example.com",
-            "https://example.com",
-            "https://example.com/",
-            "https://example.com/lnurl",
-            "https://user:pass@example.com",
-            "https://EXAMPLE.com",
-        ] {
-            assert!(
-                require_configured_domain(configured, "example.com", "the authorization").is_ok(),
-                "{configured}"
-            );
-        }
-    }
-
-    /// Both domains are named, since the caller has to see which one this SDK
-    /// talks to before it can tell which side is stale.
-    #[test]
-    fn a_domain_that_is_not_the_configured_one_names_both() {
-        let error = require_configured_domain(
-            "https://example.com",
-            "other.example.com",
-            "the authorization",
-        )
-        .unwrap_err()
-        .to_string();
-        for expected in ["the authorization", "other.example.com", "example.com"] {
-            assert!(error.contains(expected), "{error}");
-        }
-    }
-}
+mod domain_tests;

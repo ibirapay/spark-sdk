@@ -1,9 +1,12 @@
 //! Shared Turnkey wallet-account operations and byte conversions used by both
 //! the Spark signer and the SDK-layer (Breez) signer.
 
-use bitcoin::NetworkKind;
+use std::str::FromStr;
+
 use bitcoin::bip32::{ChainCode, ChildNumber, Fingerprint, Xpriv};
-use bitcoin::secp256k1::{SecretKey, ecdsa, schnorr};
+use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey, ecdsa, schnorr};
+use bitcoin::{Address, KnownHrp, NetworkKind};
+use spark_wallet::SparkAddress;
 
 use crate::Network;
 
@@ -20,7 +23,8 @@ use super::types::{
     EXPORT_WALLET_ACCOUNT_RESULT, EXPORT_WALLET_ACCOUNT_TYPE, ExportWalletAccountIntent,
     ExportWalletAccountResult, GET_WALLET_ACCOUNT_PATH, GetWalletAccountRequest,
     GetWalletAccountResponse, PATH_FORMAT_BIP32, SIGN_RAW_PAYLOAD_PATH, SIGN_RAW_PAYLOAD_RESULT,
-    SIGN_RAW_PAYLOAD_TYPE, SignRawPayloadIntent, SignRawPayloadResult, WalletAccountParams,
+    SIGN_RAW_PAYLOAD_TYPE, SignRawPayloadIntent, SignRawPayloadResult, WalletAccount,
+    WalletAccountParams,
 };
 
 /// The Spark address format (and thus the BIP-340 Schnorr signing scheme) for
@@ -48,24 +52,90 @@ pub(crate) fn bitcoin_p2tr_format(network: Network) -> &'static str {
 }
 
 impl TurnkeyClient {
-    /// Materializes the wallet account at `path` with `address_format`,
-    /// returning its address. Idempotent: a path can only be created once, so if
-    /// it already exists (a prior run or a concurrent request) Turnkey 409s and
-    /// we read the existing address back. The `address_format` therefore only
-    /// takes effect on first creation.
-    pub(crate) async fn create_account(
+    /// Addresses of the accounts at `path` with `address_formats`, in order.
+    /// Existing accounts are looked up and only the missing ones are created, in
+    /// one activity, so an existing account costs a query rather than a failed
+    /// `CREATE_WALLET_ACCOUNTS` activity.
+    pub(crate) async fn ensure_accounts(
         &self,
-        path: String,
+        path: &str,
+        address_formats: &[&'static str],
+    ) -> Result<Vec<String>, TurnkeyError> {
+        let at_path = self.account_by_path(path).await?;
+        let mut addresses = Vec::with_capacity(address_formats.len());
+        let mut missing = Vec::new();
+        for &address_format in address_formats {
+            let address = self
+                .existing_address(at_path.as_ref(), address_format)
+                .await?;
+            if address.is_none() {
+                missing.push(address_format);
+            }
+            addresses.push(address);
+        }
+        let mut created = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.create_accounts(path, &missing).await?
+        }
+        .into_iter();
+        addresses
+            .into_iter()
+            .map(|address| {
+                address.or_else(|| created.next()).ok_or_else(|| {
+                    TurnkeyError::UnexpectedResponse(
+                        "create_wallet_accounts returned too few addresses".into(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Address of the account at `path` with `address_format`, created if the
+    /// wallet has none (see [`Self::ensure_accounts`]).
+    pub(crate) async fn ensure_account(
+        &self,
+        path: &str,
         address_format: &'static str,
     ) -> Result<String, TurnkeyError> {
+        self.ensure_accounts(path, &[address_format])
+            .await?
+            .pop()
+            .ok_or_else(|| TurnkeyError::UnexpectedResponse("no account address".into()))
+    }
+
+    /// Creates the account at `path` with `address_format` (see
+    /// [`Self::create_accounts`]), for a caller that already looked it up.
+    async fn create_account(
+        &self,
+        path: &str,
+        address_format: &'static str,
+    ) -> Result<String, TurnkeyError> {
+        self.create_accounts(path, &[address_format])
+            .await?
+            .pop()
+            .ok_or_else(|| TurnkeyError::UnexpectedResponse("no account address".into()))
+    }
+
+    /// Creates the accounts at `path` with `address_formats` in one activity,
+    /// returning their addresses in order. A 409 means one of them already
+    /// exists, so their addresses are read back.
+    async fn create_accounts(
+        &self,
+        path: &str,
+        address_formats: &[&'static str],
+    ) -> Result<Vec<String>, TurnkeyError> {
         let intent = CreateWalletAccountsIntent {
             wallet_id: self.wallet_id.clone(),
-            accounts: vec![WalletAccountParams {
-                curve: CURVE_SECP256K1,
-                path_format: PATH_FORMAT_BIP32,
-                path: path.clone(),
-                address_format,
-            }],
+            accounts: address_formats
+                .iter()
+                .map(|&address_format| WalletAccountParams {
+                    curve: CURVE_SECP256K1,
+                    path_format: PATH_FORMAT_BIP32,
+                    path: path.to_string(),
+                    address_format,
+                })
+                .collect(),
         };
         let result: Result<CreateWalletAccountsResult, TurnkeyError> = self
             .submit_activity(
@@ -73,94 +143,144 @@ impl TurnkeyClient {
                 CREATE_WALLET_ACCOUNTS_TYPE,
                 intent,
                 CREATE_WALLET_ACCOUNTS_RESULT,
-                // A 409 here is a permanent "account at this path exists", which
-                // we recover from by reading the existing address.
                 OnConflict::Surface,
             )
             .await;
         match result {
-            Ok(result) => result.addresses.into_iter().next().ok_or_else(|| {
-                TurnkeyError::UnexpectedResponse(
-                    "create_wallet_accounts returned no address".into(),
-                )
-            }),
-            Err(TurnkeyError::Http { status: 409, .. }) => self.account_address(path).await,
+            Ok(result) if result.addresses.len() == address_formats.len() => Ok(result.addresses),
+            Ok(result) => Err(TurnkeyError::UnexpectedResponse(format!(
+                "create_wallet_accounts returned {} addresses for {} accounts",
+                result.addresses.len(),
+                address_formats.len()
+            ))),
+            Err(conflict @ TurnkeyError::Http { status: 409, .. }) => {
+                let at_path = self.account_by_path(path).await?;
+                let mut addresses = Vec::with_capacity(address_formats.len());
+                for &address_format in address_formats {
+                    match self
+                        .existing_address(at_path.as_ref(), address_format)
+                        .await?
+                    {
+                        Some(address) => addresses.push(address),
+                        None => return Err(conflict),
+                    }
+                }
+                Ok(addresses)
+            }
             Err(e) => Err(e),
         }
     }
 
-    /// Reads the address of the existing wallet account at `path`.
-    async fn account_address(&self, path: String) -> Result<String, TurnkeyError> {
+    /// Address of the existing account with `address_format` at the path that
+    /// `at_path` was looked up by. A by-path lookup returns one account even when
+    /// several formats share the path, so another format is looked up by the
+    /// address derived from their shared key. `None` when there is none, or when
+    /// the format's address can't be derived.
+    async fn existing_address(
+        &self,
+        at_path: Option<&WalletAccount>,
+        address_format: &str,
+    ) -> Result<Option<String>, TurnkeyError> {
+        let Some(account) = at_path else {
+            return Ok(None);
+        };
+        if account.address_format == address_format {
+            return Ok(Some(account.address.clone()));
+        }
+        let Some(address) = account
+            .public_key
+            .as_deref()
+            .map(|key| derived_address(key, address_format))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .account_by_address(&address)
+            .await?
+            .map(|account| account.address))
+    }
+
+    async fn account_by_path(&self, path: &str) -> Result<Option<WalletAccount>, TurnkeyError> {
+        self.wallet_account(Some(path.to_string()), None).await
+    }
+
+    async fn account_by_address(
+        &self,
+        address: &str,
+    ) -> Result<Option<WalletAccount>, TurnkeyError> {
+        self.wallet_account(None, Some(address.to_string())).await
+    }
+
+    /// The wallet account at `path` or with `address`, or `None` when Turnkey
+    /// has none (a 404).
+    async fn wallet_account(
+        &self,
+        path: Option<String>,
+        address: Option<String>,
+    ) -> Result<Option<WalletAccount>, TurnkeyError> {
         let request = GetWalletAccountRequest {
             organization_id: self.organization_id.clone(),
             wallet_id: self.wallet_id.clone(),
             path,
+            address,
         };
-        let resp: GetWalletAccountResponse = self
-            .process_request(GET_WALLET_ACCOUNT_PATH, &request, OnConflict::Surface)
-            .await?;
-        Ok(resp.account.address)
-    }
-
-    /// Compressed public key (hex) for `path`: prefers an existing account's
-    /// `publicKey`, else materializes an `ADDRESS_FORMAT_COMPRESSED` account
-    /// (whose address is the compressed key).
-    pub(crate) async fn compressed_pubkey_at(&self, path: String) -> Result<String, TurnkeyError> {
-        let request = GetWalletAccountRequest {
-            organization_id: self.organization_id.clone(),
-            wallet_id: self.wallet_id.clone(),
-            path: path.clone(),
-        };
-        if let Ok(resp) = self
+        match self
             .process_request::<_, GetWalletAccountResponse>(
                 GET_WALLET_ACCOUNT_PATH,
                 &request,
                 OnConflict::Surface,
             )
             .await
-            && let Some(public_key) = resp.account.public_key
+        {
+            Ok(resp) => Ok(Some(resp.account)),
+            Err(TurnkeyError::Http { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Compressed public key (hex) for `path`: prefers an existing account's
+    /// `publicKey`, else creates an `ADDRESS_FORMAT_COMPRESSED` account (whose
+    /// address is the compressed key).
+    pub(crate) async fn compressed_pubkey_at(&self, path: String) -> Result<String, TurnkeyError> {
+        if let Some(public_key) = self
+            .account_by_path(&path)
+            .await?
+            .and_then(|account| account.public_key)
         {
             return Ok(public_key);
         }
-        self.create_account(path, ADDRESS_FORMAT_COMPRESSED).await
+        self.create_account(&path, ADDRESS_FORMAT_COMPRESSED).await
     }
 
     /// Internal (untweaked) public key (hex) for a P2TR account at `path`,
     /// provisioning it P2TR-format if absent. Creating it P2TR (not compressed)
     /// lets the same path later sign its refund output as a tweaked BIP341
     /// key-path spend for a unilateral exit, with one account per leaf path.
-    /// `create_account` returns the taproot address, so the key is read back.
+    /// Creating returns the taproot address, so the key is read back.
     pub(crate) async fn p2tr_pubkey_at(
         &self,
         path: String,
         network: Network,
     ) -> Result<String, TurnkeyError> {
-        let request = GetWalletAccountRequest {
-            organization_id: self.organization_id.clone(),
-            wallet_id: self.wallet_id.clone(),
-            path: path.clone(),
-        };
-        if let Ok(resp) = self
-            .process_request::<_, GetWalletAccountResponse>(
-                GET_WALLET_ACCOUNT_PATH,
-                &request,
-                OnConflict::Surface,
-            )
-            .await
-            && let Some(public_key) = resp.account.public_key
+        if let Some(public_key) = self
+            .account_by_path(&path)
+            .await?
+            .and_then(|account| account.public_key)
         {
             return Ok(public_key);
         }
-        self.create_account(path, bitcoin_p2tr_format(network))
+        self.create_account(&path, bitcoin_p2tr_format(network))
             .await?;
-        let resp: GetWalletAccountResponse = self
-            .process_request(GET_WALLET_ACCOUNT_PATH, &request, OnConflict::Surface)
-            .await?;
-        resp.account.public_key.ok_or_else(|| {
-            TurnkeyError::UnexpectedResponse(
-                "P2TR wallet account did not expose a public key".into(),
-            )
-        })
+        self.account_by_path(&path)
+            .await?
+            .and_then(|account| account.public_key)
+            .ok_or_else(|| {
+                TurnkeyError::UnexpectedResponse(
+                    "P2TR wallet account did not expose a public key".into(),
+                )
+            })
     }
 
     /// Submits a `SIGN_RAW_PAYLOAD` activity: signs `payload_hex` with the
@@ -194,7 +314,7 @@ impl TurnkeyClient {
         path: String,
         address_format: &'static str,
     ) -> Result<SecretKey, TurnkeyError> {
-        let address = self.create_account(path, address_format).await?;
+        let address = self.ensure_account(&path, address_format).await?;
         let mut export_client = ExportClient::new(&QuorumPublicKey::production_signer());
         let target_public_key = export_client
             .target_public_key()
@@ -219,17 +339,50 @@ impl TurnkeyClient {
     }
 }
 
+/// The address Turnkey gives an `address_format` account whose compressed key
+/// is `public_key` (hex), for the formats the SDK creates. `None` for other
+/// formats.
+fn derived_address(public_key: &str, address_format: &str) -> Result<Option<String>, TurnkeyError> {
+    let key = PublicKey::from_str(public_key)
+        .map_err(|e| TurnkeyError::Deserialize(format!("account public key: {e}")))?;
+    let spark = |network: Network| {
+        SparkAddress::new(key, network.into(), None)
+            .to_address_string()
+            .map_err(|e| TurnkeyError::Deserialize(format!("spark address: {e}")))
+    };
+    // A key-path-only taproot output (no script tree).
+    let p2tr = |hrp: KnownHrp| {
+        Address::p2tr(
+            &Secp256k1::verification_only(),
+            key.x_only_public_key().0,
+            None,
+            hrp,
+        )
+        .to_string()
+    };
+    let address = match address_format {
+        ADDRESS_FORMAT_COMPRESSED => hex::encode(key.serialize()),
+        ADDRESS_FORMAT_SPARK_MAINNET => spark(Network::Mainnet)?,
+        ADDRESS_FORMAT_SPARK_REGTEST => spark(Network::Regtest)?,
+        ADDRESS_FORMAT_BITCOIN_MAINNET_P2TR => p2tr(KnownHrp::Mainnet),
+        ADDRESS_FORMAT_BITCOIN_REGTEST_P2TR => p2tr(KnownHrp::Regtest),
+        ADDRESS_FORMAT_BITCOIN_SIGNET_P2TR => p2tr(KnownHrp::Testnets),
+        _ => return Ok(None),
+    };
+    Ok(Some(address))
+}
+
 /// Decodes a hex scalar into 32 bytes, left-padding if Turnkey omitted leading
 /// zeros.
 pub(crate) fn decode_scalar_32(hex_str: &str) -> Result<[u8; 32], TurnkeyError> {
     let bytes =
         hex::decode(hex_str).map_err(|e| TurnkeyError::Deserialize(format!("scalar hex: {e}")))?;
-    if bytes.len() > 32 {
-        return Err(TurnkeyError::Deserialize("scalar exceeds 32 bytes".into()));
-    }
     let mut out = [0u8; 32];
-    let start = 32usize.saturating_sub(bytes.len());
-    out[start..].copy_from_slice(&bytes);
+    let tail = 32usize
+        .checked_sub(bytes.len())
+        .and_then(|start| out.get_mut(start..))
+        .ok_or_else(|| TurnkeyError::Deserialize("scalar exceeds 32 bytes".into()))?;
+    tail.copy_from_slice(&bytes);
     Ok(out)
 }
 
@@ -293,82 +446,11 @@ pub(crate) fn xpriv_from_secret(secret: SecretKey, network: Network) -> Xpriv {
         },
         depth: 0,
         parent_fingerprint: Fingerprint::default(),
-        child_number: ChildNumber::from_normal_idx(0).expect("0 is a valid child index"),
+        child_number: ChildNumber::Normal { index: 0 },
         private_key: secret,
         chain_code: ChainCode::from([0u8; 32]),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
-    use bitcoin::secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
-
-    // secp256k1 group order, big-endian.
-    const N: [u8; 32] = [
-        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
-        0x41, 0x41,
-    ];
-
-    /// Big-endian `N - s`, used to build the high-s twin of a low-s scalar.
-    fn neg_scalar(s: &[u8; 32]) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        let mut borrow = false;
-        for i in (0..32).rev() {
-            let (d1, b1) = N[i].overflowing_sub(s[i]);
-            let (d2, b2) = d1.overflowing_sub(u8::from(borrow));
-            out[i] = d2;
-            borrow = b1 || b2;
-        }
-        out
-    }
-
-    fn recovered_key(compact: &[u8; 64], recovery_id: u8, msg: &Message) -> PublicKey {
-        let secp = Secp256k1::new();
-        let recid = RecoveryId::from_i32(i32::from(recovery_id)).unwrap();
-        let sig = RecoverableSignature::from_compact(compact, recid).unwrap();
-        secp.recover_ecdsa(msg, &sig).unwrap()
-    }
-
-    // A high-s signature from Turnkey must normalize to low-s without losing
-    // recoverability: negating `s` flips the recovery id's low bit, and both the
-    // raw and normalized forms must recover the same key.
-    #[test]
-    fn low_s_normalization_preserves_recovery() {
-        let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let pk = PublicKey::from_secret_key(&secp, &sk);
-        let msg = Message::from_digest([0x42; 32]);
-
-        // secp256k1 always signs low-s, so this is the canonical form.
-        let (recid_low, compact_low) = secp.sign_ecdsa_recoverable(&msg, &sk).serialize_compact();
-        let recid_low = u8::try_from(recid_low.to_i32()).unwrap();
-        let r_hex = hex::encode(&compact_low[..32]);
-        let s_low_hex = hex::encode(&compact_low[32..]);
-
-        // Low-s input passes through untouched and recovers `pk`.
-        let (out, recid) = ecdsa_recoverable_low_s(&r_hex, &s_low_hex, recid_low).unwrap();
-        assert_eq!(out, compact_low);
-        assert_eq!(recid, recid_low);
-        assert_eq!(recovered_key(&out, recid, &msg), pk);
-
-        // High-s twin: s -> N - s, recovery id's low bit flipped. It recovers
-        // `pk` as given, and normalizing it returns the original low-s form.
-        let mut s_low = [0u8; 32];
-        s_low.copy_from_slice(&compact_low[32..]);
-        let s_high = neg_scalar(&s_low);
-        let s_high_hex = hex::encode(s_high);
-        let recid_high = recid_low ^ 1;
-
-        let mut compact_high = compact_low;
-        compact_high[32..].copy_from_slice(&s_high);
-        assert_eq!(recovered_key(&compact_high, recid_high, &msg), pk);
-
-        let (out, recid) = ecdsa_recoverable_low_s(&r_hex, &s_high_hex, recid_high).unwrap();
-        assert_eq!(out, compact_low);
-        assert_eq!(recid, recid_low);
-        assert_eq!(recovered_key(&out, recid, &msg), pk);
-    }
-}
+mod tests;

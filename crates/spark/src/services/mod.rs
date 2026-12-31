@@ -5,6 +5,7 @@ mod htlc;
 mod leaf_split;
 mod lightning;
 mod models;
+mod silent_payment;
 mod swap;
 mod timelock_manager;
 mod transfer;
@@ -18,10 +19,14 @@ pub use error::*;
 pub use htlc::*;
 pub use leaf_split::*;
 pub use lightning::{
-    InvoiceDescription, LightningReceivePayment, LightningSendPayment, LightningSendStatus,
-    LightningService, PayLightningResult, store_preimage_shares,
+    InvoiceDescription, InvoicePreimage, LightningReceivePayment, LightningSendAmounts,
+    LightningSendPayment, LightningSendStatus, LightningService, PayLightningResult,
+    store_preimage_shares,
 };
 pub use models::*;
+pub use silent_payment::{
+    InputKind, SilentPaymentProof, SilentPaymentProofError, validate_silent_payment_payout,
+};
 pub use swap::*;
 pub use timelock_manager::*;
 pub use transfer::*;

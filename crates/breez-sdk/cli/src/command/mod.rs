@@ -1,4 +1,5 @@
 mod advanced;
+mod bridging;
 mod contacts;
 #[cfg(test)]
 mod grammar_tests;
@@ -9,13 +10,14 @@ mod webhooks;
 
 use bitcoin::hashes::{Hash, sha256};
 use breez_sdk_spark::{
-    AssetFilter, AuthorizeTransferRequest, BatchRecipient, BreezSdk, BridgeFromCashAppRequest,
-    BridgeToCashAppRequest, BuyBitcoinRequest, CheckLightningAddressRequest, ClaimDepositRequest,
-    ClaimHtlcPaymentRequest, ClaimTransferRequest, ConversionOptions, ConversionType,
-    CrossChainRouteFilter, CrossChainRoutePair, DeliveryMethod, Fee, FeePolicy,
-    FetchClaimDepositQuoteRequest, FetchConversionLimitsRequest, GetInfoRequest, GetPaymentRequest,
-    GetTokensMetadataRequest, InputType, LightningAddressDetails, ListPaymentsRequest,
-    ListUnclaimedDepositsRequest, LnurlPayRequest, LnurlWithdrawRequest, MaxFee, MoonpayDelivery,
+    AssetFilter, AuthorizeTransferRequest, BatchRecipient, Bolt11InvoiceDescription, BreezSdk,
+    BuyBitcoinRequest, CheckLightningAddressRequest, ClaimDepositRequest, ClaimHtlcPaymentRequest,
+    ClaimTransferRequest, ConversionOptions, ConversionType, CrossChainRouteFilter,
+    CrossChainRoutePair, Fee, FeePolicy, FetchClaimDepositQuoteRequest,
+    FetchConversionLimitsRequest, FetchHtlcPaymentsRequest, FetchLightningSendStatusRequest,
+    GetInfoRequest, GetPaymentRequest, GetTokensMetadataRequest, InputType,
+    LightningAddressDetails, ListPaymentsRequest, ListUnclaimedDepositsRequest, LnurlPayRequest,
+    LnurlWithdrawRequest, MaxFee, MaxOnchainFee, MoonpayDelivery, MtPelerinAmount,
     OnchainConfirmationSpeed, PaymentDetailsFilter, PaymentRequest, PaymentStatus, PaymentType,
     PrepareLnurlPayRequest, PreparePullPaymentRequest, PrepareSendBatchRequest,
     PrepareSendPaymentRequest, PullReceiver, ReceivePaymentMethod, ReceivePaymentRequest,
@@ -36,6 +38,7 @@ use std::{
 };
 
 use crate::command::advanced::AdvancedCommand;
+use crate::command::bridging::BridgingCommand;
 use crate::command::contacts::ContactCommand;
 use crate::command::issuer::IssuerCommand;
 use crate::command::stable_balance::StableBalanceCommand;
@@ -156,6 +159,12 @@ pub enum Command {
         /// The ID of the payment to retrieve
         payment_id: String,
     },
+
+    /// Fetch the status of this wallet's Lightning payment of a Bolt11 invoice from the operators
+    FetchLightningSendStatus {
+        /// The Bolt11 invoice to look up
+        invoice: String,
+    },
     Sync,
     /// Lists payments
     ListPayments {
@@ -238,6 +247,14 @@ pub enum Command {
         #[arg(long)]
         hodl: bool,
 
+        /// Preimage (hex) to create the bolt11 invoice for, instead of one the SDK generates.
+        #[arg(long, conflicts_with = "hodl")]
+        preimage: Option<String>,
+
+        /// Description hash (hex SHA-256) for the bolt11 invoice, instead of a description.
+        #[arg(long, conflicts_with = "description")]
+        description_hash: Option<String>,
+
         /// Request a new bitcoin deposit address instead of reusing the current one.
         #[arg(long)]
         new_address: bool,
@@ -267,6 +284,12 @@ pub enum Command {
             conflicts_with = "token_identifier"
         )]
         cross_chain_to_bitcoin: bool,
+
+        /// The payer's address on the route's chain, where a cross-chain deposit
+        /// that can't be delivered is refunded. Required when the payer sends
+        /// from an exchange.
+        #[arg(long = "cross-chain-refund-address")]
+        cross_chain_refund_address: Option<String>,
     },
 
     /// Pay the given payment request
@@ -277,6 +300,7 @@ pub enum Command {
 
         /// Optional amount to pay. By default is denominated in sats.
         /// If a token identifier is provided, the amount will be denominated in the token base units.
+        /// Omit it to pay the amount a cross-chain URI requests.
         #[arg(short = 'a', long)]
         amount: Option<u128>,
 
@@ -390,6 +414,20 @@ pub enum Command {
     ClaimHtlcPayment {
         /// The preimage of the HTLC (hex string)
         preimage: String,
+
+        /// The ID of the payment to claim. The claim fails unless the claimable HTLC is this payment
+        #[arg(long)]
+        transfer_id: Option<String>,
+
+        /// The least the HTLC has to lock, in sats. The claim fails if it locks less
+        #[arg(long)]
+        min_amount_sats: Option<u64>,
+    },
+
+    /// Fetch the HTLC payments locked to a payment hash from the operators
+    FetchHtlcPayments {
+        /// The payment hash to look up (hex string)
+        payment_hash: String,
     },
 
     ClaimDeposit {
@@ -399,7 +437,7 @@ pub enum Command {
         /// The vout of the deposit
         vout: u32,
 
-        /// The max fee to claim the deposit
+        /// The max fee in sats to claim the deposit. Combined with --sat-per-vbyte or --recommended-fee-leeway, it is a fixed amount added on top of that fee.
         #[arg(long)]
         fee_sat: Option<u64>,
 
@@ -411,7 +449,7 @@ pub enum Command {
         #[arg(long)]
         recommended_fee_leeway: Option<u64>,
 
-        /// A share of the deposit amount, in parts per million, allowed on top of the max fee per vbyte or the recommended fee
+        /// A share of the deposit amount, in parts per million, allowed on top of the max fee
         #[arg(long)]
         proportional_ppm: Option<u32>,
     },
@@ -447,7 +485,7 @@ pub enum Command {
     ListUnclaimedDeposits,
     /// Buy Bitcoin using an external provider
     BuyBitcoin {
-        /// Provider to use: "moonpay" (default) or "cashapp"
+        /// Provider to use: "moonpay" (default), "cashapp" or "mtpelerin"
         #[arg(long, default_value = "moonpay")]
         provider: String,
 
@@ -464,51 +502,17 @@ pub enum Command {
         #[arg(long = "fees-included", action = clap::ArgAction::SetTrue, requires = "amount")]
         fees_included: bool,
 
+        /// Fiat to spend, in whole units of `--source-currency` (Mt Pelerin only)
+        #[arg(long, requires = "source_currency", conflicts_with_all = ["amount_sat", "amount"])]
+        source_amount: Option<u64>,
+
+        /// Currency of `--source-amount`, such as EUR (Mt Pelerin only)
+        #[arg(long, requires = "source_amount")]
+        source_currency: Option<String>,
+
         /// Custom redirect URL after purchase completion (`MoonPay` only)
         #[arg(long)]
         redirect_url: Option<String>,
-    },
-    /// Bridge from Cash App to USDC/USDT on an external chain. Returns a
-    /// `cash.app` link for the payer to open.
-    BridgeFromCashApp {
-        /// Recipient address on the destination chain (EVM/Solana/Tron)
-        recipient: String,
-
-        /// Amount in the destination stablecoin's base units (6 decimals for
-        /// USDC/USDT), so `1000000` = 1 USDC, about $1
-        #[arg(long)]
-        amount: u128,
-
-        /// Deduct fees from the amount instead of adding them on top
-        #[arg(long = "fees-included", action = clap::ArgAction::SetTrue)]
-        fees_included: bool,
-
-        /// Maximum slippage in basis points
-        #[arg(long)]
-        max_slippage_bps: Option<u32>,
-    },
-    /// Bridge USDC/USDT from an external chain to a Cash App user. Returns the
-    /// deposit for the payer to make.
-    BridgeToCashApp {
-        /// Cash App username (`alice` or `$alice`) or Cash App Lightning address
-        recipient: String,
-
-        /// Amount in the source stablecoin's base units (6 decimals for
-        /// USDC/USDT), so `1000000` = 1 USDC, about $1
-        #[arg(long)]
-        amount: u128,
-
-        /// The payer's address on the source chain, refunded if delivery fails
-        #[arg(long)]
-        refund_address: String,
-
-        /// Deduct fees from the amount instead of adding them on top
-        #[arg(long = "fees-included", action = clap::ArgAction::SetTrue)]
-        fees_included: bool,
-
-        /// Maximum slippage in basis points
-        #[arg(long)]
-        max_slippage_bps: Option<u32>,
     },
     CheckLightningAddressAvailable {
         /// The username to check
@@ -604,6 +608,11 @@ pub enum Command {
     #[command(subcommand)]
     Advanced(AdvancedCommand),
 
+    /// Bridging commands: orders in which a payer on another chain or on
+    /// Lightning pays a recipient, with no funds moving through the SDK
+    #[command(subcommand)]
+    Bridging(BridgingCommand),
+
     /// Issuer related commands
     #[command(subcommand)]
     Issuer(IssuerCommand),
@@ -656,6 +665,13 @@ pub(crate) async fn execute_command(
         }
         Command::GetPayment { payment_id } => {
             let value = sdk.get_payment(GetPaymentRequest { payment_id }).await?;
+            print_value(&value)?;
+            Ok(true)
+        }
+        Command::FetchLightningSendStatus { invoice } => {
+            let value = sdk
+                .fetch_lightning_send_status(FetchLightningSendStatusRequest { invoice })
+                .await?;
             print_value(&value)?;
             Ok(true)
         }
@@ -734,39 +750,12 @@ pub(crate) async fn execute_command(
             recommended_fee_leeway,
             proportional_ppm,
         } => {
-            if proportional_ppm.is_some()
-                && sat_per_vbyte.is_none()
-                && recommended_fee_leeway.is_none()
-            {
-                return Err(anyhow::anyhow!(
-                    "proportional_ppm requires sat_per_vbyte or recommended_fee_leeway"
-                ));
-            }
-            let max_fee = if let Some(recommended_fee_leeway) = recommended_fee_leeway {
-                if fee_sat.is_some() || sat_per_vbyte.is_some() {
-                    return Err(anyhow::anyhow!(
-                        "Cannot specify fee_sat or sat_per_vbyte when using recommended fee"
-                    ));
-                }
-                Some(MaxFee::NetworkRecommended {
-                    leeway_sat_per_vbyte: recommended_fee_leeway,
-                    proportional_ppm,
-                })
-            } else {
-                match (fee_sat, sat_per_vbyte) {
-                    (Some(_), Some(_)) => {
-                        return Err(anyhow::anyhow!(
-                            "Cannot specify both fee_sat and sat_per_vbyte"
-                        ));
-                    }
-                    (Some(fee_sat), None) => Some(MaxFee::Fixed { amount: fee_sat }),
-                    (None, Some(sat_per_vbyte)) => Some(MaxFee::Rate {
-                        sat_per_vbyte,
-                        proportional_ppm,
-                    }),
-                    (None, None) => None,
-                }
-            };
+            let max_fee = claim_max_fee(
+                fee_sat,
+                sat_per_vbyte,
+                recommended_fee_leeway,
+                proportional_ppm,
+            )?;
             let value = sdk
                 .claim_deposit(ClaimDepositRequest {
                     txid,
@@ -826,6 +815,8 @@ pub(crate) async fn execute_command(
             amount_sat,
             amount,
             fees_included,
+            source_amount,
+            source_currency,
             redirect_url,
         } => {
             let request = match provider.to_lowercase().as_str() {
@@ -834,6 +825,22 @@ pub(crate) async fn execute_command(
                         anyhow::anyhow!("--amount-sat is required when --provider is cashapp")
                     })?;
                     BuyBitcoinRequest::CashApp { amount_sats }
+                }
+                "mtpelerin" | "mt_pelerin" | "mt-pelerin" => {
+                    let mt_pelerin_amount = match (amount_sat, source_amount.zip(source_currency)) {
+                        (Some(amount_sats), _) => MtPelerinAmount::Destination { amount_sats },
+                        (None, Some((amount, currency))) => {
+                            MtPelerinAmount::Source { amount, currency }
+                        }
+                        (None, None) => {
+                            return Err(anyhow::anyhow!(
+                                "--amount-sat or --source-amount is required when --provider is mtpelerin"
+                            ));
+                        }
+                    };
+                    BuyBitcoinRequest::MtPelerin {
+                        amount: mt_pelerin_amount,
+                    }
                 }
                 _ => {
                     let delivery = match (amount, amount_sat) {
@@ -857,111 +864,9 @@ pub(crate) async fn execute_command(
             println!("Open this URL in a browser to complete the purchase:");
             println!("{}", value.url);
             if let Some(info) = &value.cross_chain_info {
-                println!("Delivered as USDC on Solana. Quote:");
+                println!("Conversion quote:");
                 print_value(info)?;
             }
-            Ok(true)
-        }
-        Command::BridgeFromCashApp {
-            recipient,
-            amount,
-            fees_included,
-            max_slippage_bps,
-        } => {
-            let InputType::CrossChainAddress(address_details) = sdk.parse(&recipient).await? else {
-                return Err(anyhow::anyhow!(
-                    "Recipient must be a cross-chain (EVM/Solana/Tron) address"
-                ));
-            };
-            let address = address_details.address.clone();
-            let route = select_cross_chain_route(
-                sdk,
-                rl,
-                CrossChainRouteFilter::Send {
-                    address_details,
-                    delivery_method: Some(DeliveryMethod::Lightning),
-                },
-            )
-            .await?;
-            let fee_policy = if fees_included {
-                Some(FeePolicy::FeesIncluded)
-            } else {
-                None
-            };
-            let response = sdk
-                .bridge_from_cash_app(BridgeFromCashAppRequest {
-                    address,
-                    route,
-                    amount,
-                    fee_policy,
-                    max_slippage_bps,
-                })
-                .await?;
-            println!("Open this URL in a browser to complete the purchase:");
-            println!("{}", response.url);
-            println!(
-                "Deposit ~{} sats; recipient receives ~{} {}, service fee {} {}, expires {}",
-                response.amount_sats,
-                response.estimated_out,
-                response.asset,
-                response.service_fee_amount,
-                service_fee_denomination(
-                    response.service_fee_asset.as_deref(),
-                    response.service_fee_asset_decimals,
-                ),
-                response.expires_at,
-            );
-            Ok(true)
-        }
-        Command::BridgeToCashApp {
-            recipient,
-            amount,
-            refund_address,
-            fees_included,
-            max_slippage_bps,
-        } => {
-            let route = select_cross_chain_route(
-                sdk,
-                rl,
-                CrossChainRouteFilter::Receive {
-                    contract_address: None,
-                    delivery_method: Some(DeliveryMethod::Lightning),
-                },
-            )
-            .await?;
-            let fee_policy = if fees_included {
-                Some(FeePolicy::FeesIncluded)
-            } else {
-                None
-            };
-            let response = sdk
-                .bridge_to_cash_app(BridgeToCashAppRequest {
-                    recipient,
-                    route: route.clone(),
-                    amount,
-                    fee_policy,
-                    refund_address,
-                    max_slippage_bps,
-                })
-                .await?;
-            let info = response.info;
-            println!("Ask the payer to pay:");
-            println!("{}", response.payment_request);
-            println!(
-                "Deposit {} {} on {} to {}. Recipient receives ~{} sats, service fee {} {}, \
-                 expires at {}",
-                info.deposit_amount,
-                route.asset,
-                route.chain,
-                info.deposit_address,
-                info.expected_received_amount,
-                info.service_fee_amount,
-                service_fee_denomination(
-                    info.service_fee_asset.as_deref(),
-                    info.service_fee_asset_decimals,
-                ),
-                info.expires_at,
-            );
             Ok(true)
         }
         Command::Receive {
@@ -972,11 +877,14 @@ pub(crate) async fn execute_command(
             expiry_secs,
             sender_public_key,
             hodl,
+            preimage,
+            description_hash,
             new_address,
             cross_chain_max_slippage_bps,
             cross_chain_fees_included,
             cross_chain_target_overpay_bps,
             cross_chain_to_bitcoin,
+            cross_chain_refund_address,
         } => {
             let payment_method = match payment_method {
                 ReceivePaymentMethodArg::SparkAddress => ReceivePaymentMethod::SparkAddress,
@@ -1014,12 +922,19 @@ pub(crate) async fn execute_command(
                         None
                     };
 
+                    let description = match description_hash {
+                        Some(hash) => Bolt11InvoiceDescription::Hash { hash },
+                        None => Bolt11InvoiceDescription::Memo {
+                            memo: description.unwrap_or_default(),
+                        },
+                    };
                     ReceivePaymentMethod::Bolt11Invoice {
-                        description: description.unwrap_or_default(),
+                        description,
                         amount_sats: amount.map(TryInto::try_into).transpose()?,
                         expiry_secs,
                         payment_hash,
                         receiver_identity_public_key: None,
+                        preimage,
                     }
                 }
                 ReceivePaymentMethodArg::CrossChain => {
@@ -1050,6 +965,7 @@ pub(crate) async fn execute_command(
                         fee_mode,
                         max_slippage_bps: cross_chain_max_slippage_bps,
                         target_overpay_bps: cross_chain_target_overpay_bps,
+                        refund_address: cross_chain_refund_address,
                     }
                 }
             };
@@ -1185,11 +1101,12 @@ pub(crate) async fn execute_command(
                     service_fee_asset.as_deref(),
                     service_fee_asset_decimals,
                 );
-                let denomination = if token_identifier.is_some() {
-                    "token base units"
-                } else {
-                    "sats"
-                };
+                let denomination =
+                    if token_identifier.is_some() || prepare_response.token_identifier.is_some() {
+                        "token base units"
+                    } else {
+                        "sats"
+                    };
                 println!(
                     "Cross-chain send: {amount_in} {denomination} (~{asset_amount_in} {}) \
                     → ~{estimated_out} {} on {} to {recipient_address}",
@@ -1424,11 +1341,26 @@ pub(crate) async fn execute_command(
             Ok(true)
         }
 
-        Command::ClaimHtlcPayment { preimage } => {
+        Command::ClaimHtlcPayment {
+            preimage,
+            transfer_id,
+            min_amount_sats,
+        } => {
             let res = sdk
-                .claim_htlc_payment(ClaimHtlcPaymentRequest { preimage })
+                .claim_htlc_payment(ClaimHtlcPaymentRequest {
+                    preimage,
+                    transfer_id,
+                    min_amount_sats,
+                })
                 .await?;
             print_value(&res.payment)?;
+            Ok(true)
+        }
+        Command::FetchHtlcPayments { payment_hash } => {
+            let value = sdk
+                .fetch_htlc_payments(FetchHtlcPaymentsRequest { payment_hash })
+                .await?;
+            print_value(&value)?;
             Ok(true)
         }
         Command::CheckLightningAddressAvailable { username } => {
@@ -1567,6 +1499,7 @@ pub(crate) async fn execute_command(
             Ok(true)
         }
         Command::Advanced(cmd) => advanced::handle_command(rl, sdk, cmd).await,
+        Command::Bridging(cmd) => bridging::handle_command(rl, sdk, cmd).await,
         Command::Issuer(issuer_command) => {
             issuer::handle_command(token_issuer, issuer_command).await
         }
@@ -1594,11 +1527,12 @@ async fn select_cross_chain_route(
     if routes.len() == 1 {
         let route = routes.into_iter().next().unwrap();
         println!(
-            "Auto-selected route: {} on {}{} [{:?}]",
+            "Auto-selected route: {} on {}{} [{:?}]{}",
             route.asset,
             route.chain,
             maybe_truncate_address(route.contract_address.as_deref()),
-            route.provider
+            route.provider,
+            requested_amount_label(&route),
         );
         return Ok(route);
     }
@@ -1607,11 +1541,12 @@ async fn select_cross_chain_route(
     for (i, route) in routes.iter().enumerate() {
         let idx = i.saturating_add(1);
         println!(
-            "  {idx}. {} on {}{} [{:?}]",
+            "  {idx}. {} on {}{} [{:?}]{}",
             route.asset,
             route.chain,
             maybe_truncate_address(route.contract_address.as_deref()),
             route.provider,
+            requested_amount_label(route),
         );
     }
 
@@ -1629,6 +1564,49 @@ async fn select_cross_chain_route(
         .ok_or_else(|| anyhow::anyhow!("Selection out of range"))?;
 
     Ok(route)
+}
+
+fn requested_amount_label(route: &CrossChainRoutePair) -> String {
+    route
+        .requested_amount
+        .map(|amount| format!(", requests {amount} base units"))
+        .unwrap_or_default()
+}
+
+fn claim_max_fee(
+    fee_sat: Option<u64>,
+    sat_per_vbyte: Option<u64>,
+    recommended_fee_leeway: Option<u64>,
+    proportional_ppm: Option<u32>,
+) -> anyhow::Result<Option<MaxFee>> {
+    let (onchain, fixed_sats) = match (fee_sat, sat_per_vbyte, recommended_fee_leeway) {
+        (_, Some(_), Some(_)) => {
+            return Err(anyhow::anyhow!(
+                "Cannot specify both sat_per_vbyte and recommended_fee_leeway"
+            ));
+        }
+        (fee_sat, Some(sat_per_vbyte), None) => (MaxOnchainFee::Rate { sat_per_vbyte }, fee_sat),
+        (fee_sat, None, Some(leeway_sat_per_vbyte)) => (
+            MaxOnchainFee::NetworkRecommended {
+                leeway_sat_per_vbyte,
+            },
+            fee_sat,
+        ),
+        (Some(amount), None, None) => (MaxOnchainFee::Fixed { amount }, None),
+        (None, None, None) => {
+            if proportional_ppm.is_some() {
+                return Err(anyhow::anyhow!(
+                    "proportional_ppm requires fee_sat, sat_per_vbyte or recommended_fee_leeway"
+                ));
+            }
+            return Ok(None);
+        }
+    };
+    Ok(Some(MaxFee {
+        onchain,
+        proportional_ppm,
+        fixed_sats,
+    }))
 }
 
 fn maybe_truncate_address(addr: Option<&str>) -> String {
@@ -1743,7 +1721,7 @@ fn serialize<T: serde::Serialize>(value: &T) -> Result<String, serde_json::Error
 }
 
 /// Unit label for a cross-chain service fee: sats when no asset is set.
-fn service_fee_denomination(asset: Option<&str>, decimals: Option<u32>) -> String {
+pub(crate) fn service_fee_denomination(asset: Option<&str>, decimals: Option<u32>) -> String {
     match (asset, decimals) {
         (None, _) => "sats".to_string(),
         (Some(asset), Some(decimals)) => format!("{asset} ({decimals} decimals)"),

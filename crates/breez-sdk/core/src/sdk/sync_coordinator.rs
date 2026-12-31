@@ -51,18 +51,14 @@ impl SyncCoordinator {
     ///
     /// Guarantees the result is from a sync that started AFTER this call.
     /// Multiple concurrent callers with the same `sync_type` share the same sync.
+    /// Cancellation-safe: dropping the future stops only the wait, never the loop.
     pub async fn trigger_sync_and_wait(
         &self,
         sync_type: SyncType,
         force: bool,
     ) -> Result<(), SdkError> {
         let (tx, rx) = oneshot::channel();
-
-        let should_run = self.add_waiter(sync_type, force, Some(tx)).await;
-
-        if should_run {
-            self.run_sync_loop().await;
-        }
+        self.trigger(sync_type, force, Some(tx)).await;
 
         rx.await
             .map_err(|_| SdkError::Generic("Sync completion channel closed".to_string()))?
@@ -72,9 +68,21 @@ impl SyncCoordinator {
     ///
     /// Uses the same coalescing mechanism but doesn't block the caller.
     pub async fn trigger_sync_no_wait(&self, sync_type: SyncType, force: bool) {
-        let should_run = self.add_waiter(sync_type, force, None).await;
+        self.trigger(sync_type, force, None).await;
+    }
 
-        if should_run {
+    /// Queue a waiter, and start the sync loop if none is running.
+    ///
+    /// The loop runs on its own task, never on the caller's: a loop dropped
+    /// mid-sync would leave `sync_running` set, and every later sync would wait
+    /// forever. No await point separates claiming the loop from spawning it.
+    async fn trigger(
+        &self,
+        sync_type: SyncType,
+        force: bool,
+        sender: Option<oneshot::Sender<Result<(), SdkError>>>,
+    ) {
+        if self.add_waiter(sync_type, force, sender).await {
             let coordinator = self.clone();
             platform_utils::spawn(async move {
                 coordinator.run_sync_loop().await;
@@ -110,13 +118,11 @@ impl SyncCoordinator {
             // Take waiters matching the first waiter's sync_type
             let (sync_type, force, batch_senders) = {
                 let mut inner = self.inner.lock().await;
-                if inner.waiters.is_empty() {
+                // Use first waiter's sync_type as the batch type
+                let Some(batch_type) = inner.waiters.first().map(|w| w.sync_type.clone()) else {
                     inner.sync_running = false;
                     return;
-                }
-
-                // Use first waiter's sync_type as the batch type
-                let batch_type = inner.waiters[0].sync_type.clone();
+                };
                 let mut batch_force = false;
                 let mut batch_senders = Vec::new();
                 let mut remaining = Vec::new();
@@ -170,3 +176,6 @@ impl SyncCoordinator {
             .map_err(|_| SdkError::Generic("Sync reply channel closed".to_string()))?
     }
 }
+
+#[cfg(test)]
+mod tests;

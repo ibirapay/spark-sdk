@@ -2,8 +2,11 @@
 name = "spark-wallet"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 
 [features]
+default = ["tokens"]
+tokens = ["spark/tokens"]             # Token transactions and token allowances
 browser-tests = []                    # Enable browser wasm-pack tests
 test-utils = ["spark/test-utils"]     # Expose shared test helpers for downstream crates
 
@@ -36,3 +39,5 @@ uuid = { workspace = true, features = ["js"] }
 # WASM dev dependencies
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test.workspace = true
+[lints]
+workspace = true

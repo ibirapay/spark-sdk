@@ -53,31 +53,6 @@ impl PerReceiveOutcome {
     }
 }
 
-/// A swap that ran and then failed delivered the conversion, so it settles as
-/// converted rather than as a failure. Returns its legs when both were
-/// recorded, and `None` when the swap ran but they were not.
-fn settle_swap_that_ran(
-    result: Result<TokenConversionResponse, ConversionError>,
-) -> Result<Option<TokenConversionResponse>, ConversionError> {
-    match result {
-        Ok(response) => Ok(Some(response)),
-        Err(ConversionError::FailedAfterSwap {
-            message,
-            sent_payment_id,
-            received_payment_id,
-        }) => {
-            warn!("Conversion ran, then failed: {message}");
-            Ok(sent_payment_id.zip(received_payment_id).map(
-                |(sent_payment_id, received_payment_id)| TokenConversionResponse {
-                    sent_payment_id,
-                    received_payment_id,
-                },
-            ))
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// How a swap ended, from the conversion info on one of its legs.
 fn classify_per_receive_outcome(leg: &Payment) -> PerReceiveOutcome {
     let status = extract_conversion_info(leg.details.clone()).map(|info| info.status().clone());
@@ -140,9 +115,11 @@ impl StableBalanceCore {
             .get_payments_by_parent_ids(vec![parent_payment_id.to_string()])
             .await
             .is_ok_and(|children| {
+                // The sent leg is nested before converting, so only both legs
+                // show the conversion was linked.
                 children
                     .get(parent_payment_id)
-                    .is_some_and(|legs| !legs.is_empty())
+                    .is_some_and(|legs| legs.len() >= 2)
             });
         if linked {
             return;
@@ -283,6 +260,20 @@ impl StableBalance {
             "Per-receive conversion triggered: converting {amount_sats} sats to {active_token_identifier} for payment {parent_payment_id}",
         );
 
+        // The deposit's id is known before it is made, so it is nested under
+        // the receive now rather than listing as a payment of its own while
+        // the conversion runs.
+        self.core
+            .storage
+            .insert_payment_metadata(
+                transfer_id.to_string(),
+                PaymentMetadata {
+                    parent_payment_id: Some(parent_payment_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
         // Perform conversion with deterministic transfer_id for idempotency
         let options = ConversionOptions {
             conversion_type: ConversionType::FromBitcoin,
@@ -298,12 +289,11 @@ impl StableBalance {
                 &ConversionPurpose::AutoConversion,
                 Some(&active_token_identifier),
                 ConversionAmount::AmountIn(amount_sats),
+                None,
                 Some(transfer_id),
             )
             .await;
-        let Some(response) = settle_swap_that_ran(converted)? else {
-            return Ok(PerReceiveOutcome::Converted);
-        };
+        let response = converted?;
         self.core.link_legs(parent_payment_id, &response).await?;
 
         info!(
@@ -388,11 +378,10 @@ impl StableBalance {
                 Some(&active_token_identifier),
                 ConversionAmount::AmountIn(u128::from(balance_sats)),
                 None,
+                None,
             )
             .await;
-        let Some(response) = settle_swap_that_ran(converted)? else {
-            return Ok(true);
-        };
+        let response = converted?;
 
         // Link sent payment as child of received payment
         self.core
@@ -496,11 +485,10 @@ impl StableBalance {
                 Some(&token_identifier.to_string()),
                 ConversionAmount::AmountIn(token_balance),
                 None,
+                None,
             )
             .await;
-        let Some(response) = settle_swap_that_ran(converted)? else {
-            return Ok(true);
-        };
+        let response = converted?;
 
         // Link sent payment as child of received payment (same pattern as auto_convert)
         self.core
@@ -575,6 +563,7 @@ impl StableBalance {
             .token_converter
             .validate(
                 Some(from_btc_options),
+                &ConversionPurpose::AutoConversion,
                 Some(&token_id),
                 ConversionAmount::AmountIn(u128::from(balance_sats)),
             )
@@ -600,126 +589,4 @@ impl StableBalance {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::{
-        ConversionInfo, PaymentDetails, PaymentMethod, PaymentStatus, PaymentType,
-    };
-
-    fn sent_leg(status: Option<ConversionStatus>) -> Payment {
-        Payment {
-            id: "sent-leg".to_string(),
-            payment_type: PaymentType::Send,
-            status: PaymentStatus::Completed,
-            amount: 5_000,
-            fees: 0,
-            timestamp: 1,
-            method: PaymentMethod::Spark,
-            details: Some(PaymentDetails::Spark {
-                invoice_details: None,
-                htlc_details: None,
-                conversion_info: status.map(|status| ConversionInfo::Amm {
-                    pool_id: "pool".to_string(),
-                    conversion_id: "conversion".to_string(),
-                    status,
-                    fee: None,
-                    purpose: None,
-                    amount_adjustment: None,
-                    degradation: None,
-                }),
-            }),
-            conversion_details: None,
-        }
-    }
-
-    /// The sent leg's own record decides the outcome.
-    #[test]
-    fn a_sent_leg_is_classified_by_how_its_swap_ended() {
-        let cases = [
-            (
-                Some(ConversionStatus::Completed),
-                PerReceiveOutcome::AlreadyConverted,
-            ),
-            (
-                Some(ConversionStatus::Refunded),
-                PerReceiveOutcome::ConversionFailed,
-            ),
-            (
-                Some(ConversionStatus::RefundNeeded),
-                PerReceiveOutcome::Undetermined,
-            ),
-            (
-                Some(ConversionStatus::Failed),
-                PerReceiveOutcome::ConversionFailed,
-            ),
-            (
-                Some(ConversionStatus::Pending),
-                PerReceiveOutcome::Undetermined,
-            ),
-            (None, PerReceiveOutcome::Undetermined),
-        ];
-        for (status, expected) in cases {
-            assert_eq!(
-                classify_per_receive_outcome(&sent_leg(status.clone())),
-                expected,
-                "{status:?}"
-            );
-        }
-    }
-
-    /// Only an unknown outcome leaves the payment unsettled.
-    #[test]
-    fn each_outcome_settles_to_its_status() {
-        use PerReceiveOutcome::*;
-        let cases = [
-            (Converted, Some(ConversionStatus::Completed), true),
-            (AlreadyConverted, Some(ConversionStatus::Completed), false),
-            (ConversionFailed, Some(ConversionStatus::Failed), false),
-            (Declined, Some(ConversionStatus::Failed), false),
-            (Undetermined, None, false),
-        ];
-        for (outcome, status, converted) in cases {
-            assert_eq!(outcome.terminal_status(), status, "{outcome:?}");
-            assert_eq!(outcome.converted(), converted, "{outcome:?}");
-        }
-    }
-
-    fn failed_after_swap(sent: Option<&str>, received: Option<&str>) -> ConversionError {
-        ConversionError::FailedAfterSwap {
-            message: "failed after the swap".to_string(),
-            sent_payment_id: sent.map(str::to_string),
-            received_payment_id: received.map(str::to_string),
-        }
-    }
-
-    /// A swap that ran counts as converted, and its legs are returned only when
-    /// both ids resolved.
-    #[test]
-    fn a_swap_that_ran_settles_with_its_legs() {
-        let legs = settle_swap_that_ran(Err(failed_after_swap(Some("sent"), Some("received"))))
-            .unwrap()
-            .unwrap();
-        assert_eq!(legs.sent_payment_id, "sent");
-        assert_eq!(legs.received_payment_id, "received");
-
-        for (sent, received) in [(Some("sent"), None), (None, Some("received")), (None, None)] {
-            assert!(
-                settle_swap_that_ran(Err(failed_after_swap(sent, received)))
-                    .unwrap()
-                    .is_none(),
-                "{sent:?} {received:?}"
-            );
-        }
-
-        let failed = settle_swap_that_ran(Err(ConversionError::ConversionFailed("x".to_string())));
-        assert!(matches!(failed, Err(ConversionError::ConversionFailed(_))));
-
-        let converted = settle_swap_that_ran(Ok(TokenConversionResponse {
-            sent_payment_id: "sent".to_string(),
-            received_payment_id: "received".to_string(),
-        }))
-        .unwrap()
-        .unwrap();
-        assert_eq!(converted.received_payment_id, "received");
-    }
-}
+mod tests;

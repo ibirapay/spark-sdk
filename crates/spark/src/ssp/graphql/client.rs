@@ -16,20 +16,27 @@ use crate::ssp::graphql::queries::{
     self, claim_static_deposit, complete_coop_exit, coop_exit_fee_quote,
     create_claim_instant_static_deposit, create_instant_static_deposit_quote,
     delete_wallet_webhook, leaves_swap_fee_estimate, lightning_send_fee_estimate,
-    register_wallet_webhook, request_coop_exit, request_lightning_receive, request_lightning_send,
-    request_swap, static_deposit_quote, transfers, user_request, wallet_webhooks,
+    register_wallet_webhook, request_coop_exit, request_coop_exit_with_silent_payment_proof,
+    request_lightning_receive, request_lightning_send, request_swap, static_deposit_quote,
+    transfers, user_request, wallet_webhooks,
 };
 use crate::ssp::graphql::{
     BitcoinNetwork, ClaimStaticDeposit, CoopExitRequest, CurrencyAmount, GraphQLClientConfig,
     InstantStaticDepositClaim, InstantStaticDepositQuoteResult, LeavesSwapRequest,
-    LightningReceiveRequest, LightningSendRequest, SparkWalletWebhookEventType, StaticDepositQuote,
-    WebhookEntry,
+    LightningReceiveRequest, LightningSendRequest, SilentPaymentProof, SparkWalletWebhookEventType,
+    StaticDepositQuote, WebhookEntry,
 };
 use crate::ssp::{
     ClaimStaticDepositInput, CoopExitFeeQuote, CreateClaimInstantStaticDepositInput,
     RequestCoopExitInput, RequestLightningReceiveInput, RequestLightningSendInput,
     RequestSwapInput, RetryConfig, SspTransfer,
 };
+use crate::utils::backoff_delay_ms;
+
+/// The most ids one `Transfers` request carries: the SSP refuses a long list, and
+/// a wallet that claims a large backlog looks up thousands of transfers at once.
+/// Its limit is not known. 50 is the size of a payment sync page, which it accepts.
+const TRANSFERS_PER_REQUEST: usize = 50;
 
 pub(crate) async fn post_graphql_query<Q: GraphQLQuery, T>(
     client: &dyn HttpClient,
@@ -53,7 +60,6 @@ where
 
     let status_code = response.status;
     let text = &response.body;
-    tracing::trace!("Response: {text:?}");
     if !response.is_success() {
         return Err(GraphQLError::Network {
             reason: text.clone(),
@@ -76,7 +82,7 @@ where
 }
 
 /// GraphQL client for interacting with the Spark server
-pub struct GraphQLClient {
+pub(crate) struct GraphQLClient {
     client: Arc<dyn HttpClient>,
     base_url: String,
     schema_endpoint: String,
@@ -85,11 +91,11 @@ pub struct GraphQLClient {
 }
 
 impl GraphQLClient {
-    /// Create a new GraphQLClient using the supplied HTTP client.
+    /// Create a new `GraphQLClient` using the supplied HTTP client.
     ///
     /// All SDK instances built with the same `client` share its underlying
     /// pooled `reqwest::Client` and its baked-in user-agent.
-    pub fn new_with_client(
+    pub(crate) fn new_with_client(
         config: GraphQLClientConfig,
         header_provider: Arc<dyn HeaderProvider>,
         client: Arc<dyn HttpClient>,
@@ -111,7 +117,7 @@ impl GraphQLClient {
         format!("{}/{}", self.base_url, self.schema_endpoint)
     }
 
-    pub async fn post_query_inner<Q: GraphQLQuery, T>(
+    pub(crate) async fn post_query_inner<Q: GraphQLQuery, T>(
         &self,
         url: &str,
         headers: &HashMap<String, String>,
@@ -128,7 +134,7 @@ impl GraphQLClient {
     /// Retries once on a 401 after force-refreshing auth headers (re-minting the
     /// session, bypassing any cached token), and up to `retry_config.max_retries`
     /// times on transient 5xx responses with exponential backoff and jitter.
-    pub async fn post_query<Q: GraphQLQuery, T>(
+    pub(crate) async fn post_query<Q: GraphQLQuery, T>(
         &self,
         variables: T,
     ) -> GraphQLResult<Q::ResponseData>
@@ -174,22 +180,22 @@ impl GraphQLClient {
             }
 
             if (500..600).contains(status_code) && server_attempt < self.retry_config.max_retries {
-                let base = self
-                    .retry_config
-                    .base_delay_ms
-                    .saturating_mul(1u64 << server_attempt)
-                    .min(self.retry_config.max_delay_ms);
+                let base = backoff_delay_ms(
+                    self.retry_config.base_delay_ms,
+                    server_attempt.saturating_add(1),
+                    self.retry_config.max_delay_ms,
+                );
                 let jitter = rand::thread_rng().gen_range(0..=base / 2);
                 let delay_ms = base.saturating_add(jitter);
                 warn!(
                     "Received {} from SSP, retrying in {}ms (attempt {}/{})",
                     status_code,
                     delay_ms,
-                    server_attempt + 1,
+                    server_attempt.saturating_add(1),
                     self.retry_config.max_retries
                 );
                 sleep(Duration::from_millis(delay_ms)).await;
-                server_attempt += 1;
+                server_attempt = server_attempt.saturating_add(1);
                 continue;
             }
 
@@ -198,10 +204,13 @@ impl GraphQLClient {
     }
 
     /// Get a swap fee estimate
-    pub async fn get_swap_fee_estimate(&self, amount_sats: u64) -> GraphQLResult<CurrencyAmount> {
+    pub(crate) async fn get_swap_fee_estimate(
+        &self,
+        amount_sats: u64,
+    ) -> GraphQLResult<CurrencyAmount> {
         let vars = leaves_swap_fee_estimate::Variables {
             input: leaves_swap_fee_estimate::LeavesSwapFeeEstimateInput {
-                total_amount_sats: amount_sats as i64,
+                total_amount_sats: i64::try_from(amount_sats).unwrap_or(i64::MAX),
             },
         };
 
@@ -213,7 +222,7 @@ impl GraphQLClient {
     }
 
     /// Get a lightning send fee estimate
-    pub async fn get_lightning_send_fee_estimate(
+    pub(crate) async fn get_lightning_send_fee_estimate(
         &self,
         encoded_invoice: &str,
         amount_sats: Option<u64>,
@@ -233,7 +242,7 @@ impl GraphQLClient {
     }
 
     /// Get a coop exit fee quote
-    pub async fn get_coop_exit_fee_quote(
+    pub(crate) async fn get_coop_exit_fee_quote(
         &self,
         leaf_external_ids: Vec<String>,
         withdrawal_address: &str,
@@ -253,7 +262,7 @@ impl GraphQLClient {
     }
 
     /// Complete a cooperative exit
-    pub async fn complete_coop_exit(
+    pub(crate) async fn complete_coop_exit(
         &self,
         user_outbound_transfer_external_id: &str,
         coop_exit_request_id: &str,
@@ -273,7 +282,7 @@ impl GraphQLClient {
     }
 
     /// Request a cooperative exit
-    pub async fn request_coop_exit(
+    pub(crate) async fn request_coop_exit(
         &self,
         input: RequestCoopExitInput,
     ) -> GraphQLResult<CoopExitRequest> {
@@ -284,8 +293,38 @@ impl GraphQLClient {
         Ok(response.request_coop_exit.request.into())
     }
 
+    /// Request a cooperative exit to a silent payment address, with the proof
+    /// that its transaction pays the address
+    pub(crate) async fn request_coop_exit_with_silent_payment_proof(
+        &self,
+        input: RequestCoopExitInput,
+    ) -> GraphQLResult<(CoopExitRequest, Option<SilentPaymentProof>)> {
+        let vars = request_coop_exit_with_silent_payment_proof::Variables {
+            input: request_coop_exit_with_silent_payment_proof::RequestCoopExitInput {
+                leaf_external_ids: input.leaf_external_ids,
+                withdrawal_address: input.withdrawal_address,
+                idempotency_key: input.idempotency_key,
+                exit_speed: input.exit_speed,
+                withdraw_all: input.withdraw_all,
+                fee_leaf_external_ids: input.fee_leaf_external_ids,
+                fee_quote_id: input.fee_quote_id,
+                user_outbound_transfer_external_id: input.user_outbound_transfer_external_id,
+            },
+        };
+
+        let response = self
+            .post_query::<queries::RequestCoopExitWithSilentPaymentProof, _>(vars)
+            .await?;
+
+        let request = response.request_coop_exit.request;
+        Ok((
+            request.coop_exit_request_fragment.into(),
+            request.silent_payment_proof.map(Into::into),
+        ))
+    }
+
     /// Request lightning receive
-    pub async fn request_lightning_receive(
+    pub(crate) async fn request_lightning_receive(
         &self,
         input: RequestLightningReceiveInput,
     ) -> GraphQLResult<LightningReceiveRequest> {
@@ -299,7 +338,7 @@ impl GraphQLClient {
     }
 
     /// Request lightning send
-    pub async fn request_lightning_send(
+    pub(crate) async fn request_lightning_send(
         &self,
         input: RequestLightningSendInput,
     ) -> GraphQLResult<LightningSendRequest> {
@@ -313,7 +352,10 @@ impl GraphQLClient {
     }
 
     /// Request a swap
-    pub async fn request_swap(&self, input: RequestSwapInput) -> GraphQLResult<LeavesSwapRequest> {
+    pub(crate) async fn request_swap(
+        &self,
+        input: RequestSwapInput,
+    ) -> GraphQLResult<LeavesSwapRequest> {
         let vars = request_swap::Variables { input };
 
         let response = self.post_query::<queries::RequestSwap, _>(vars).await?;
@@ -322,7 +364,7 @@ impl GraphQLClient {
     }
 
     /// Get a lightning receive request by ID
-    pub async fn get_lightning_receive_request(
+    pub(crate) async fn get_lightning_receive_request(
         &self,
         request_id: &str,
     ) -> GraphQLResult<Option<LightningReceiveRequest>> {
@@ -344,7 +386,7 @@ impl GraphQLClient {
     }
 
     /// Get a lightning send request by ID
-    pub async fn get_lightning_send_request(
+    pub(crate) async fn get_lightning_send_request(
         &self,
         request_id: &str,
     ) -> GraphQLResult<Option<LightningSendRequest>> {
@@ -366,7 +408,7 @@ impl GraphQLClient {
     }
 
     /// Get a leaves swap request by ID
-    pub async fn get_leaves_swap_request(
+    pub(crate) async fn get_leaves_swap_request(
         &self,
         request_id: &str,
     ) -> GraphQLResult<Option<LeavesSwapRequest>> {
@@ -387,7 +429,7 @@ impl GraphQLClient {
     }
 
     /// Get a cooperative exit request by ID
-    pub async fn get_coop_exit_request(
+    pub(crate) async fn get_coop_exit_request(
         &self,
         request_id: &str,
     ) -> GraphQLResult<Option<CoopExitRequest>> {
@@ -407,7 +449,7 @@ impl GraphQLClient {
     }
 
     /// Get claim deposit quote
-    pub async fn get_claim_deposit_quote(
+    pub(crate) async fn get_claim_deposit_quote(
         &self,
         transaction_id: String,
         output_index: u32,
@@ -415,8 +457,8 @@ impl GraphQLClient {
     ) -> GraphQLResult<StaticDepositQuote> {
         let vars = static_deposit_quote::Variables {
             input: static_deposit_quote::StaticDepositQuoteInput {
-                transaction_id: transaction_id.to_string(),
-                output_index: output_index as i64,
+                transaction_id: transaction_id.clone(),
+                output_index: i64::from(output_index),
                 network,
             },
         };
@@ -429,7 +471,7 @@ impl GraphQLClient {
     }
 
     /// Claim static deposit
-    pub async fn claim_static_deposit(
+    pub(crate) async fn claim_static_deposit(
         &self,
         input: ClaimStaticDepositInput,
     ) -> GraphQLResult<ClaimStaticDeposit> {
@@ -443,7 +485,7 @@ impl GraphQLClient {
     }
 
     /// Get an instant static deposit quote and its fulfillment plans.
-    pub async fn get_instant_static_deposit_quote(
+    pub(crate) async fn get_instant_static_deposit_quote(
         &self,
         transaction_id: String,
         output_index: u32,
@@ -452,7 +494,7 @@ impl GraphQLClient {
         let vars = create_instant_static_deposit_quote::Variables {
             input: create_instant_static_deposit_quote::CreateInstantStaticDepositQuoteInput {
                 transaction_id,
-                output_index: output_index as i64,
+                output_index: i64::from(output_index),
                 network,
             },
         };
@@ -465,7 +507,7 @@ impl GraphQLClient {
     }
 
     /// Claim an instant static deposit for a chosen fulfillment plan.
-    pub async fn claim_instant_static_deposit(
+    pub(crate) async fn claim_instant_static_deposit(
         &self,
         input: CreateClaimInstantStaticDepositInput,
     ) -> GraphQLResult<InstantStaticDepositClaim> {
@@ -479,21 +521,27 @@ impl GraphQLClient {
     }
 
     /// Get transfers by IDs
-    pub async fn get_transfers(
+    pub(crate) async fn get_transfers(
         &self,
         transfer_spark_ids: Vec<String>,
     ) -> GraphQLResult<Vec<SspTransfer>> {
-        let vars = transfers::Variables { transfer_spark_ids };
-        let response = self.post_query::<queries::Transfers, _>(vars).await?;
-        Ok(response
-            .transfers
-            .into_iter()
-            .map(SspTransfer::from)
-            .collect())
+        let mut transfers = Vec::with_capacity(transfer_spark_ids.len());
+        // An empty list still sends one request: a sync with nothing new logs in to
+        // the SSP through it, and reports a lost connection.
+        let empty_batch = transfer_spark_ids.is_empty().then_some([].as_slice());
+        let batches = transfer_spark_ids.chunks(TRANSFERS_PER_REQUEST);
+        for ids in batches.chain(empty_batch) {
+            let vars = transfers::Variables {
+                transfer_spark_ids: ids.to_vec(),
+            };
+            let response = self.post_query::<queries::Transfers, _>(vars).await?;
+            transfers.extend(response.transfers.into_iter().map(SspTransfer::from));
+        }
+        Ok(transfers)
     }
 
     /// Register a wallet webhook with the SSP
-    pub async fn register_wallet_webhook(
+    pub(crate) async fn register_wallet_webhook(
         &self,
         url: &str,
         secret: &str,
@@ -515,7 +563,7 @@ impl GraphQLClient {
     }
 
     /// Delete a wallet webhook from the SSP
-    pub async fn delete_wallet_webhook(&self, webhook_id: &str) -> GraphQLResult<bool> {
+    pub(crate) async fn delete_wallet_webhook(&self, webhook_id: &str) -> GraphQLResult<bool> {
         let vars = delete_wallet_webhook::Variables {
             input: delete_wallet_webhook::DeleteSparkWalletWebhookInput {
                 webhook_id: webhook_id.to_string(),
@@ -530,7 +578,7 @@ impl GraphQLClient {
     }
 
     /// List wallet webhooks from the SSP
-    pub async fn list_wallet_webhooks(&self) -> GraphQLResult<Vec<WebhookEntry>> {
+    pub(crate) async fn list_wallet_webhooks(&self) -> GraphQLResult<Vec<WebhookEntry>> {
         let vars = wallet_webhooks::Variables {};
 
         let response = self.post_query::<queries::WalletWebhooks, _>(vars).await?;
@@ -549,287 +597,4 @@ impl GraphQLClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use macros::async_test_all;
-    use platform_utils::HttpError;
-
-    use super::*;
-    use crate::header_provider::HeaderProviderError;
-
-    /// Empty-list response for the `WalletWebhooks` query — used as a stand-in
-    /// for "any successful GraphQL response" in the retry tests.
-    const VALID_WEBHOOKS_RESPONSE: &str = r#"{"data":{"wallet_webhooks":{"webhooks":[]}}}"#;
-
-    #[derive(Default)]
-    struct MockHttpInner {
-        responses: Mutex<VecDeque<(u16, String)>>,
-        post_calls: AtomicUsize,
-    }
-
-    #[derive(Clone, Default)]
-    struct MockHttpClient(Arc<MockHttpInner>);
-
-    impl MockHttpClient {
-        fn with_responses(responses: Vec<(u16, &str)>) -> Self {
-            Self(Arc::new(MockHttpInner {
-                responses: Mutex::new(
-                    responses
-                        .into_iter()
-                        .map(|(s, b)| (s, b.to_string()))
-                        .collect(),
-                ),
-                post_calls: AtomicUsize::new(0),
-            }))
-        }
-
-        fn post_calls(&self) -> usize {
-            self.0.post_calls.load(Ordering::SeqCst)
-        }
-    }
-
-    #[macros::async_trait]
-    impl HttpClient for MockHttpClient {
-        async fn get(
-            &self,
-            _url: String,
-            _headers: Option<HashMap<String, String>>,
-        ) -> Result<platform_utils::HttpResponse, HttpError> {
-            unimplemented!("get not used in these tests")
-        }
-
-        async fn post(
-            &self,
-            _url: String,
-            _headers: Option<HashMap<String, String>>,
-            _body: Option<String>,
-        ) -> Result<platform_utils::HttpResponse, HttpError> {
-            self.0.post_calls.fetch_add(1, Ordering::SeqCst);
-            let (status, body) = self
-                .0
-                .responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or_else(|| HttpError::Other("mock: no more scripted responses".to_string()))?;
-            Ok(platform_utils::HttpResponse {
-                status,
-                body,
-                headers: std::collections::HashMap::new(),
-            })
-        }
-
-        async fn delete(
-            &self,
-            _url: String,
-            _headers: Option<HashMap<String, String>>,
-            _body: Option<String>,
-        ) -> Result<platform_utils::HttpResponse, HttpError> {
-            unimplemented!("delete not used in these tests")
-        }
-    }
-
-    /// Static header provider that returns a fixed Bearer header — stand-in
-    /// for the real challenge-response auth provider in retry tests.
-    struct StaticHeaderProvider;
-
-    #[macros::async_trait]
-    impl HeaderProvider for StaticHeaderProvider {
-        async fn headers(&self) -> Result<HashMap<String, String>, HeaderProviderError> {
-            Ok(HashMap::from([(
-                "Authorization".to_string(),
-                "Bearer test-token".to_string(),
-            )]))
-        }
-    }
-
-    /// Header provider that counts `headers` vs `headers_refresh` calls and
-    /// returns a distinct token from each, so a test can assert the 401 retry
-    /// path force-refreshes rather than re-reading the cached headers.
-    #[derive(Default)]
-    struct CountingHeaderProvider {
-        headers_calls: AtomicUsize,
-        refresh_calls: AtomicUsize,
-    }
-
-    #[macros::async_trait]
-    impl HeaderProvider for CountingHeaderProvider {
-        async fn headers(&self) -> Result<HashMap<String, String>, HeaderProviderError> {
-            self.headers_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(HashMap::from([(
-                "Authorization".to_string(),
-                "Bearer stale".to_string(),
-            )]))
-        }
-
-        async fn headers_refresh(&self) -> Result<HashMap<String, String>, HeaderProviderError> {
-            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(HashMap::from([(
-                "Authorization".to_string(),
-                "Bearer fresh".to_string(),
-            )]))
-        }
-    }
-
-    /// Build a `GraphQLClient` wired up with the mock HTTP client and a
-    /// static header provider so `post_query` never triggers an
-    /// authentication round-trip.
-    async fn build_test_client(http: MockHttpClient, retry_config: RetryConfig) -> GraphQLClient {
-        GraphQLClient {
-            client: Arc::new(http),
-            base_url: "http://test.invalid".to_string(),
-            schema_endpoint: "graphql".to_string(),
-            retry_config,
-            header_provider: Arc::new(StaticHeaderProvider),
-        }
-    }
-
-    /// Fast retry config that keeps tests snappy.
-    fn fast_retry(max_retries: u32) -> RetryConfig {
-        RetryConfig {
-            max_retries,
-            base_delay_ms: 1,
-            max_delay_ms: 5,
-        }
-    }
-
-    #[async_test_all]
-    async fn post_query_succeeds_after_5xx_retries() {
-        let http = MockHttpClient::with_responses(vec![
-            (503, "<html>Bad Gateway</html>"),
-            (502, ""),
-            (200, VALID_WEBHOOKS_RESPONSE),
-        ]);
-        let handle = http.clone();
-        let client = build_test_client(http, fast_retry(2)).await;
-
-        let result = client.list_wallet_webhooks().await;
-        assert!(result.is_ok(), "expected success, got {result:?}");
-        assert_eq!(handle.post_calls(), 3);
-    }
-
-    #[async_test_all]
-    async fn post_query_exhausts_5xx_retries() {
-        let max_retries = 2;
-        let attempts = (max_retries as usize) + 1;
-        let http = MockHttpClient::with_responses(
-            std::iter::repeat_n((500, "internal error"), attempts).collect(),
-        );
-        let handle = http.clone();
-        let client = build_test_client(http, fast_retry(max_retries)).await;
-
-        let err = client.list_wallet_webhooks().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                GraphQLError::Network {
-                    code: Some(500),
-                    ..
-                }
-            ),
-            "expected Network 500 after exhausting retries, got {err:?}"
-        );
-        assert_eq!(handle.post_calls(), attempts);
-    }
-
-    #[async_test_all]
-    async fn post_query_does_not_retry_on_4xx() {
-        let http = MockHttpClient::with_responses(vec![(400, "bad request")]);
-        let handle = http.clone();
-        let client = build_test_client(http, fast_retry(2)).await;
-
-        let err = client.list_wallet_webhooks().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                GraphQLError::Network {
-                    code: Some(400),
-                    ..
-                }
-            ),
-            "expected Network 400, got {err:?}"
-        );
-        assert_eq!(handle.post_calls(), 1);
-    }
-
-    #[async_test_all]
-    async fn post_query_retries_once_on_401() {
-        let http = MockHttpClient::with_responses(vec![
-            (401, "unauthorized"),
-            (200, VALID_WEBHOOKS_RESPONSE),
-        ]);
-        let handle = http.clone();
-        let client = build_test_client(http, fast_retry(2)).await;
-
-        let result = client.list_wallet_webhooks().await;
-        assert!(result.is_ok(), "expected success, got {result:?}");
-        assert_eq!(handle.post_calls(), 2);
-    }
-
-    #[async_test_all]
-    async fn post_query_force_refreshes_headers_on_401() {
-        let http = MockHttpClient::with_responses(vec![
-            (401, "unauthorized"),
-            (200, VALID_WEBHOOKS_RESPONSE),
-        ]);
-        let provider = Arc::new(CountingHeaderProvider::default());
-        let client = GraphQLClient {
-            client: Arc::new(http),
-            base_url: "http://test.invalid".to_string(),
-            schema_endpoint: "graphql".to_string(),
-            retry_config: fast_retry(2),
-            header_provider: provider.clone(),
-        };
-
-        let result = client.list_wallet_webhooks().await;
-        assert!(result.is_ok(), "expected success, got {result:?}");
-        // First attempt reads the (stale) cached headers; the 401 retry
-        // force-refreshes exactly once to re-mint the token.
-        assert_eq!(provider.headers_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[async_test_all]
-    async fn post_query_does_not_retry_401_twice() {
-        let http =
-            MockHttpClient::with_responses(vec![(401, "unauthorized"), (401, "unauthorized")]);
-        let handle = http.clone();
-        let client = build_test_client(http, fast_retry(2)).await;
-
-        let err = client.list_wallet_webhooks().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                GraphQLError::Network {
-                    code: Some(401),
-                    ..
-                }
-            ),
-            "expected Network 401, got {err:?}"
-        );
-        assert_eq!(handle.post_calls(), 2);
-    }
-
-    #[async_test_all]
-    async fn post_query_respects_max_retries_zero() {
-        let http = MockHttpClient::with_responses(vec![(500, "boom")]);
-        let handle = http.clone();
-        let client = build_test_client(http, fast_retry(0)).await;
-
-        let err = client.list_wallet_webhooks().await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                GraphQLError::Network {
-                    code: Some(500),
-                    ..
-                }
-            ),
-            "expected Network 500 with no retries, got {err:?}"
-        );
-        assert_eq!(handle.post_calls(), 1);
-    }
-}
+mod tests;

@@ -13,12 +13,18 @@ use crate::tree::{
     ReservationPurpose, ReserveResult, TargetAmounts, TreeNode, TreeNodeId, TreeNodeStatus,
     TreeServiceError, TreeStore, assemble_exit_chains, chain_backs_exit, select_helper,
 };
+use crate::utils::store_clock::StoreInstant;
 
 /// Default maximum number of concurrent reservations allowed.
 pub const DEFAULT_MAX_CONCURRENT_RESERVATIONS: usize = 30;
 
 /// Default timeout for acquiring a reservation permit.
 pub const DEFAULT_RESERVATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A refresh drops spent markers older than this before its start, as the SQL
+/// stores do. Refreshes are not serialized, so one that started before a spend
+/// can land after a later one, and the marker must still keep the leaf out.
+const SPENT_MARKER_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 /// A leaf bundled with the timestamp it was added/returned to the pool. A leaf is
 /// spendable whenever its status is `Available` and every operator reports it;
@@ -59,7 +65,7 @@ struct ReservationEntry {
     purpose: ReservationPurpose,
     /// Semaphore permit held for the duration of this reservation.
     /// Dropped automatically when the reservation is cancelled or finalized.
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     /// Expected change amount that will become available after swap completes.
     /// Used for calculating pending balance.
     pending_change_amount: u64,
@@ -76,8 +82,7 @@ struct LeavesState {
     ancestors: HashMap<TreeNodeId, Vec<TreeNode>>,
     leaves_reservations: HashMap<LeavesReservationId, ReservationEntry>,
     /// Leaf IDs that have been finalized (spent) with their spent timestamp.
-    /// Prevents re-adding during refresh. Cleaned up when leaf is no longer
-    /// in refresh data AND was spent before the refresh started.
+    /// A refresh that started before the spend skips the leaf.
     spent_leaf_ids: HashMap<TreeNodeId, SystemTime>,
     /// Timestamp of when the most recent swap finalization completed.
     /// Used to detect if a refresh started before a swap finished,
@@ -135,6 +140,9 @@ enum StoreCommand {
     },
     LeavesMissingExitChains {
         response_tx: oneshot::Sender<Result<Vec<TreeNodeId>, TreeServiceError>>,
+    },
+    SwapReservationIds {
+        response_tx: oneshot::Sender<Result<Vec<LeavesReservationId>, TreeServiceError>>,
     },
     SetLeaves {
         leaves: Vec<TreeNode>,
@@ -245,6 +253,7 @@ impl InMemoryTreeStore {
     }
 
     /// Main processor loop that handles all commands sequentially.
+    #[expect(clippy::too_many_lines)]
     async fn run_processor(
         mut command_rx: mpsc::Receiver<StoreCommand>,
         balance_changed_tx: watch::Sender<()>,
@@ -262,19 +271,18 @@ impl InMemoryTreeStore {
                     leaves,
                     response_tx,
                 } => {
-                    let result = Self::process_add_leaves(&mut state, &leaves);
-                    let _ = response_tx.send(result);
+                    Self::process_add_leaves(&mut state, &leaves);
+                    let _ = response_tx.send(Ok(()));
                 }
                 StoreCommand::StoreAncestors {
                     pedigrees,
                     response_tx,
                 } => {
-                    let result = Self::process_store_ancestors(&mut state, &pedigrees);
-                    let _ = response_tx.send(result);
+                    Self::process_store_ancestors(&mut state, &pedigrees);
+                    let _ = response_tx.send(Ok(()));
                 }
                 StoreCommand::GetLeaves { response_tx } => {
-                    let result = Self::process_get_leaves(&state);
-                    let _ = response_tx.send(result);
+                    let _ = response_tx.send(Ok(Self::process_get_leaves(&state)));
                 }
                 StoreCommand::GetLeavesWithStatus {
                     statuses,
@@ -287,11 +295,17 @@ impl InMemoryTreeStore {
                     leaf_ids,
                     response_tx,
                 } => {
-                    let result = Self::process_get_exit_chains(&state, &leaf_ids);
-                    let _ = response_tx.send(result);
+                    let _ = response_tx.send(Ok(Self::process_get_exit_chains(&state, &leaf_ids)));
                 }
                 StoreCommand::LeavesMissingExitChains { response_tx } => {
                     let _ = response_tx.send(Ok(Self::process_leaves_missing_exit_chains(&state)));
+                }
+                StoreCommand::SwapReservationIds { response_tx } => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a caller that stopped waiting needs no answer"
+                    )]
+                    let _ = response_tx.send(Ok(Self::process_swap_reservation_ids(&state)));
                 }
                 StoreCommand::SetLeaves {
                     leaves,
@@ -299,13 +313,13 @@ impl InMemoryTreeStore {
                     refresh_started_at,
                     response_tx,
                 } => {
-                    let result = Self::process_set_leaves(
+                    Self::process_set_leaves(
                         &mut state,
                         &leaves,
                         &missing_operators_leaves,
                         refresh_started_at,
                     );
-                    let _ = response_tx.send(result);
+                    let _ = response_tx.send(Ok(()));
                 }
                 StoreCommand::TryReserveLeaves {
                     target_amounts,
@@ -328,8 +342,8 @@ impl InMemoryTreeStore {
                     leaves_to_keep,
                     response_tx,
                 } => {
-                    let result = Self::process_cancel_reservation(&mut state, &id, &leaves_to_keep);
-                    let _ = response_tx.send(result);
+                    Self::process_cancel_reservation(&mut state, &id, &leaves_to_keep);
+                    let _ = response_tx.send(Ok(()));
                 }
                 StoreCommand::FinalizeReservation {
                     id,
@@ -337,9 +351,8 @@ impl InMemoryTreeStore {
                     response_tx,
                 } => {
                     // Permit is automatically released when ReservationEntry is dropped
-                    let result =
-                        Self::process_finalize_reservation(&mut state, &id, new_leaves.as_deref());
-                    let _ = response_tx.send(result);
+                    Self::process_finalize_reservation(&mut state, &id, new_leaves.as_deref());
+                    let _ = response_tx.send(Ok(()));
                 }
                 StoreCommand::UpdateReservation {
                     reservation_id,
@@ -396,28 +409,37 @@ impl InMemoryTreeStore {
         }
     }
 
-    fn process_add_leaves(
+    /// Writes `leaf` over the copy a reservation holds, and returns that
+    /// reservation's id. A leaf lives in the pool or in one reservation, so a
+    /// caller that gets an id back must not insert the leaf into the pool.
+    fn update_reserved_leaf(
         state: &mut LeavesState,
-        leaves: &[TreeNode],
-    ) -> Result<(), TreeServiceError> {
+        leaf: &TreeNode,
+    ) -> Option<LeavesReservationId> {
+        #[expect(
+            clippy::iter_over_hash_type,
+            reason = "a leaf is in at most one reservation, so the order cannot change the result"
+        )]
+        for (res_id, entry) in &mut state.leaves_reservations {
+            if let Some(stored) = entry.leaves.iter_mut().find(|s| s.node.id == leaf.id) {
+                stored.node = leaf.clone();
+                return Some(res_id.clone());
+            }
+        }
+        None
+    }
+
+    fn process_add_leaves(state: &mut LeavesState, leaves: &[TreeNode]) {
         let now = SystemTime::now();
         for leaf in leaves {
-            let mut updated_in_reservation: Option<LeavesReservationId> = None;
-            for (res_id, entry) in &mut state.leaves_reservations {
-                if let Some(stored) = entry.leaves.iter_mut().find(|s| s.node.id == leaf.id) {
-                    stored.node = leaf.clone();
-                    updated_in_reservation = Some(res_id.clone());
-                    break;
-                }
-            }
-            if let Some(res_id) = updated_in_reservation {
+            let was_spent = state.spent_leaf_ids.remove(&leaf.id).is_some();
+            if let Some(res_id) = Self::update_reserved_leaf(state, leaf) {
                 info!(
-                    "leaf_lifecycle add_leaves: leaf={} value={} updated in reservation={} (skipped re-insert)",
-                    leaf.id, leaf.value, res_id
+                    "leaf_lifecycle add_leaves: leaf={} value={} updated in reservation={} (skipped re-insert) cleared_spent_marker={}",
+                    leaf.id, leaf.value, res_id, was_spent
                 );
                 continue;
             }
-            let was_spent = state.spent_leaf_ids.remove(&leaf.id).is_some();
             trace!(
                 "leaf_lifecycle add_leaves: leaf={} value={} cleared_spent_marker={}",
                 leaf.id, leaf.value, was_spent
@@ -426,10 +448,9 @@ impl InMemoryTreeStore {
                 .leaves
                 .insert(leaf.id.clone(), StoredLeaf::from_node(leaf, now));
         }
-        Ok(())
     }
 
-    fn process_get_leaves(state: &LeavesState) -> Result<Leaves, TreeServiceError> {
+    fn process_get_leaves(state: &LeavesState) -> Leaves {
         // Separate reserved leaves by purpose
         let mut reserved_for_payment = Vec::new();
         let mut reserved_for_swap = Vec::new();
@@ -458,13 +479,13 @@ impl InMemoryTreeStore {
             }
         }
 
-        Ok(Leaves {
+        Leaves {
             available,
             not_available,
             available_missing_from_operators,
             reserved_for_payment,
             reserved_for_swap,
-        })
+        }
     }
 
     fn process_get_leaves_with_status(
@@ -490,18 +511,13 @@ impl InMemoryTreeStore {
     /// means the chain is unknown and leaves any already-stored chain alone; a
     /// non-empty chain replaces the previous one wholesale, so a leaf reparented
     /// onto a new branch does not keep nodes it no longer descends from.
-    fn upsert_ancestors(
-        state: &mut LeavesState,
-        leaf_id: &TreeNodeId,
-        nodes: &[TreeNode],
-    ) -> Result<(), TreeServiceError> {
+    fn upsert_ancestors(state: &mut LeavesState, leaf_id: &TreeNodeId, nodes: &[TreeNode]) {
         if nodes.is_empty() {
-            return Ok(());
+            return;
         }
         // Replaced wholesale rather than merged: a chain is one walk, and a node
         // stored under another leaf backs only that leaf's exit.
         state.ancestors.insert(leaf_id.clone(), nodes.to_vec());
-        Ok(())
     }
 
     /// Looks up a leaf by id in the pool or a reservation, without considering
@@ -517,6 +533,15 @@ impl InMemoryTreeStore {
                 .find(|s| &s.node.id == id)
                 .map(|s| s.node.clone())
         })
+    }
+
+    fn process_swap_reservation_ids(state: &LeavesState) -> Vec<LeavesReservationId> {
+        state
+            .leaves_reservations
+            .iter()
+            .filter(|(_, entry)| entry.purpose == ReservationPurpose::Swap)
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Leaf ids whose stored chain cannot back an exit, by the same rule the SQL
@@ -540,10 +565,7 @@ impl InMemoryTreeStore {
             .collect()
     }
 
-    fn process_get_exit_chains(
-        state: &LeavesState,
-        leaf_ids: &[TreeNodeId],
-    ) -> Result<Vec<LeafPedigree>, TreeServiceError> {
+    fn process_get_exit_chains(state: &LeavesState, leaf_ids: &[TreeNodeId]) -> Vec<LeafPedigree> {
         // Each leaf's chain is assembled from only its own ancestor rows, so a
         // node id shared with another leaf's chain cannot cross-contaminate.
         let mut pedigrees = Vec::with_capacity(leaf_ids.len());
@@ -561,7 +583,23 @@ impl InMemoryTreeStore {
             nodes.insert(leaf.id.clone(), leaf);
             pedigrees.extend(assemble_exit_chains(&nodes, std::slice::from_ref(leaf_id)));
         }
-        Ok(pedigrees)
+        pedigrees
+    }
+
+    fn drop_expired_spent_markers(state: &mut LeavesState, refresh_started_at: SystemTime) {
+        let Some(expired_before) = refresh_started_at.checked_sub(SPENT_MARKER_LIFETIME) else {
+            return;
+        };
+        state.spent_leaf_ids.retain(|id, spent_at| {
+            let keep = *spent_at >= expired_before;
+            if !keep {
+                info!(
+                    "leaf_lifecycle set_leaves: clearing spent marker for leaf={} spent_at={:?} refresh_started_at={:?}",
+                    id, spent_at, refresh_started_at
+                );
+            }
+            keep
+        });
     }
 
     fn process_set_leaves(
@@ -569,7 +607,7 @@ impl InMemoryTreeStore {
         leaves: &[TreeNode],
         missing_operators_leaves: &[TreeNode],
         refresh_started_at: SystemTime,
-    ) -> Result<(), TreeServiceError> {
+    ) {
         let has_active_swap = state
             .leaves_reservations
             .values()
@@ -585,7 +623,7 @@ impl InMemoryTreeStore {
                  last_swap_completed_at={:?}",
                 state.last_swap_completed_at
             );
-            return Ok(());
+            return;
         }
         info!(
             "leaf_lifecycle set_leaves: PROCEED refresh_started_at={refresh_started_at:?} \
@@ -594,28 +632,25 @@ impl InMemoryTreeStore {
             state.spent_leaf_ids.len()
         );
 
-        let cleared_spent: Vec<(TreeNodeId, SystemTime)> = state
-            .spent_leaf_ids
-            .iter()
-            .filter(|(_, spent_at)| **spent_at < refresh_started_at)
-            .map(|(id, ts)| (id.clone(), *ts))
-            .collect();
-        for (id, spent_at) in &cleared_spent {
-            info!(
-                "leaf_lifecycle set_leaves: clearing spent marker for leaf={} spent_at={:?} refresh_started_at={:?}",
-                id, spent_at, refresh_started_at
-            );
-        }
-        state
-            .spent_leaf_ids
-            .retain(|_, spent_at| *spent_at >= refresh_started_at);
+        Self::drop_expired_spent_markers(state, refresh_started_at);
+        let spent_since_start = |state: &LeavesState, id: &TreeNodeId| {
+            state
+                .spent_leaf_ids
+                .get(id)
+                .is_some_and(|spent_at| *spent_at >= refresh_started_at)
+        };
 
         let old_leaves = std::mem::take(&mut state.leaves);
         let old_leaf_ids: Vec<TreeNodeId> = old_leaves.keys().cloned().collect();
 
         let now = SystemTime::now();
         for leaf in leaves {
-            if !state.spent_leaf_ids.contains_key(&leaf.id) {
+            if spent_since_start(state, &leaf.id) {
+                trace!(
+                    "leaf_lifecycle set_leaves: skipped leaf={} (in spent_leaf_ids)",
+                    leaf.id
+                );
+            } else {
                 let was_present = old_leaves.contains_key(&leaf.id);
                 if !was_present {
                     info!(
@@ -626,18 +661,13 @@ impl InMemoryTreeStore {
                 state
                     .leaves
                     .insert(leaf.id.clone(), StoredLeaf::from_node(leaf, now));
-            } else {
-                trace!(
-                    "leaf_lifecycle set_leaves: skipped leaf={} (in spent_leaf_ids)",
-                    leaf.id
-                );
             }
         }
         // Applied after the available leaves so that a leaf the coordinator
         // reports in both lists ends up flagged missing, matching the upsert
         // order of the SQL stores.
         for leaf in missing_operators_leaves {
-            if !state.spent_leaf_ids.contains_key(&leaf.id) {
+            if !spent_since_start(state, &leaf.id) {
                 state
                     .leaves
                     .insert(leaf.id.clone(), StoredLeaf::from_node_missing(leaf, now));
@@ -652,7 +682,7 @@ impl InMemoryTreeStore {
                     id, stored.node.value, stored.missing_from_operators
                 );
                 state.leaves.insert(id, stored);
-                preserved_count += 1;
+                preserved_count = preserved_count.saturating_add(1);
             }
         }
 
@@ -684,16 +714,11 @@ impl InMemoryTreeStore {
                 .count(),
             preserved_count
         );
-
-        Ok(())
     }
 
     /// Writes only the ancestor chain of each pedigree: unlike `process_add_leaves`,
     /// the leaf itself is never touched, so a spent leaf stays spent.
-    fn process_store_ancestors(
-        state: &mut LeavesState,
-        pedigrees: &[LeafPedigree],
-    ) -> Result<(), TreeServiceError> {
+    fn process_store_ancestors(state: &mut LeavesState, pedigrees: &[LeafPedigree]) {
         for pedigree in pedigrees {
             // The leaf can be spent between its chain being resolved and this write,
             // and a chain is only ever removed with its leaf. Writing one for a leaf
@@ -701,9 +726,8 @@ impl InMemoryTreeStore {
             if Self::find_stored_leaf(state, &pedigree.leaf.id).is_none() {
                 continue;
             }
-            Self::upsert_ancestors(state, &pedigree.leaf.id, &pedigree.ancestors)?;
+            Self::upsert_ancestors(state, &pedigree.leaf.id, &pedigree.ancestors);
         }
-        Ok(())
     }
 
     /// Try to reserve - returns `WaitForPending` if should wait.
@@ -717,7 +741,7 @@ impl InMemoryTreeStore {
         purpose: ReservationPurpose,
         permit: OwnedSemaphorePermit,
     ) -> Result<ReserveResult, TreeServiceError> {
-        let target_amount = target_amounts.map_or(0, |ta| ta.total_sats());
+        let target_amount = target_amounts.map_or(0, super::TargetAmounts::total_sats);
         let available = state.available_balance();
         let pending = state.pending_balance();
 
@@ -748,12 +772,11 @@ impl InMemoryTreeStore {
                     let reserved_amount: u64 = selected.iter().map(|l| l.value).sum();
 
                     // Calculate pending change if we reserved more than needed
-                    let pending_change_amount =
-                        if reserved_amount > target_amount && target_amount > 0 {
-                            reserved_amount - target_amount
-                        } else {
-                            0
-                        };
+                    let pending_change_amount = if target_amount > 0 {
+                        reserved_amount.saturating_sub(target_amount)
+                    } else {
+                        0
+                    };
 
                     let id = Self::reserve_internal(
                         state,
@@ -768,7 +791,7 @@ impl InMemoryTreeStore {
 
                 // Can't satisfy now - check if waiting would help
                 // Permit is dropped here, releasing the semaphore slot
-                if available + pending >= target_amount {
+                if available.saturating_add(pending) >= target_amount {
                     Ok(ReserveResult::WaitForPending {
                         needed: target_amount,
                         available,
@@ -781,7 +804,7 @@ impl InMemoryTreeStore {
             Err(_) => {
                 // Exact only and can't satisfy
                 // Permit is dropped here, releasing the semaphore slot
-                if available + pending >= target_amount {
+                if available.saturating_add(pending) >= target_amount {
                     Ok(ReserveResult::WaitForPending {
                         needed: target_amount,
                         available,
@@ -803,34 +826,32 @@ impl InMemoryTreeStore {
             .map(|stored| stored.node.clone())
             .collect();
 
-        match select_helper::select_leaves_by_target_amounts(&leaves, target_amounts) {
-            Ok(target_leaves) => {
-                let selected = [
-                    target_leaves.amount_leaves,
-                    target_leaves.fee_leaves.unwrap_or_default(),
-                ]
-                .concat();
-                Ok(LeafSelection::Exact(selected))
-            }
-            Err(_) => {
-                let target_amount = target_amounts.map_or(0, |ta| ta.total_sats());
-                match select_helper::select_leaves_by_minimum_amount(&leaves, target_amount) {
-                    Ok(Some(selected)) => Ok(LeafSelection::SwapNeeded(selected)),
-                    _ => Err(TreeServiceError::InsufficientFunds),
-                }
-            }
+        if let Ok(target_leaves) =
+            select_helper::select_leaves_by_target_amounts(&leaves, target_amounts)
+        {
+            let selected = [
+                target_leaves.amount_leaves,
+                target_leaves.fee_leaves.unwrap_or_default(),
+            ]
+            .concat();
+            return Ok(LeafSelection::Exact(selected));
+        }
+        let target_amount = target_amounts.map_or(0, super::TargetAmounts::total_sats);
+        match select_helper::select_leaves_by_minimum_amount(&leaves, target_amount) {
+            Ok(Some(selected)) => Ok(LeafSelection::SwapNeeded(selected)),
+            _ => Err(TreeServiceError::InsufficientFunds),
         }
     }
 
     /// Cancel a reservation. The reservation entry and all of its currently-held leaves
     /// are removed; the supplied `leaves_to_keep` are inserted into the available pool
-    /// with a fresh `added_at`. To release the original leaves unchanged, callers pass
-    /// them as `leaves_to_keep`.
+    /// with a fresh `added_at`, except one another reservation holds, which stays with
+    /// it. To release the original leaves unchanged, callers pass them as `leaves_to_keep`.
     fn process_cancel_reservation(
         state: &mut LeavesState,
         id: &LeavesReservationId,
         leaves_to_keep: &[TreeNode],
-    ) -> Result<(), TreeServiceError> {
+    ) {
         let removed = state.leaves_reservations.remove(id);
         let purpose = removed.as_ref().map(|e| e.purpose);
         let prior_ids: Vec<TreeNodeId> = removed
@@ -852,22 +873,30 @@ impl InMemoryTreeStore {
             state.ancestors.remove(*dropped);
         }
 
+        // A swap update can take a leaf this reservation held into its own
+        // reservation, and that one keeps it.
         let now = SystemTime::now();
         for leaf in leaves_to_keep {
+            if let Some(holder) = Self::update_reserved_leaf(state, leaf) {
+                info!(
+                    "leaf_lifecycle cancel: kept leaf={} value={} reservation={} updated in reservation={} (skipped re-insert)",
+                    leaf.id, leaf.value, id, holder
+                );
+                continue;
+            }
             state
                 .leaves
                 .insert(leaf.id.clone(), StoredLeaf::from_node(leaf, now));
         }
-        Ok(())
     }
 
     /// Finalize a reservation (leaves are consumed) and optionally add new leaves.
-    /// The permit is automatically released when the ReservationEntry is dropped.
+    /// The permit is automatically released when the `ReservationEntry` is dropped.
     fn process_finalize_reservation(
         state: &mut LeavesState,
         id: &LeavesReservationId,
         new_leaves: Option<&[TreeNode]>,
-    ) -> Result<(), TreeServiceError> {
+    ) {
         let removed = state.leaves_reservations.remove(id);
         if let Some(entry) = &removed {
             let now = SystemTime::now();
@@ -890,6 +919,16 @@ impl InMemoryTreeStore {
         if let Some(resulting_leaves) = new_leaves {
             let now = SystemTime::now();
             for leaf in resulting_leaves {
+                // A refresh can store a swap output before the swap's
+                // reservation settles, and another payment can reserve it
+                // from there.
+                if let Some(holder) = Self::update_reserved_leaf(state, leaf) {
+                    info!(
+                        "leaf_lifecycle finalize: new leaf={} value={} reservation={} updated in reservation={} (skipped re-insert)",
+                        leaf.id, leaf.value, id, holder
+                    );
+                    continue;
+                }
                 trace!(
                     "leaf_lifecycle finalize: adding new leaf={} value={} reservation={}",
                     leaf.id, leaf.value, id
@@ -900,12 +939,12 @@ impl InMemoryTreeStore {
             }
         }
         trace!("Finalized leaves reservation: {}", id);
-        Ok(())
     }
 
     /// Updates a reservation after a swap operation.
-    /// Replaces the reservation's leaves with `reserved_leaves` and adds
-    /// `change_leaves` to the available pool.
+    /// Replaces the reservation's leaves with `reserved_leaves`, taken from the
+    /// pool or any other reservation, and adds `change_leaves` to the available
+    /// pool unless another reservation holds them.
     /// The permit is preserved from the original reservation.
     fn process_update_reservation(
         state: &mut LeavesState,
@@ -918,17 +957,29 @@ impl InMemoryTreeStore {
             .leaves_reservations
             .remove(reservation_id)
             .ok_or_else(|| {
-                TreeServiceError::Generic(format!("Reservation {} not found", reservation_id))
+                TreeServiceError::Generic(format!("Reservation {reservation_id} not found"))
             })?;
         let purpose = old_entry.purpose;
-        let permit = old_entry._permit;
+        let permit = old_entry.permit;
         // The pre-swap reserved leaves are consumed; their chains go with them.
+        let now = SystemTime::now();
         for stored in &old_entry.leaves {
+            state.spent_leaf_ids.insert(stored.node.id.clone(), now);
             state.ancestors.remove(&stored.node.id);
         }
 
-        let now = SystemTime::now();
+        // A refresh can store the swap's outputs before this update, and another
+        // payment can reserve one from there. A change leaf that payment holds
+        // stays with it. A leaf this reservation keeps is taken out of the pool
+        // and out of any other reservation, as the SQL stores do by row.
         for leaf in change_leaves {
+            if let Some(holder) = Self::update_reserved_leaf(state, leaf) {
+                info!(
+                    "leaf_lifecycle update_reservation: change leaf={} value={} reservation={} updated in reservation={} (skipped re-insert)",
+                    leaf.id, leaf.value, reservation_id, holder
+                );
+                continue;
+            }
             trace!(
                 "leaf_lifecycle update_reservation: adding change leaf={} value={} reservation={}",
                 leaf.id, leaf.value, reservation_id
@@ -936,6 +987,16 @@ impl InMemoryTreeStore {
             state
                 .leaves
                 .insert(leaf.id.clone(), StoredLeaf::from_node(leaf, now));
+        }
+        for leaf in reserved_leaves {
+            state.leaves.remove(&leaf.id);
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "removes the leaf from every reservation, so the order does not matter"
+            )]
+            for entry in state.leaves_reservations.values_mut() {
+                entry.leaves.retain(|stored| stored.node.id != leaf.id);
+            }
         }
 
         // Re-insert the reservation with updated leaves but same permit
@@ -949,7 +1010,7 @@ impl InMemoryTreeStore {
             ReservationEntry {
                 leaves: reserved.clone(),
                 purpose,
-                _permit: permit,
+                permit,
                 pending_change_amount: 0,
             },
         );
@@ -1001,7 +1062,7 @@ impl InMemoryTreeStore {
             ReservationEntry {
                 leaves: stored_leaves,
                 purpose,
-                _permit: permit,
+                permit,
                 pending_change_amount,
             },
         );
@@ -1112,18 +1173,23 @@ impl TreeStore for InMemoryTreeStore {
             .await
     }
 
+    async fn swap_reservation_ids(&self) -> Result<Vec<LeavesReservationId>, TreeServiceError> {
+        self.send_command(|tx| StoreCommand::SwapReservationIds { response_tx: tx })
+            .await
+    }
+
     async fn set_leaves(
         &self,
         leaves: &[TreeNode],
         missing_operators_leaves: &[TreeNode],
-        refresh_started_at: SystemTime,
+        refresh_started_at: StoreInstant,
     ) -> Result<(), TreeServiceError> {
         let leaves = leaves.to_vec();
         let missing_operators_leaves = missing_operators_leaves.to_vec();
         self.send_command(|tx| StoreCommand::SetLeaves {
             leaves,
             missing_operators_leaves,
-            refresh_started_at,
+            refresh_started_at: refresh_started_at.to_system_time(),
             response_tx: tx,
         })
         .await
@@ -1233,7 +1299,7 @@ impl TreeStore for InMemoryTreeStore {
         .await
     }
 
-    async fn now(&self) -> Result<SystemTime, TreeServiceError> {
+    async fn read_clock(&self) -> Result<SystemTime, TreeServiceError> {
         Ok(SystemTime::now())
     }
 
@@ -1261,469 +1327,4 @@ impl TreeStore for InMemoryTreeStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tree::tests as shared_tests;
-    use macros::async_test_all;
-
-    #[cfg(feature = "browser-tests")]
-    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
-
-    // ==================== Shared tests ====================
-
-    #[async_test_all]
-    async fn test_new() {
-        shared_tests::test_new(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_get_verified_leaf_keys() {
-        shared_tests::test_get_verified_leaf_keys(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_get_leaves_with_status() {
-        shared_tests::test_get_leaves_with_status(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_upsert_and_get_leaf() {
-        shared_tests::test_upsert_and_get_leaf(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_get_exit_chains() {
-        shared_tests::test_get_exit_chains(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_get_exit_chain_missing_ancestor() {
-        shared_tests::test_get_exit_chain_missing_ancestor(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_incomplete_pedigree_still_spendable() {
-        shared_tests::test_incomplete_pedigree_still_spendable(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_exit_chain_after_swap_update() {
-        shared_tests::test_exit_chain_after_swap_update(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_exit_chain_after_cancel_reparent() {
-        shared_tests::test_exit_chain_after_cancel_reparent(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_leaves_missing_exit_chains() {
-        shared_tests::test_leaves_missing_exit_chains(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_stored_chain_survives_refresh() {
-        shared_tests::test_stored_chain_survives_refresh(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_reparented_leaf_needs_its_chain_again() {
-        shared_tests::test_reparented_leaf_needs_its_chain_again(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_node_update_in_place() {
-        shared_tests::test_node_update_in_place(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_leaf_reparented_by_renewal() {
-        shared_tests::test_leaf_reparented_by_renewal(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_ancestor_not_returned_as_leaf() {
-        shared_tests::test_ancestor_not_returned_as_leaf(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_unshared_ancestor_deleted_with_leaf() {
-        shared_tests::test_unshared_ancestor_deleted_with_leaf(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_shared_ancestor_survives_leaf_deletion() {
-        shared_tests::test_shared_ancestor_survives_leaf_deletion(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_empty_pedigree_keeps_stored_chain() {
-        shared_tests::test_empty_pedigree_keeps_stored_chain(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_stored_chain_replaces_previous() {
-        shared_tests::test_stored_chain_replaces_previous(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_store_ancestors_backfills_chain() {
-        shared_tests::test_store_ancestors_backfills_chain(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_store_ancestors_does_not_revive_spent_leaf() {
-        shared_tests::test_store_ancestors_does_not_revive_spent_leaf(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_store_ancestors_for_absent_leaf() {
-        shared_tests::test_store_ancestors_for_absent_leaf(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_add_leaves() {
-        shared_tests::test_add_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_add_leaves_duplicate_ids() {
-        shared_tests::test_add_leaves_duplicate_ids(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_add_leaves_clears_missing_from_operators() {
-        shared_tests::test_add_leaves_clears_missing_from_operators(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_missing_from_operators_leaves_are_not_selectable() {
-        shared_tests::test_missing_from_operators_leaves_are_not_selectable(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_missing_from_operators_leaf_not_available() {
-        shared_tests::test_missing_from_operators_leaf_not_available(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves() {
-        shared_tests::test_set_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_across_chunk_boundary() {
-        shared_tests::test_set_leaves_across_chunk_boundary(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_with_reservations() {
-        shared_tests::test_set_leaves_with_reservations(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_preserves_reservations_for_in_flight_swaps() {
-        shared_tests::test_set_leaves_preserves_reservations_for_in_flight_swaps(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_reserve_leaves() {
-        shared_tests::test_reserve_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_reserve_leaves_by_ids() {
-        shared_tests::test_reserve_leaves_by_ids(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_reserve_leaves_by_ids_preserves_order() {
-        shared_tests::test_reserve_leaves_by_ids_preserves_order(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_reserve_leaves_by_ids_not_available() {
-        shared_tests::test_reserve_leaves_by_ids_not_available(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_try_select_leaves() {
-        shared_tests::test_try_select_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_cancel_reservation() {
-        shared_tests::test_cancel_reservation(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_cancel_reservation_drops_unkept_leaves() {
-        shared_tests::test_cancel_reservation_drops_unkept_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_cancel_reservation_drops_all_when_keep_empty() {
-        shared_tests::test_cancel_reservation_drops_all_when_keep_empty(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_cancel_reservation_nonexistent() {
-        shared_tests::test_cancel_reservation_nonexistent(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_cancel_reservation_nonexistent_keeps_leaves() {
-        shared_tests::test_cancel_reservation_nonexistent_keeps_leaves(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_finalize_reservation() {
-        shared_tests::test_finalize_reservation(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_finalize_reservation_nonexistent() {
-        shared_tests::test_finalize_reservation_nonexistent(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_multiple_reservations() {
-        shared_tests::test_multiple_reservations(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_reservation_ids_are_unique() {
-        shared_tests::test_reservation_ids_are_unique(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_non_reservable_leaves() {
-        shared_tests::test_non_reservable_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_reserve_leaves_empty() {
-        shared_tests::test_reserve_leaves_empty(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_swap_reservation_included_in_balance() {
-        shared_tests::test_swap_reservation_included_in_balance(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_payment_reservation_excluded_from_balance() {
-        shared_tests::test_payment_reservation_excluded_from_balance(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_try_reserve_success() {
-        shared_tests::test_try_reserve_success(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_try_reserve_insufficient_funds() {
-        shared_tests::test_try_reserve_insufficient_funds(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_try_reserve_wait_for_pending() {
-        shared_tests::test_try_reserve_wait_for_pending(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_try_reserve_fail_immediately_when_insufficient() {
-        shared_tests::test_try_reserve_fail_immediately_when_insufficient(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_try_reserve_min_amount_with_leaves_above_individual_target() {
-        shared_tests::test_try_reserve_min_amount_with_leaves_above_individual_target(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_try_reserve_min_amount_exact_denominations_above_individual() {
-        shared_tests::test_try_reserve_min_amount_exact_denominations_above_individual(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_balance_change_notification() {
-        shared_tests::test_balance_change_notification(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_pending_cleared_on_cancel() {
-        shared_tests::test_pending_cleared_on_cancel(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_pending_cleared_on_finalize() {
-        shared_tests::test_pending_cleared_on_finalize(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_notification_after_swap_with_exact_amount() {
-        shared_tests::test_notification_after_swap_with_exact_amount(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_notification_on_pending_balance_change() {
-        shared_tests::test_notification_on_pending_balance_change(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_spent_leaves_not_restored_by_set_leaves() {
-        shared_tests::test_spent_leaves_not_restored_by_set_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_skips_chains_of_spent_leaves() {
-        shared_tests::test_set_leaves_skips_chains_of_spent_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_spent_ids_cleaned_up_when_no_longer_in_refresh() {
-        shared_tests::test_spent_ids_cleaned_up_when_no_longer_in_refresh(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_add_leaves_not_deleted_by_set_leaves() {
-        shared_tests::test_add_leaves_not_deleted_by_set_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_old_leaves_deleted_by_set_leaves() {
-        // The shared test uses future_refresh_start() to ensure leaves added
-        // "now" are treated as old relative to the refresh start.
-        shared_tests::test_old_leaves_deleted_by_set_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_change_leaves_from_swap_protected() {
-        shared_tests::test_change_leaves_from_swap_protected(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_finalize_with_new_leaves_protected() {
-        shared_tests::test_finalize_with_new_leaves_protected(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_add_leaves_clears_spent_status() {
-        shared_tests::test_add_leaves_clears_spent_status(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_skipped_during_active_swap() {
-        shared_tests::test_set_leaves_skipped_during_active_swap(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_skipped_after_swap_completes_during_refresh() {
-        shared_tests::test_set_leaves_skipped_after_swap_completes_during_refresh(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_proceeds_after_swap_when_refresh_starts_later() {
-        shared_tests::test_set_leaves_proceeds_after_swap_when_refresh_starts_later(
-            &InMemoryTreeStore::new(),
-        )
-        .await;
-    }
-
-    #[async_test_all]
-    async fn test_payment_reservation_does_not_block_set_leaves() {
-        shared_tests::test_payment_reservation_does_not_block_set_leaves(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_update_reservation_basic() {
-        shared_tests::test_update_reservation_basic(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_update_reservation_nonexistent() {
-        shared_tests::test_update_reservation_nonexistent(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_update_reservation_clears_pending() {
-        shared_tests::test_update_reservation_clears_pending(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_update_reservation_preserves_purpose() {
-        shared_tests::test_update_reservation_preserves_purpose(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_get_leaves_not_available() {
-        shared_tests::test_get_leaves_not_available(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_get_leaves_missing_operators_filters_spent() {
-        shared_tests::test_get_leaves_missing_operators_filters_spent(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_missing_operators_replaced_on_set_leaves() {
-        shared_tests::test_missing_operators_replaced_on_set_leaves(&InMemoryTreeStore::new())
-            .await;
-    }
-
-    #[async_test_all]
-    async fn test_reserve_with_none_target_reserves_all() {
-        shared_tests::test_reserve_with_none_target_reserves_all(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_reserve_skips_non_available_leaves() {
-        shared_tests::test_reserve_skips_non_available_leaves(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_add_leaves_empty_slice() {
-        shared_tests::test_add_leaves_empty_slice(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_full_payment_cycle() {
-        shared_tests::test_full_payment_cycle(&InMemoryTreeStore::new()).await;
-    }
-
-    #[async_test_all]
-    async fn test_set_leaves_replaces_fully() {
-        shared_tests::test_set_leaves_replaces_fully(&InMemoryTreeStore::new()).await;
-    }
-}
+mod tests;

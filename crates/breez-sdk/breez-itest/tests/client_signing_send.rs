@@ -6,14 +6,15 @@ use breez_sdk_itest::{
     ensure_funded, wait_for_payment_succeeded_event,
 };
 use breez_sdk_spark::{
-    BatchRecipient, BuildTransferPackageOptions, BuildUnsignedBatchPackageRequest,
-    BuildUnsignedTransferPackageRequest, CreateIssuerTokenRequest, FeePolicy, GetInfoRequest,
-    LeafOptimizationConfig, MintIssuerTokenRequest, Network, OnchainConfirmationSpeed, Payment,
-    PaymentMethod, PaymentRequest, PaymentStatus, PaymentType, PrepareSendBatchRequest,
-    PrepareSendPaymentRequest, PublishSignedTransferPackageRequest,
-    PublishSignedTransferPackageResponse, ReceivePaymentMethod, ReceivePaymentRequest,
-    SendPaymentMethod, SignedTransferPackage, SyncWalletRequest, TransferSignature,
-    UnsignedTransferPackage, default_config, default_external_signers, signer::ExternalSparkSigner,
+    BatchRecipient, Bolt11InvoiceDescription, BuildTransferPackageOptions,
+    BuildUnsignedBatchPackageRequest, BuildUnsignedTransferPackageRequest,
+    CreateIssuerTokenRequest, FeePolicy, GetInfoRequest, LeafOptimizationConfig,
+    MintIssuerTokenRequest, Network, OnchainConfirmationSpeed, Payment, PaymentMethod,
+    PaymentRequest, PaymentStatus, PaymentType, PrepareSendBatchRequest, PrepareSendPaymentRequest,
+    PublishSignedTransferPackageRequest, PublishSignedTransferPackageResponse,
+    ReceivePaymentMethod, ReceivePaymentRequest, SendPaymentMethod, SignedTransferPackage,
+    SyncWalletRequest, TransferSignature, UnsignedTransferPackage, default_config,
+    default_external_signers, signer::ExternalSparkSigner,
 };
 use rand::RngCore;
 use tracing::info;
@@ -418,6 +419,7 @@ async fn test_client_signing_token_send() -> Result<()> {
             decimals: 2,
             is_freezable: false,
             max_supply: 1_000_000,
+            extra_metadata: None,
         })
         .await?;
     issuer
@@ -532,6 +534,7 @@ async fn test_client_signing_token_publish_twice_is_idempotent() -> Result<()> {
             decimals: 2,
             is_freezable: false,
             max_supply: 1_000_000,
+            extra_metadata: None,
         })
         .await?;
     issuer
@@ -653,6 +656,7 @@ async fn test_client_signing_token_send_with_consolidation() -> Result<()> {
             decimals: 0,
             is_freezable: false,
             max_supply: 1_000_000,
+            extra_metadata: None,
         })
         .await?;
     // Three separate mints leave Alice with three separate token outputs.
@@ -795,6 +799,7 @@ async fn test_client_signing_token_send_to_spark_invoice() -> Result<()> {
             decimals: 2,
             is_freezable: false,
             max_supply: 1_000_000,
+            extra_metadata: None,
         })
         .await?;
     issuer
@@ -1058,11 +1063,14 @@ async fn test_client_signing_lightning_send() -> Result<()> {
         .sdk
         .receive_payment(ReceivePaymentRequest {
             payment_method: ReceivePaymentMethod::Bolt11Invoice {
-                description: "client-signing lightning send".to_string(),
+                description: Bolt11InvoiceDescription::Memo {
+                    memo: "client-signing lightning send".to_string(),
+                },
                 amount_sats: Some(invoice_sats),
                 expiry_secs: None,
                 payment_hash: None,
                 receiver_identity_public_key: None,
+                preimage: None,
             },
         })
         .await?
@@ -1184,11 +1192,14 @@ async fn test_client_signing_lightning_send_fees_included() -> Result<()> {
         .sdk
         .receive_payment(ReceivePaymentRequest {
             payment_method: ReceivePaymentMethod::Bolt11Invoice {
-                description: "client-signing fees included".to_string(),
+                description: Bolt11InvoiceDescription::Memo {
+                    memo: "client-signing fees included".to_string(),
+                },
                 amount_sats: None,
                 expiry_secs: None,
                 payment_hash: None,
                 receiver_identity_public_key: None,
+                preimage: None,
             },
         })
         .await?
@@ -1310,6 +1321,7 @@ async fn test_client_signing_token_batch() -> Result<()> {
             decimals: 0,
             is_freezable: false,
             max_supply: 1_000_000,
+            extra_metadata: None,
         })
         .await?;
     issuer

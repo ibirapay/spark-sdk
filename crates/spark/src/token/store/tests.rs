@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use super::*;
 use macros::async_test_all;
 
@@ -19,13 +17,6 @@ fn merge_token_outputs(sets: impl IntoIterator<Item = TokenOutputs>) -> TokenOut
 
 fn create_token_outputs(identifier_no: u8, output_amounts: Vec<u128>) -> TokenOutputs {
     shared_tests::create_token_outputs(identifier_no, output_amounts)
-}
-
-// The in-memory store has no DB clock — its `now()` is just `SystemTime::now()`
-// — so there is no host/DB clock skew to guard against and we can build the
-// refresh boundary from the host clock directly.
-fn future_refresh_start() -> SystemTime {
-    SystemTime::now() + Duration::from_secs(10)
 }
 
 // ==================== InMemory-specific tests ====================
@@ -54,7 +45,7 @@ async fn test_reserve_token_outputs_and_set_add_output() {
     let result = store
         .set_tokens_outputs(
             &merge_token_outputs([token1.clone(), token2.clone()]),
-            future_refresh_start(),
+            shared_tests::future_refresh_start(&store).await,
         )
         .await;
     assert!(result.is_ok());
@@ -78,16 +69,16 @@ async fn test_reserve_token_outputs_and_set_add_output() {
 
     let token1_updated = create_token_outputs(1, vec![100, 200, 300, 400]);
     let result = store
-        .set_tokens_outputs(&token1_updated, future_refresh_start())
+        .set_tokens_outputs(
+            &token1_updated,
+            shared_tests::future_refresh_start(&store).await,
+        )
         .await;
     assert!(result.is_ok());
 
     // InMemory-specific: check internal state directly
     let token_outputs_state = store.token_outputs.lock().await;
-    let reserved_token_outputs = token_outputs_state
-        .reservations
-        .get(&reservation.id)
-        .unwrap();
+    let reserved_token_outputs = &token_outputs_state.reservations[&reservation.id];
     assert_eq!(reserved_token_outputs.stored_outputs.len(), 1);
     drop(token_outputs_state);
 
@@ -109,7 +100,7 @@ async fn test_reserve_token_outputs_and_set_remove_reserved_output() {
     let result = store
         .set_tokens_outputs(
             &merge_token_outputs([token1.clone(), token2.clone()]),
-            future_refresh_start(),
+            shared_tests::future_refresh_start(&store).await,
         )
         .await;
     assert!(result.is_ok());
@@ -133,7 +124,10 @@ async fn test_reserve_token_outputs_and_set_remove_reserved_output() {
 
     let token1_updated = create_token_outputs(1, vec![100, 200, 400]);
     let result = store
-        .set_tokens_outputs(&token1_updated, future_refresh_start())
+        .set_tokens_outputs(
+            &token1_updated,
+            shared_tests::future_refresh_start(&store).await,
+        )
         .await;
     assert!(result.is_ok());
 
@@ -169,16 +163,16 @@ async fn test_reserve_token_outputs_and_set_remove_reserved_output() {
 
     let token1_updated = create_token_outputs(1, vec![100, 400]);
     let result = store
-        .set_tokens_outputs(&token1_updated, future_refresh_start())
+        .set_tokens_outputs(
+            &token1_updated,
+            shared_tests::future_refresh_start(&store).await,
+        )
         .await;
     assert!(result.is_ok());
 
     // InMemory-specific: check internal state
     let token_outputs_state = store.token_outputs.lock().await;
-    let reserved_token_outputs = token_outputs_state
-        .reservations
-        .get(&reservation.id)
-        .unwrap();
+    let reserved_token_outputs = &token_outputs_state.reservations[&reservation.id];
     assert_eq!(reserved_token_outputs.stored_outputs.len(), 1);
     drop(token_outputs_state);
 
@@ -193,28 +187,7 @@ async fn test_reserve_token_outputs_and_set_remove_reserved_output() {
 #[async_test_all]
 async fn test_set_reconciles_reservation_with_empty_outputs() {
     let store = InMemoryTokenOutputStore::default();
-
-    let token1 = create_token_outputs(1, vec![100, 200, 300]);
-
-    let result = store
-        .set_tokens_outputs(&token1, future_refresh_start())
-        .await;
-    assert!(result.is_ok());
-
-    let _reservation = store
-        .reserve_token_outputs(
-            &[("token-1".to_string(), ReservationTarget::MinTotalValue(300))],
-            ReservationPurpose::Payment,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let result = store
-        .set_tokens_outputs(&TokenOutputs::default(), future_refresh_start())
-        .await;
-    assert!(result.is_ok());
+    shared_tests::test_set_reconciles_reservation_with_empty_outputs(&store).await;
 
     // InMemory-specific: check internal state
     let token_outputs_state = store.token_outputs.lock().await;
@@ -506,9 +479,15 @@ async fn test_finalize_swap_marks_spent_and_tracks_completion() {
 }
 
 #[async_test_all]
-async fn test_insert_outputs_clears_spent_status() {
+async fn test_update_token_outputs_skips_reserved_output() {
     let store = InMemoryTokenOutputStore::default();
-    shared_tests::test_insert_outputs_clears_spent_status(&store).await;
+    shared_tests::test_update_token_outputs_skips_reserved_output(&store).await;
+}
+
+#[async_test_all]
+async fn test_update_token_outputs_skips_spent_output() {
+    let store = InMemoryTokenOutputStore::default();
+    shared_tests::test_update_token_outputs_skips_spent_output(&store).await;
 }
 
 #[async_test_all]

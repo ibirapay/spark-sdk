@@ -15,7 +15,7 @@ use crate::{
     error::SdkError,
     events::{EventListener, SdkEvent},
     persist::{ObjectCacheRepository, UpdateDepositPayload},
-    token_conversion::{RefundRequest, STRANDED_INPUT_SETTLE_SECS, TokenConverter},
+    token_conversion::{RefundRequest, TokenConverter},
     utils::{
         payments::{get_payment_and_emit_event, update_balances},
         run_with_shutdown,
@@ -107,16 +107,16 @@ impl RuntimeProfile for ClientRuntime {
                 })?;
         }
 
-        let account_info = ObjectCacheRepository::new(sdk.storage.clone())
-            .fetch_account_info()
-            .await?
-            .unwrap_or_default();
+        let cache = ObjectCacheRepository::new(sdk.storage.clone());
+        let account_info = cache.fetch_account_info().await?.unwrap_or_default();
 
         Ok(GetInfoResponse {
             identity_pubkey: sdk.spark_wallet.get_identity_public_key().to_string(),
             balance_sats: account_info.balance_sats,
             token_balances: account_info.token_balances,
             recoverable_funds_sats: sdk.recoverable_funds_sats().await?,
+            last_sync_error: sdk.last_sync_error.lock().await.clone(),
+            last_synced_at: cache.get_last_synced_at().await?,
         })
     }
 
@@ -129,12 +129,13 @@ impl RuntimeProfile for ClientRuntime {
 }
 
 fn spawn_client_runtime_loop(sdk: &BreezSdk, initial_synced_sender: watch::Sender<bool>) {
-    let sdk = sdk.clone();
+    let sdk = sdk.background_clone();
     let mut shutdown_receiver = sdk.shutdown_sender.subscribe();
     let mut wallet_events = sdk.spark_wallet.subscribe_events();
     let mut sync_requests = sdk.sync_coordinator.subscribe();
     let mut last_sync_time = SystemTime::now();
-    let sync_interval = u64::from(sdk.config.sync_interval_secs);
+    // At least a second, so a zero interval cannot spin the loop.
+    let sync_interval = Duration::from_secs(u64::from(sdk.config.sync_interval_secs).max(1));
 
     platform_utils::spawn(async move {
         let balance_watcher = BalanceWatcher::new(sdk.spark_wallet.clone(), sdk.storage.clone());
@@ -167,11 +168,14 @@ fn spawn_client_runtime_loop(sdk: &BreezSdk, initial_synced_sender: watch::Sende
                     }
                 }
 
-                () = tokio::time::sleep(Duration::from_secs(10)) => {
-                    let now = SystemTime::now();
-                    if let Ok(elapsed) = now.duration_since(last_sync_time) && elapsed.as_secs() >= sync_interval {
-                        sdk.sync_coordinator.trigger_sync_no_wait(SyncType::Full, false).await;
-                    }
+                () = tokio::time::sleep(
+                    last_sync_time
+                        .checked_add(sync_interval)
+                        .and_then(|next| next.duration_since(SystemTime::now()).ok())
+                        .unwrap_or_default(),
+                ) => {
+                    last_sync_time = SystemTime::now();
+                    sdk.sync_coordinator.trigger_sync_no_wait(SyncType::Full, false).await;
                 }
             }
         }
@@ -252,7 +256,7 @@ async fn on_sync_request(
         return false;
     };
     info!("Sync trigger changed: {:?}", &sync_request);
-    let cloned_sdk = sdk.clone();
+    let cloned_sdk = sdk.background_clone();
     let initial_synced_sender = initial_synced_sender.clone();
     let delegation_shutdown = shutdown_receiver.clone();
     matches!(
@@ -349,6 +353,7 @@ async fn handle_wallet_event(sdk: &BreezSdk, event: WalletEvent) -> bool {
                 };
 
                 sdk.sync_single_lnurl_metadata(&mut payment).await;
+                attach_conversion_delivery_metadata(sdk, &payment).await;
                 attach_cross_chain_receive_metadata(sdk, &payment).await;
 
                 // Drop this Pending event if sync already saw the transfer Completed.
@@ -384,6 +389,19 @@ async fn handle_wallet_event(sdk: &BreezSdk, event: WalletEvent) -> bool {
                 .await;
             false
         }
+    }
+}
+
+/// Tags a Pending inbound transfer as the delivery of the conversion whose
+/// invoice it pays, so the Pending event already carries the conversion.
+async fn attach_conversion_delivery_metadata(sdk: &BreezSdk, payment: &Payment) {
+    if let Err(e) =
+        crate::token_conversion::apply_cached_delivery_metadata(&sdk.storage, payment).await
+    {
+        warn!(
+            "Failed to attach conversion delivery metadata to {}: {e:?}",
+            payment.id
+        );
     }
 }
 
@@ -542,22 +560,17 @@ fn spawn_conversion_refunder(
         event_emitter,
         refund_requests,
         shutdown_receiver,
-        Duration::from_secs(STRANDED_INPUT_SETTLE_SECS),
     ));
 }
 
-/// Runs refund passes on a timer and on request, and settles the stranded
-/// inputs conversions hand it. Shutdown stops it between steps, but a settle
-/// already under way completes first, so `disconnect` waits for its clawback.
+/// Runs passes over conversions that have not settled, at start, on a timer
+/// and on request. Shutdown stops it between passes.
 async fn run_conversion_refunder(
     token_converter: Arc<dyn TokenConverter>,
     event_emitter: Arc<EventEmitter>,
     mut refund_requests: Option<broadcast::Receiver<RefundRequest>>,
     mut shutdown_receiver: watch::Receiver<()>,
-    settle_wait: Duration,
 ) {
-    // Init pass includes the Flashnet listing reconcile; periodic ticks below
-    // are local-only.
     select! {
         biased;
         _ = shutdown_receiver.changed() => {
@@ -602,23 +615,6 @@ async fn run_conversion_refunder(
         };
 
         match request {
-            RefundRequest::Settle(input) => {
-                // Shutdown here leaves the input marked `RefundNeeded`, for the
-                // init pass on the next start.
-                select! {
-                    biased;
-                    _ = shutdown_receiver.changed() => {
-                        info!("Conversion refunder shutdown before settling {}", input.clawback_id);
-                        return;
-                    }
-                    () = tokio::time::sleep(settle_wait) => {}
-                }
-                // Not raced against shutdown: a clawback that has started is
-                // seen through, so it is never left half-recorded.
-                token_converter
-                    .settle_stranded_input(*input, &event_emitter)
-                    .await;
-            }
             RefundRequest::Pass => {
                 select! {
                     biased;
@@ -637,192 +633,6 @@ async fn run_conversion_refunder(
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
-mod tests {
-    use std::str::FromStr;
-    use std::sync::Mutex;
-
-    use spark_wallet::{PublicKey, TransferId};
-    use tokio::sync::Notify;
-
-    use super::*;
-    use crate::token_conversion::{
-        ConversionAmount, ConversionError, ConversionEstimate, ConversionOptions,
-        ConversionPurpose, FetchConversionLimitsRequest, FetchConversionLimitsResponse,
-        StrandedInput, TokenConversionResponse,
-    };
-    use crate::{EventEmitter, RefundPendingConversionsResponse};
-
-    /// Records the stranded inputs the refunder settles. With `hold_settle`, a
-    /// settle waits for the test to release it.
-    struct RecordingConverter {
-        requests: broadcast::Sender<RefundRequest>,
-        settled: Mutex<Vec<String>>,
-        settle_started: Notify,
-        settle_release: Notify,
-        hold_settle: bool,
-    }
-
-    #[macros::async_trait]
-    impl TokenConverter for RecordingConverter {
-        async fn convert(
-            &self,
-            _: Arc<EventEmitter>,
-            _: &ConversionOptions,
-            _: &ConversionPurpose,
-            _: Option<&String>,
-            _: ConversionAmount,
-            _: Option<TransferId>,
-        ) -> Result<TokenConversionResponse, ConversionError> {
-            unreachable!("the refunder does not convert")
-        }
-
-        async fn find_completed_conversion(
-            &self,
-            _: &TransferId,
-            _: &ConversionPurpose,
-        ) -> Result<Option<TokenConversionResponse>, ConversionError> {
-            unreachable!("the refunder does not look up conversions")
-        }
-
-        async fn validate(
-            &self,
-            _: Option<&ConversionOptions>,
-            _: Option<&String>,
-            _: ConversionAmount,
-        ) -> Result<Option<ConversionEstimate>, ConversionError> {
-            Ok(None)
-        }
-
-        async fn fetch_limits(
-            &self,
-            _: &FetchConversionLimitsRequest,
-        ) -> Result<FetchConversionLimitsResponse, ConversionError> {
-            Ok(FetchConversionLimitsResponse {
-                min_from_amount: None,
-                min_to_amount: None,
-            })
-        }
-
-        async fn refund_pending(
-            &self,
-            _: &EventEmitter,
-        ) -> Result<RefundPendingConversionsResponse, ConversionError> {
-            Ok(RefundPendingConversionsResponse::default())
-        }
-
-        async fn refund_local_pending(
-            &self,
-            _: &EventEmitter,
-        ) -> Result<RefundPendingConversionsResponse, ConversionError> {
-            Ok(RefundPendingConversionsResponse::default())
-        }
-
-        async fn settle_stranded_input(&self, input: StrandedInput, _: &EventEmitter) {
-            self.settle_started.notify_one();
-            if self.hold_settle {
-                self.settle_release.notified().await;
-            }
-            self.settled.lock().unwrap().push(input.clawback_id);
-        }
-
-        fn subscribe_refund_requests(&self) -> Option<broadcast::Receiver<RefundRequest>> {
-            Some(self.requests.subscribe())
-        }
-    }
-
-    fn stranded(clawback_id: &str) -> RefundRequest {
-        RefundRequest::Settle(Box::new(StrandedInput {
-            clawback_id: clawback_id.to_string(),
-            pool_id: PublicKey::from_str(
-                "02894808873b896e21d29856a6d7bb346fb13c019739adb9bf0b6a8b7e28da53da",
-            )
-            .unwrap(),
-            payment_id: None,
-            prior_info: None,
-        }))
-    }
-
-    /// Starts the refunder over a recording converter. Subscribes before
-    /// spawning, as production does, so no request sent after this is lost.
-    fn start(
-        hold_settle: bool,
-        settle_wait: Duration,
-    ) -> (Arc<RecordingConverter>, watch::Sender<()>) {
-        let converter = Arc::new(RecordingConverter {
-            requests: broadcast::channel(10).0,
-            settled: Mutex::new(Vec::new()),
-            settle_started: Notify::new(),
-            settle_release: Notify::new(),
-            hold_settle,
-        });
-        let requests = converter.subscribe_refund_requests();
-        let (shutdown, receiver) = watch::channel(());
-        tokio::spawn(run_conversion_refunder(
-            converter.clone(),
-            Arc::new(EventEmitter::new(false)),
-            requests,
-            receiver,
-            settle_wait,
-        ));
-        (converter, shutdown)
-    }
-
-    #[tokio::test]
-    async fn a_stranded_input_is_settled_after_the_wait() {
-        let (converter, _shutdown) = start(false, Duration::from_millis(10));
-        converter.requests.send(stranded("input")).unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), converter.settle_started.notified())
-            .await
-            .expect("the refunder settles the input");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(
-            *converter.settled.lock().unwrap(),
-            vec!["input".to_string()]
-        );
-    }
-
-    /// Shutdown during the wait stops the refunder at once and leaves the input
-    /// for the next start.
-    #[tokio::test]
-    async fn shutdown_during_the_wait_leaves_the_input_unsettled() {
-        let (converter, shutdown) = start(false, Duration::from_mins(1));
-        converter.requests.send(stranded("input")).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        shutdown.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), shutdown.closed())
-            .await
-            .expect("the refunder stops without waiting out the settle wait");
-        assert!(converter.settled.lock().unwrap().is_empty());
-    }
-
-    /// Shutdown during a settle waits for it: `disconnect` returns only once
-    /// the clawback it started has completed.
-    #[tokio::test]
-    async fn shutdown_waits_for_a_settle_under_way() {
-        let (converter, shutdown) = start(true, Duration::from_millis(10));
-        converter.requests.send(stranded("input")).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), converter.settle_started.notified())
-            .await
-            .expect("the settle starts");
-
-        shutdown.send(()).unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), shutdown.closed())
-                .await
-                .is_err(),
-            "the refunder must not stop mid-settle"
-        );
-
-        converter.settle_release.notify_one();
-        tokio::time::timeout(Duration::from_secs(1), shutdown.closed())
-            .await
-            .expect("the refunder stops once the settle completes");
-        assert_eq!(
-            *converter.settled.lock().unwrap(),
-            vec!["input".to_string()]
-        );
-    }
-}
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+mod tests;
