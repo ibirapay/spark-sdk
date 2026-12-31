@@ -2578,3 +2578,15 @@ mod tests {
         );
     }
 }
+
+/// Whether two copies of a leaf describe different leaves. Compares every field
+/// a spend commits to: `value` is the amount the wallet pays or exits a leaf
+/// for, so a copy reporting it differently is as disqualifying as a different
+/// transaction.
+fn leaf_copies_disagree(a: &TreeNode, b: &TreeNode) -> bool {
+    a.status != b.status
+        || a.value != b.value
+        || a.signing_keyshare.public_key != b.signing_keyshare.public_key
+        || a.node_tx != b.node_tx
+        || a.refund_tx != b.refund_tx
+}
