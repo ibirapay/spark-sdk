@@ -1,0 +1,9 @@
+[package]
+name = "breez_sdk_spark_bindings_dart_dispatch"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+[lib]
+crate-type = ["cdylib"]
+[workspace]
