@@ -285,10 +285,9 @@ pub fn create_htlc_taproot_address(
 /// * `hash` - The hash the preimage must hash to
 /// * `hash_lock_pubkey` - The public key that can spend the output if the preimage is provided
 pub fn create_hash_lock_script(hash: &sha256::Hash, hash_lock_pubkey: &PublicKey) -> ScriptBuf {
+    // IBIRAPAY: no `OP_SIZE 32 OP_EQUALVERIFY` (upstream 7a7c02878). The deployed operator (861201a) builds the
+    // script without it and rejects every HTLC. Restore together with the operator upgrade.
     Builder::new()
-        .push_opcode(OP_SIZE)
-        .push_int(32)
-        .push_opcode(OP_EQUALVERIFY)
         .push_opcode(OP_SHA256)
         .push_slice(hash.to_byte_array())
         .push_opcode(OP_EQUALVERIFY)

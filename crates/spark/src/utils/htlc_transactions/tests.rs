@@ -12,6 +12,7 @@ use crate::utils::{
 
 // The vectors are the operators' (spark/common/bitcoin_transaction/htlc_test.go): the
 // operators rebuild an HTLC and compare bytes, so both must build the same scripts.
+// IBIRAPAY: these are OUR deployed operator's (861201a), without the preimage size check.
 const HASH: &str = "02d3bb7a73d1cbdf5193f69bfdac92143703b4e90d7e993dd5644bdda1c0bde1";
 const HASH_LOCK_PUBKEY: &str = "0247997a5c32ccf934257a675c306bf6ec37019358240156628af62baad7066a83";
 const SEQUENCE_LOCK_PUBKEY: &str =
@@ -29,7 +30,7 @@ fn pubkey(hex: &str) -> PublicKey {
 fn the_hash_lock_script_matches_the_operators() {
     assert_eq!(
         create_hash_lock_script(&hash(), &pubkey(HASH_LOCK_PUBKEY)).to_hex_string(),
-        "82012088a82002d3bb7a73d1cbdf5193f69bfdac92143703b4e90d7e993dd5644bdda1c0bde1882047997a5c32ccf934257a675c306bf6ec37019358240156628af62baad7066a83ac"
+        "a82002d3bb7a73d1cbdf5193f69bfdac92143703b4e90d7e993dd5644bdda1c0bde1882047997a5c32ccf934257a675c306bf6ec37019358240156628af62baad7066a83ac"
     );
 }
 
@@ -61,7 +62,7 @@ fn the_cpfp_htlc_refund_matches_the_operators() {
 
     assert_eq!(
         serialize_hex(&htlc_refunds.cpfp_tx),
-        "0300000001d4b9193b8a28d4a986a15f17f5fe4e310c1d73e34865a24d04d39e37dddaccff00000000004e070000020002000000000000225120573d333655621b3276ee0d88da29a46479a29e74e7062db89806069cfe8bf2a100000000000000000451024e7300000000"
+        "0300000001d4b9193b8a28d4a986a15f17f5fe4e310c1d73e34865a24d04d39e37dddaccff00000000004e0700000200020000000000002251207898ca6a523e1724e99e3f6eb9bbd36eba16e6b15304921854e3c6b1174574b200000000000000000451024e7300000000"
     );
 }
 
@@ -79,7 +80,7 @@ fn the_htlc_address_matches_the_operators() {
         Address::from_script(&script_pubkey, bitcoin::Network::Regtest)
             .unwrap()
             .to_string(),
-        "bcrt1pfsk9gy3kmmmq2wnyk5jvy72szlnyh3t5gqh4pdkly6tn9gem3x5syhshne"
+        "bcrt1p0kdvjnm6mz6zzhnkxhhdw6gemt9cjyvmnn48evlfx7s9hn3a8dxqq7g3eg"
     );
 }
 
