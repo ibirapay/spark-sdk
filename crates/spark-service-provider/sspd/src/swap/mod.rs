@@ -349,10 +349,9 @@ impl SwapService {
             &leaf_key_tweaks,
             &caller,
             &primary_transfer_id,
-            // The service signs with the default signer, which supports version 2.
             FrostAdaptor {
                 public_key: adaptor_public_key,
-                v2: true,
+                v2: self.transfer_service.supports_adaptor_v2(),
             },
             expiry_time,
         )

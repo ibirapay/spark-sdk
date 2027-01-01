@@ -185,6 +185,10 @@ struct LeafToClaim {
 }
 
 impl TransferService {
+    pub fn supports_adaptor_v2(&self) -> bool {
+        self.spark_signer.supports_adaptor_v2()
+    }
+
     pub fn new(
         spark_signer: Arc<dyn SparkSigner>,
         network: Network,
