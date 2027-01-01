@@ -448,7 +448,9 @@ impl SparkSigner for SparkSignerAdapter {
     }
 
     fn supports_adaptor_v2(&self) -> bool {
-        true
+        // IBIRAPAY: our deployed operator (861201a) does not know `adaptor_v2`; it ignores the
+        // field, verifies as v1 and rejects every swap. Flip back once the operator is upgraded.
+        false
     }
 
     async fn get_static_deposit_public_key(&self, index: u32) -> Result<PublicKey, SignerError> {
